@@ -133,7 +133,8 @@ const rowsOfRun = (rows, runId) => rows.filter((m) => m?.__openclaw?.runId === r
 export function runOutcome({ live, wait, seg, K, messageText, now = Date.now() }) {
   const settled = !!live && live.finalText === true && TERMINAL.has(live.status);
   const liveTerminal = !!live && TERMINAL.has(live.status);
-  const out = (status, text, textPending, extra = {}) => ({ status, text, textPending, interrupted: false, resumed: null, located: true, ...extra });
+  const out = (status, text, textPending, extra = {}) => ({ status, text, textPending, interrupted: false, resumed: null, located: true,
+    ...(settled && live.truncated ? { truncated: true } : {}), ...extra });
   if (seg.state === "absent") {
     if (settled) return out(live.status, live.text, false);
     if (!live) return wait === "pending" ? out("queued", "", false, { located: false }) : { notFound: true }; // F4
@@ -265,9 +266,13 @@ export function createThreadRuns({ writeLink, now = Date.now, messageText }) {
     else if (p.state === "final") {
       // BUG-2: the engine may send a SECOND final for one run, an engine status notice ("↪️ Model Fallback…", "⚠️ Exec failed",
       // content parts with openclawStatusNotice). The first final reply text is kept; notices never replace it (history agrees).
-      if (r.status !== "done") { r.status = "done"; r.finishedAt = now(); }
       const t = p.message && !isStatusNotice(p.message) ? messageText(p.message) : "";
-      if (t && !r.finalText) { r.text = t; r.finalText = true; } // a notice-only final leaves the text to decideRun (engine rows)
+      // the reply final's stop reason through the SAME STOP_CLASS as history rows (Codex 8bf7bf8 :270): length/max_tokens stay
+      // truncated, error/stopped classes keep their status; a notice's stop reason never counts
+      const sr = t ? (p.stopReason ?? p.message?.stopReason) : undefined;
+      const cls = Object.hasOwn(STOP_CLASS, sr) ? STOP_CLASS[sr] : "done";
+      if (!TERMINAL.has(r.status)) { r.status = cls; r.finishedAt = now(); }
+      if (t && !r.finalText) { r.text = t; r.finalText = true; r.truncated = TRUNCATED_STOPS.has(sr); } // a notice-only final leaves the text to the engine rows
     }
     else if (p.state === "aborted") { r.status = "stopped"; r.finishedAt = now(); }
     else if (p.state === "error") {
@@ -625,7 +630,10 @@ export function registerThreadRoutes(router, ctx) {
     // Engine reads: agent.wait FIRST (a run ending between the reads still has its row in the page), then the newest history
     // page; a "running" record at most every 1.5 s, anything else on every poll. A settled record (final reply event received)
     // needs neither paging nor the engine's verdict.
-    const settled = live?.finalText === true && TERMINAL.has(live.status);
+    // settled = a terminal final reply text AND nothing in the last decided view still pending (its textPending or the resumed
+    // reply's): a pending part keeps being refreshed with the bounded reads below (Codex 8bf7bf8 :649)
+    const pendingView = (v) => !!v && (v.textPending === true || v.resumed?.textPending === true);
+    const settled = live?.finalText === true && TERMINAL.has(live.status) && !pendingView(live.lastOutcome);
     let rows = null; let wait = null; let read = false;
     if (link?.isUp?.() && !settled && (!live || live.status !== "running" || now() - live.stepsAt >= 1500)) {
       read = true;
@@ -642,7 +650,7 @@ export function registerThreadRoutes(router, ctx) {
     const segmentOf = (all) => { const r = turnSegment(all, K); return r ? { state: "found", rows: r, userAt: Number(all.find((m) => userRowRunId(m) === K)?.timestamp) || 0 } : null; };
     let seg = null;
     let o;
-    const liveView = live ? { status: live.status, text: live.text, finalText: live.finalText === true, startedAt: live.startedAt } : null;
+    const liveView = live ? { status: live.status, text: live.text, finalText: live.finalText === true, startedAt: live.startedAt, truncated: live.truncated === true } : null;
     if (settled && live.lastOutcome && TERMINAL.has(live.lastOutcome.status)) {
       // a record settled by recovering its reply from the engine keeps the FULL decided view (truncated, incomplete,
       // interrupted, resumed, located), not only status + text (Codex 5170072)
@@ -676,7 +684,8 @@ export function registerThreadRoutes(router, ctx) {
       steps, startedAt: live?.startedAt ?? null, finishedAt: live?.finishedAt ?? null,
       ...(live?.errorCode ? { errorCode: live.errorCode } : {}),
       // the engine continued this turn in a NEW run after a restart (lab L5): shown as what it is, never re-executed by the bridge
-      interrupted: o.interrupted, resumed: o.resumed, ...(o.textPending ? { textPending: true } : {}), ...(o.located ? {} : { located: false }),
+      // the resumed reply's text gets EXACTLY the reply's sanitising (MEDIA: lines, [media attached: …] markers; Codex 8bf7bf8 :679)
+      interrupted: o.interrupted, resumed: o.resumed ? { ...o.resumed, text: ctx.cleanLiveText(o.resumed.text, { streaming: false }) } : null, ...(o.textPending ? { textPending: true } : {}), ...(o.located ? {} : { located: false }),
       ...(o.truncated ? { truncated: true } : {}), ...(o.incomplete ? { incomplete: true } : {}), boot: ctx.boot() });
   });
 

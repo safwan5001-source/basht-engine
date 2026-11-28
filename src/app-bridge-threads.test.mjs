@@ -1518,3 +1518,62 @@ test("Codex 5170072: a record settled from history keeps its full view on every 
     } finally { await b.close(); }
   }
 });
+
+test("Codex 8bf7bf8 :679 (security): no server path from MEDIA: lines or [media attached] markers in ANY field (reply, resumed, live, history)", async () => {
+  const link = fakeLink(); const key = `agent:main:app:owner:${A}`;
+  const P = "/private/out/result.pdf";
+  const media = (t) => `${t}\nMEDIA:${P}\n[media attached: /private/out/x.png (image/png) | /private/out/x.png]`;
+  link.history[key] = { messages: [userRow(K1, "row0001"), replyRow(K1, "row0002", media("K reply")),
+    { role: "assistant", content: [{ type: "text", text: media("continued") }], stopReason: "stop", timestamp: T0 + 5, __openclaw: { id: "row0005", runId: "run-c1", continuation: { source: "restart" } } }] };
+  const b = await bridge({ link });
+  try {
+    const bodies = [];
+    bodies.push(await b.call("GET", `/threads/${A}/runs/${K1}`)); // uncached: reply + resumed from history
+    bodies.push(await b.call("GET", `/threads/${A}/history`));
+    await sleep(W + 10);
+    assert.equal((await send(b, A, K2)).status, 202);
+    b.writeLink.emit("chat", { runId: K2, sessionKey: key, seq: 1, state: "delta", deltaText: media("streaming") });
+    bodies.push(await b.call("GET", `/threads/${A}/runs/${K2}`)); // the live stream
+    b.writeLink.emit("chat", { runId: K2, sessionKey: key, seq: 2, state: "final", message: { role: "assistant", content: [{ type: "text", text: media("final") }] } });
+    bodies.push(await b.call("GET", `/threads/${A}/runs/${K2}`)); // the live final
+    for (const r of bodies) assert.ok(!r.text.includes("/private/"), r.text.slice(0, 300));
+    assert.equal(bodies[0].json.resumed.text, "continued");
+    assert.equal(bodies[0].json.text, "K reply");
+  } finally { await b.close(); }
+});
+
+test("Codex 8bf7bf8 :270: a live final with stopReason length / max_tokens stays truncated (and error/aborted classes keep their status)", async () => {
+  for (const [sr, status, truncated] of [["length", "done", true], ["max_tokens", "done", true], ["stop", "done", false], ["error", "error", false], ["aborted", "stopped", false]]) {
+    const link = fakeLink(); const key = `agent:main:app:owner:${A}`;
+    const b = await bridge({ link });
+    try {
+      assert.equal((await send(b, A, K1)).status, 202);
+      b.writeLink.emit("chat", { runId: K1, sessionKey: key, seq: 1, state: "final", stopReason: sr, message: { role: "assistant", content: [{ type: "text", text: "cut" }], stopReason: sr } });
+      for (let i = 0; i < 3; i++) {
+        const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+        assert.deepEqual([r.json.status, r.json.text, r.json.truncated === true], [status, "cut", truncated], `${sr} poll ${i}`);
+      }
+    } finally { await b.close(); }
+  }
+});
+
+test("Codex 8bf7bf8 :649: a settled record whose resumed reply is still pending keeps refreshing it until it is final", async () => {
+  const link = fakeLink(); const key = `agent:main:app:owner:${A}`;
+  const cont = (text, stopReason) => ({ role: "assistant", content: [{ type: "text", text }], stopReason, timestamp: T0 + 5, __openclaw: { id: `row${stopReason}5`, runId: "run-c1", continuation: { source: "restart" } } });
+  const b = await bridge({ link });
+  try {
+    assert.equal((await send(b, A, K1)).status, 202);
+    link.history[key] = { messages: [userRow(K1, "row0001"), replyRow(K1, "row0002", "K reply"), cont("partial", "toolUse")] };
+    let r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.deepEqual([r.json.status, r.json.text, r.json.resumed], ["done", "K reply", { runId: "run-c1", text: "", textPending: true }]);
+    r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.equal(r.json.resumed.textPending, true, "still pending: still read");
+    link.history[key] = { messages: [userRow(K1, "row0001"), replyRow(K1, "row0002", "K reply"), cont("partial", "toolUse"), { ...cont("continued final", "stop"), __openclaw: { id: "row0006", runId: "run-c1" } }] };
+    r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.deepEqual(r.json.resumed, { runId: "run-c1", text: "continued final", textPending: false });
+    const before = link.requests.length;
+    r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.deepEqual(r.json.resumed, { runId: "run-c1", text: "continued final", textPending: false });
+    assert.equal(link.requests.length, before, "nothing pending any more: settled, no engine reads");
+  } finally { await b.close(); }
+});
