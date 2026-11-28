@@ -488,7 +488,7 @@ The admin link now also closes `sessions.describe` to `{key: <qualified app key>
 | `POST /threads/:tid/send {message, images?, clientMsgId}` | Command filter, size checks, then **under the send mutex**: the global cap, a `sessions.describe` pre-check (archived ⇒ `409 archived`; `session:null` = a new conversation), then **one** `chat.send {sessionKey (unqualified), message, idempotencyKey: clientMsgId, suppressCommandInterpretation: true, attachments?}` over the **write link**. `202 {ok, runId (= clientMsgId), thread, ack (started\|in_flight\|ok), boot, sessionSha256}`. `ack:"ok"` means the engine already ran this id to completion earlier (a repeat after a restart): nothing runs now, and the run view ends `done` with the earlier reply. `sessionSha256` of a NEW conversation is read after the ack (bounded retries, ≤ ~1 s), since the engine creates the session then; it can still be `null`. A clientMsgId that was already used is never sent again from this route: `409 already_sent` when this bridge saw it, or when the ENGINE knows it (`agent.wait {runId:K, timeoutMs:0}` is `ok`/`error`; this also catches reuse in ANOTHER conversation after a bridge restart). `already_sent` is **not** a definite refusal: the id may well have been sent; the API must reconcile, never mark it unsent. The API must keep clientMsgId globally unique (the engine runId is K, across all conversations). That engine check is bounded (3 s): no answer ⇒ `503 not_written, reason precheck_failed`; an engine REFUSAL of the call (unknown method, scope) ⇒ `503 not_written, reason precheck_refused`, logged loudly, because it would block every thread send (nothing sent in both cases) |
 | `GET /threads/:tid/sends/:clientMsgId?since=<ms>` | Read-only reconciliation: pages `chat.history` back past `since − 15 min` (a skew margin: `since` may be the API's clock, which can be ahead of the engine's row times) looking for the user row tag `"<K>:user"`, then `agent.wait {runId:K, timeoutMs:0}`; a page with no `anchor.hasOlder`, a failed read or an agent.wait with no answer is `complete:false`. `{found, complete, wait, boot}`; `wait` is reported only when K was found in THIS conversation (agent.wait is engine-global) |
 | `POST /threads/:tid/sends/:clientMsgId/resend {message, images?, originalAt, sessionSha256, previousRefusal?}` | The owner's "send now" button only, **same** id. Refused with `409 resend_not_allowed {reason}` unless ALL hold: `previousRefusal` is not `conflict\|command_not_allowed\|bad_request\|too_large` (`refusal_final`); within 24 h of the original (`window`); the engine session is the same as at the original send, by the bridge's own `describe().sessionId` hash, the bridge's own record winning over the caller's (`session_changed`; the `chat.send.sessionId` param does not guard, lab L10; when NO session was known at the original send and one exists now, the reconciliation decides: `"<K>:user"` in it ⇒ `already_received`, else `session_changed`); a fresh reconciliation completed (`reconcile_incomplete` when it failed or could not page back far enough) and found neither `"<K>:user"` nor a run (`already_received`). Then the cap and one `chat.send` with the same K |
-| `GET /threads/:tid/runs/:runId` | Live text (`deltaText` of the write link's `chat` events, filtered by qualified key and runId; the live record exists before the write, so events that arrive before an ack or after an ack timeout are kept), `phase`, `steps`. The engine is asked too (history + bounded `agent.wait {timeoutMs:0}`, at most every 1.5 s while running), so a run whose terminal event was missed (write-link drop/reconnect) still ends `done`/`error` with the final text. Rows are bounded to K's own turn (K's user row up to the next user row). `interrupted:true` and `resumed:{runId, text}` only when THIS turn was continued by the engine in a new run after a restart (`continuation.source === "restart"`, lab L5; only that run's rows): shown, never re-executed; K's own status is then `unknown`. Without a live record, a run is reported only when K's user row is in this conversation (else 404). See "Run outcome" below for how the status and text are decided. Cost: an id the bridge holds no record of can take up to 12 link reads on its first poll (agent.wait, one history page, up to 10 pages back); the paging result is cached 5 s per (conversation, id), so later polls cost 2. `status: running\|done\|error\|stopped\|unknown` |
+| `GET /threads/:tid/runs/:runId` | Live text (`deltaText` of the write link's `chat` events, filtered by qualified key and runId; the live record exists before the write, so events that arrive before an ack or after an ack timeout are kept), `phase`, `steps`. The engine is asked too (history + bounded `agent.wait {timeoutMs:0}`, at most every 1.5 s while running), so a run whose terminal event was missed (write-link drop/reconnect) still ends `done`/`error` with the final text. Rows are bounded to K's own turn (K's user row up to the next user row). `interrupted:true` and `resumed:{runId, text}` only when THIS turn was continued by the engine in a new run after a restart (`continuation.source === "restart"`, lab L5; only that run's rows): shown, never re-executed; K's own status is then `unknown`. Without a live record, a run is reported only when K's user row is in this conversation (else 404). See "Run outcome" below for how the status and text are decided. Cost: an id the bridge holds no record of can take up to 12 link reads on its first poll (agent.wait, one history page, up to 10 pages back); the paging result is cached 5 s per (conversation, id), so later polls cost 2. `status: running\|queued\|done\|error\|stopped\|unknown` (plus `truncated`, `incomplete`, `textPending`, `located:false` when they apply) |
 | `POST /threads/:tid/runs/:runId/abort` | `chat.abort {sessionKey (unqualified), runId}` on the write link. `{ok, aborted}` |
 | `GET /threads/:tid/history?limit=&before=` | `limit` ≤ 100 (with `before`, the anchored request is `min(2·limit+1, 200)`, within the link's closed cap). For `legacy` the paging crosses resets exactly like legacy `/history`: after a reset the default view starts at the reset row and `earlier` is that reset's id (when this bridge recorded it in its ledger); `before=` takes the ledger cursor (`<resetId>`, `<messageId>.<resetId>` or an id) through the same `anchoredPage()`. `chat.history` over the link (qualified key; cold and archived sessions are readable without restoring, L4). Rows as `/history`, with `runId` from `"<K>:user"` / `__openclaw.runId` and `resumed:true` on the restart-continued reply. The resume input is already hidden by the engine |
 | `GET /threads/:tid/media?msg=&ref=` | One image/file of one message of that conversation (the `/media` rules, key built from the tid) |
@@ -508,35 +508,58 @@ is `409 busy` while legacy `/new` is under way. An unavailable model is `400 mod
 ### Run outcome (`GET /threads/:tid/runs/:K`): one pure function, `runOutcome()` in `src/app-bridge-threads.js`
 
 Inputs: the live record (from the write link's chat events; *settled* once the first non-notice final reply event arrived), the
-`agent.wait {runId:K, timeoutMs:0}` answer (read FIRST: `ok`, `error`, `timeout`/`pending`, or none), and K's **user-turn segment**:
-the rows after K's user row up to the next user row, located in the newest 50 rows or, whenever the run is not settled (cached or
-not, whatever `agent.wait` said), by the bounded paging (10 × 200 rows, cached 5 s per conversation and id): `found`, `absent`
-(the whole history read, K is not in this conversation) or `unreachable` (paging could not tell).
+`agent.wait {runId:K, timeoutMs:0}` answer (read FIRST: `ok`, `error`, `pending`, `timeout`, or none), the clock, and K's
+**user-turn segment** (the rows after K's user row up to the next user row), located in the newest 50 rows or, whenever the run is
+not settled (cached or not, whatever `agent.wait` said), by the bounded paging (10 × 200 rows, cached 5 s per conversation and id):
+`found`, `absent` (the whole history read: K is not in this conversation) or `unreachable` (paging could not tell, or the newest page
+could not be read). Statuses: `running`, `queued`, `done`, `error`, `stopped`, `unknown`. `unknown` is never terminal for the API.
 
-Terms: a **final row** is an assistant row of that run with a terminal `stopReason` (`stop`, `end_turn`, `length`, `error`,
-`aborted`, `timeout`, `cancelled`), no pending tool call, and not an engine status notice (`toolUse`, `restart` or none are never
-final). A **continuation** is a row with `continuation.source:"restart"` and another runId inside the segment; the **latest** one
-is the resumed reply (a later user turn is outside the segment, so its continuations never count).
+**How a row ends a run** (`STOP_CLASS`, from the OpenClaw 2026.11.10 dist and the lab/integration evidence):
 
-| # | Live record | Segment | Engine | → status | text | textPending |
+| stopReason | Class | Note |
+|---|---|---|
+| `stop`, `end_turn` | done | final reply |
+| `length`, `max_tokens` | done | final but **truncated** (`truncated:true`) |
+| `error`, `timeout`, `blocked` | error | the run failed (`blocked`: refused by a `before_agent_run` hook) |
+| `aborted`, `rpc`, `cancelled`, `superseded` | stopped | `rpc` = chat.abort; `superseded` = replaced by a newer run |
+| `toolUse`, `restart`, none, anything else | not final | a preamble, a cut, or unknown |
+
+A row is K's **final row** only when it is K's (its runId, or an assistant row carrying K's idempotency key), its stopReason is
+final, it has no pending tool call, and it is not an engine notice. The gateway-injected partial of an **aborted** run
+(`openclawAbort.aborted`) is final with class `stopped`.
+
+**Engine notices** (`ENGINE_NOTICE_RULES`, the one list): content parts all flagged `openclawStatusNotice` ("↪️ Model Fallback…");
+`provider:"openclaw", model:"gateway-injected"` without `openclawAbort` ("⚠️ Exec failed" after a denied exec); `provider:"openclaw",
+model:"delivery-mirror"`. A notice never becomes a run's text, as a final event or as a history row.
+
+| # | Live record | Segment | Engine / clock | → status | text | textPending |
 |---|---|---|---|---|---|---|
-| 1 | settled (final reply event) | any | (not read) | the event's (`done`/`error`/`stopped`) | the event's reply | no |
-| 2 | none | absent | any | **404 not_found** | — | — |
-| 3 | none, or not settled | unreachable | any | `unknown` (`located:false`); a live terminal event keeps its status | `""` | only with a live terminal event |
-| 4 | not settled | absent (not visible yet) | `ok` / `error` | `done` / `error` | `""` | yes |
-| 5 | not settled | absent | other | the live status (`running`) | the live stream | no |
-| 6 | any, not settled | found, K's final row | `error` / other | `error` / `done` | K's final row | no |
-| 7 | any, not settled | found, no final row | `ok` / `error` | `done` / `error` | `""` | **yes** (re-read on every poll) |
+| 1 | settled (final reply event) | any | (not read) | the event's | the event's reply | no |
+| 2 | none | absent | `pending` / other | **`queued`** (`located:false`) / **404** | `""` | no |
+| 3 | not settled | unreachable | any | a live terminal event's status, else `unknown` (`located:false`) | live partial (stopped/error) or `""` | only `done` |
+| 4 | not settled | absent (not visible yet) | `ok` / `error` / `pending` | `done` / `error` / `queued` | `""` / `""` / live stream | only `done` |
+| 5 | running | absent | other, **< 30 s** since the record was made | `running` | live stream | no |
+| 5b | running | absent | other, **≥ 30 s** (no evidence the engine accepted K: no `<K>:user`, wait not ok/error/pending; e.g. a lost write) | **`unknown`** (never `not_written`: not proven) | `""` | no |
+| 6 | any, not settled | found, K's final row | — | a live terminal event's status, else the row's class (`done` ⇒ `error` when wait says error) | the row's text | no |
+| 7 | any, not settled | found, no final row | `ok` | `done` | `""` | **yes, ≤ 30 s** after K's last row; then `incomplete:true` with K's last non-notice row text |
+| 7b | any, not settled | found, no final row | `error`, or a live stopped/error event | `error` / `stopped` | live partial or `""` | **no** (an errored or stopped run may have no final reply) |
 | 8 | any, not settled | found, no final row, a continuation | other | `unknown` (K was interrupted) | `""` | no |
-| 9 | live running | found, no final row, no continuation | other | `running` | the live stream | no |
-| 10 | none | found, no final row, no continuation | other | `unknown` | `""` | no |
+| 9 | none or running | found, no final row, no continuation | `pending` | `queued` | live stream | no |
+| 10 | running / none | found, no final row, no continuation | other | `running` / `unknown` | live stream / `""` | no |
 
-In every `found` row: `interrupted` = a continuation exists; `resumed` = `{runId, text, textPending}` of the LATEST continuation, its
-`text` from that run's final row only (else `""` and `textPending:true`). A live terminal event that is not settled (a notice-only
-final) keeps its status and takes the text from rule 6, else stays `textPending`. The bridge persists only a terminal status and a
-final row's text into its live record (never `unknown`, never a preamble), so a settled run is not re-read. Covered by
-`src/app-bridge-threads-matrix.test.mjs` (the 576-scenario cross-product: cached/uncached × agent.wait ok/timeout/error/none ×
-segment within 50 rows/beyond/unreachable × 0/1/2 continuations × trailing notice × final row/preamble only × later turn).
+In every `found` row: `interrupted` = a continuation exists; `resumed` = `{runId, text, textPending}` of the LATEST continuation in
+the segment, its `text` from that run's final row only (else `""` and `textPending:true`, never its partial). The bridge persists a
+terminal status and a final row's text into its live record, and **the last decided outcome** (including `interrupted`/`resumed`);
+between engine reads (the 1.5 s throttle of a running record) that outcome is returned as it is, so consecutive polls never flap
+back to the raw live fields. Covered by `src/app-bridge-threads-matrix.test.mjs`: the 576-scenario cross-product through the real
+route and link validators, and every row above as a pure-function table (stop classes, notices, F1–F4, #42, #32b).
+
+**Retrying after a definite refusal (API contract).** Every definite refusal returned after dispatch recorded the id (`not_written`,
+`too_large`, `cold`, `conflict`, an engine-side `archived`, `engine_starting`) means "not sent", but the id is now known to this
+bridge: `/send` with the same id answers `409 already_sent`. "Try again" therefore goes through
+`POST /threads/:tid/sends/:clientMsgId/resend` with the same id (its checks then run), or through a NEW id. `engine_starting`
+carries `retryAfterMs` when the engine gave one; it also covers the already-used-id pre-check refused during startup
+(`agent.wait unavailable during gateway startup`), which is not reported as `precheck_refused`.
 
 **Unchanged:** `isReadable`, `/sessions`, `/history?key`, `/media?key`, `/search`, `/new`, `/model`. A thread key is 404 on the legacy
 routes, and `/sessions` output is byte-identical after threads exist (tested).

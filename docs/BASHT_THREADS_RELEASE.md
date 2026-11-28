@@ -110,8 +110,8 @@ startup_unexpected:false, disk{agent_db_bytes}, smoke_ok}`. Any missing answer i
 **What:** when the engine itself resumes a turn after a restart (trigger `"event"` + the restart-resume note), a sensitive tool call
 in that resumed run needs a **fresh owner approval** (critical, plugin kind, listed by `openclaw approvals pending`, resolvable from the
 app). Sensitive = a closed catalog: Daftra `execute_tools` whose `calls[].name` are not all read verbs (any write word or malformed
-params ⇒ sensitive), and outbound `message`/`send_message`/`sessions_send`. Optional `injectIdempotencyKey` adds a stable
-`idempotency_key` (sha256 of key | anchor K | tool | canonical args) for tool servers that honour one (Daftra: **unverified**).
+params ⇒ sensitive), and outbound `message`/`send_message`/`sessions_send`. There is no idempotency-key injection in the shipped plugin (it has no settings, BUG-4); the code that could add a stable
+`idempotency_key` for tool servers that honour one stays off (Daftra support is **unverified**).
 Lab evidence: P2-B4-1-LAB §3.2 candidate 3 (fresh approval prevented every duplicate; deny ⇒ "The tool call did not run").
 
 **Not loaded by anything:** no wrapper file adds it (tested). It is in the image at `/app/src/plugins/basht-resume-guard.mjs`
@@ -119,12 +119,17 @@ Lab evidence: P2-B4-1-LAB §3.2 candidate 3 (fresh approval prevented every dupl
 
 **Enable (production config write: owner approval + the gate, because the gateway reloads plugins):**
 
-`config set` REPLACES an array, so the load path is merged with the existing ones first (the script stops when `config get` fails, and refuses to
-guess when the current value is not a JSON array or null; check `openclaw config get --help` for the output flag of your version first):
+`config set` REPLACES an array, so the load path is merged with the existing ones first (an unset path counts as an empty list; any other `config get` failure
+stops the script, and it refuses to guess when the current value is not a JSON array or null; check `openclaw config get --help` for the output flag of your version first):
 
 ```bash
-# a FAILING `config get` must stop here: never read as "no paths" (that would overwrite the existing ones)
-cur=$(openclaw config get plugins.load.paths --json) || { echo "config get failed: stop, nothing written"; exit 1; }
+# `config get` of an UNSET path exits 1 with "Config path is valid but unset: plugins.load.paths. …" (OpenClaw 2026.11.10):
+# that, and only that, means "no paths yet". Any other failure stops here (never read as "no paths", which would overwrite).
+err=$(mktemp)
+if cur=$(openclaw config get plugins.load.paths --json 2>"$err"); then :
+elif grep -q "Config path is valid but unset: plugins.load.paths\." "$err"; then cur=null
+else echo "config get failed: stop, nothing written"; cat "$err"; rm -f "$err"; exit 1; fi
+rm -f "$err"
 new=$(node -e '
 const raw = process.argv[1]; let cur;
 try { cur = raw && raw.trim() ? JSON.parse(raw) : null; } catch { console.error("not JSON: stop"); process.exit(1); }

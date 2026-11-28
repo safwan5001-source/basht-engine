@@ -45,7 +45,8 @@ test("BUG-6: the §11.2 block is the real gate script: no pasted plan text, the 
 
 test("N5: the enable merge script stops when `config get` fails (never 'no paths' + overwrite)", () => {
   const en = bashBlocks(section("**Enable (production config write", "Settings:"))[0];
-  assert.match(en, /^cur=\$\(openclaw config get plugins\.load\.paths --json\) \|\| \{ [^}]*exit 1; \}$/m, "exit status checked");
+  assert.match(en, /^if cur=\$\(openclaw config get plugins\.load\.paths --json 2>"\$err"\); then :$/m, "exit status checked");
+  assert.match(en, /^else echo "config get failed: stop, nothing written"; cat "\$err"; rm -f "\$err"; exit 1; fi$/m, "any other failure aborts");
   assert.ok(!/config get[^\n]*2>\/dev\/null\)\s*$/m.test(en), "no swallowed failure");
 });
 
@@ -53,4 +54,35 @@ test("N4: the bridge doc no longer says conflict covers an id already used here 
   const bridge = fs.readFileSync(new URL("../docs/BASHT_APP_BRIDGE.md", import.meta.url), "utf8");
   assert.ok(!/conflict` \(409[^)]*already used here/.test(bridge));
   assert.match(bridge, /409 already_sent/);
+});
+
+test("NEW-3: the enable script treats the CLI's exact 'valid but unset' answer as no paths; any other failure aborts; a set list is merged", async () => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const os = await import("node:os"); const path = await import("node:path");
+  const en = bashBlocks(section("**Enable (production config write", "Settings:"))[0];
+  const UNSET = "Config path is valid but unset: plugins.load.paths. The runtime default applies until you set an authored value with openclaw config set plugins.load.paths <value>.";
+  const runWith = (getBehaviour) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "b4-enable-"));
+    const log = path.join(dir, "calls.log");
+    // a stub `openclaw`: `config get` answers per scenario; every other call is only logged
+    fs.writeFileSync(path.join(dir, "openclaw"), `#!/bin/bash\necho "$*" >> "${log}"\nif [ "$1 $2" = "config get" ]; then\n${getBehaviour}\nfi\nexit 0\n`, { mode: 0o755 });
+    const r = spawnSync("bash", ["-c", en], { env: { PATH: `${dir}:${process.env.PATH}` }, encoding: "utf8" });
+    const calls = fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { status: r.status, out: r.stdout + r.stderr, calls };
+  };
+  void execFileSync;
+  const unset = runWith(`echo '${UNSET}' >&2; exit 1`);
+  assert.equal(unset.status, 0, unset.out);
+  assert.match(unset.calls, /config set plugins\.load\.paths \["\/app\/src\/plugins\/basht-resume-guard\.mjs"\] --strict-json/);
+  const failing = runWith(`echo 'Error: gateway config could not be read' >&2; exit 1`);
+  assert.equal(failing.status, 1); assert.match(failing.out, /config get failed: stop, nothing written/);
+  assert.ok(!/config set/.test(failing.calls), "nothing written on a real failure");
+  const set = runWith(`echo '["/data/other-plugin.mjs"]'; exit 0`);
+  assert.equal(set.status, 0, set.out);
+  assert.match(set.calls, /config set plugins\.load\.paths \["\/data\/other-plugin\.mjs","\/app\/src\/plugins\/basht-resume-guard\.mjs"\] --strict-json/, "merged, never overwritten");
+});
+
+test("item 11: the release doc no longer offers injectIdempotencyKey as an option", () => {
+  assert.ok(!/Optional `injectIdempotencyKey`/.test(doc));
 });

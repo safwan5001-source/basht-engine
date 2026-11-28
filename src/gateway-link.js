@@ -400,7 +400,7 @@ export function createGatewayLink({ url, token, log, WebSocketImpl = globalThis.
         clearTimer(w.t); inflight.delete(f.id);
         if (f.ok) w.resolve(f.payload);
         else w.reject(Object.assign(new Error(str(f.error?.message, 200) ?? "gateway error"), { code: str(f.error?.code, 60) ?? "error", refused: true,
-          reason: str(f.error?.details?.reason, 60), retryAfterMs: int(f.error?.details?.retryAfterMs) }));
+          reason: str(f.error?.details?.reason, 60), retryAfterMs: int(f.error?.details?.retryAfterMs) ?? int(f.error?.retryAfterMs) }));
         return;
       }
       if (f?.type !== "event") return;

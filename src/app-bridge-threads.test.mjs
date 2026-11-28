@@ -21,6 +21,9 @@ const K3 = "33333333-3333-4333-8333-333333333333";
 const OWNER = "+966500000001";
 const EPOCH = "a1b2c3d4e5f6";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** A deadline: a test that would otherwise hang fails with a clear assertion instead (fix round 3, item 10). */
+const within = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new assert.AssertionError({ message: `${what}: no answer within ${ms} ms` })), ms))]);
+const T0 = Date.now(); // engine row times are wall-clock ms (the 30 s textPending bound reads them)
 const until = async (fn, ms = 2000) => { const t = Date.now(); while (!fn()) { if (Date.now() - t > ms) throw new Error("timeout"); await sleep(5); } };
 const sha = async (s) => (await import("node:crypto")).createHash("sha256").update(s).digest("hex");
 
@@ -99,7 +102,7 @@ function fakeHttp() {
 }
 
 const W = 40; // the accept window in these tests (the real default, RECENT_ACCEPT_MS = 3 s, is tested on its own)
-async function bridge({ threads = true, link = fakeLink(), writeLink = fakeWriteLink(), httpGw = fakeHttp(), gatewayCall, now, recentAcceptMs = W, stateDir } = {}) {
+async function bridge({ threads = true, link = fakeLink(), writeLink = fakeWriteLink(), httpGw = fakeHttp(), gatewayCall, now, recentAcceptMs = W, stateDir, log } = {}) {
   const calls = [];
   const gc = gatewayCall ?? (async (method, params) => {
     calls.push({ method, params });
@@ -107,7 +110,7 @@ async function bridge({ threads = true, link = fakeLink(), writeLink = fakeWrite
     if (method === "models.list") return { models: [{ id: "echo", provider: "mock", available: true }, { id: "echo2", provider: "mock", available: true }] };
     if (method === "sessions.patch") return { ok: true };
     if (method === "sessions.reset") return { ok: true, key: params.key };
-    if (method === "sessions.search") return { results: params.sessionKeys.map((k, i) => ({ sessionKey: k, messageId: `msg00${i}x`, role: "user", timestamp: 5, snippet: "hello there" })) };
+    if (method === "sessions.search") return { results: params.sessionKeys.map((k, i) => ({ sessionKey: k, messageId: `msg00${i}x`, role: "user", timestamp: T0 + 5, snippet: "hello there" })) };
     throw new Error(`unexpected ${method}`);
   });
   // like the engine: an accepted chat.send creates the conversation's session (seen by describe shortly after the ack)
@@ -119,7 +122,7 @@ async function bridge({ threads = true, link = fakeLink(), writeLink = fakeWrite
     return ack;
   };
   const router = createAppBridge({ token: APP_TOKEN, gatewayUrl: "http://gw.invalid", gatewayToken: "synthetic-gateway-token-0123456789abcdef",
-    configPath: "/nonexistent/openclaw.json", fetchImpl: httpGw.fetch, gatewayCall: gc, link, writeLink, ...(stateDir ? { stateDir } : {}), env: threads ? { BASHT_THREADS: "on" } : {}, ...(recentAcceptMs === null ? {} : { recentAcceptMs }), ...(now ? { now } : {}) });
+    configPath: "/nonexistent/openclaw.json", fetchImpl: httpGw.fetch, gatewayCall: gc, link, writeLink, ...(stateDir ? { stateDir } : {}), ...(log ? { log } : {}), env: threads ? { BASHT_THREADS: "on" } : {}, ...(recentAcceptMs === null ? {} : { recentAcceptMs }), ...(now ? { now } : {}) });
   const app = express(); app.use("/app/v1", router);
   const server = http.createServer(app);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -477,7 +480,7 @@ test("reconciliation read: GET /threads/:tid/sends/:K reports the '<K>:user' row
   const b = await bridge();
   try {
     const key = `agent:main:app:owner:${A}`;
-    b.link.history[key] = { messages: [{ role: "user", idempotencyKey: `${K1}:user`, timestamp: 5, __openclaw: { id: "row0001" } }] };
+    b.link.history[key] = { messages: [{ role: "user", idempotencyKey: `${K1}:user`, timestamp: T0 + 5, __openclaw: { id: "row0001" } }] };
     b.link.waits[K1] = "ok";
     const r = await b.call("GET", `/threads/${A}/sends/${K1}?since=1`);
     assert.deepEqual(r.json, { ok: true, thread: A, runId: K1, found: true, complete: true, wait: "ok", boot: EPOCH });
@@ -506,8 +509,8 @@ test("runs: live text from the write link's chat events (filtered by qualified k
   } finally { await b.close(); }
   // the bridge restarted: nothing in memory; the engine still knows (history rows tagged with K, agent.wait)
   link.history[key] = { messages: [
-    { role: "user", idempotencyKey: `${K1}:user`, content: "hello", timestamp: 1, __openclaw: { id: "row0001" } },
-    { role: "assistant", content: [{ type: "text", text: "ack l3 done" }], stopReason: "stop", timestamp: 2, __openclaw: { id: "row0002", runId: K1 } }] };
+    { role: "user", idempotencyKey: `${K1}:user`, content: "hello", timestamp: T0 + 1, __openclaw: { id: "row0001" } },
+    { role: "assistant", content: [{ type: "text", text: "ack l3 done" }], stopReason: "stop", timestamp: T0 + 2, __openclaw: { id: "row0002", runId: K1 } }] };
   link.waits[K1] = "ok";
   const b2 = await bridge({ link });
   try {
@@ -521,10 +524,10 @@ test("resumed reply: a restart-continued run (continuation.source 'restart', ano
   const link = fakeLink();
   const key = `agent:main:app:owner:${A}`;
   link.history[key] = { messages: [
-    { role: "user", idempotencyKey: `${K1}:user`, content: "make the invoice", timestamp: 1, __openclaw: { id: "row0001" } },
-    { role: "assistant", content: [{ type: "text", text: "starting" }], timestamp: 2, __openclaw: { id: "row0002", runId: K1 } },
+    { role: "user", idempotencyKey: `${K1}:user`, content: "make the invoice", timestamp: T0 + 1, __openclaw: { id: "row0001" } },
+    { role: "assistant", content: [{ type: "text", text: "starting" }], timestamp: T0 + 2, __openclaw: { id: "row0002", runId: K1 } },
     // seq 3 = the hidden resume input (absent from chat.history, lab L5)
-    { role: "assistant", content: [{ type: "text", text: "continuing after restart" }], stopReason: "stop", timestamp: 4, __openclaw: { id: "row0004", runId: "run-r2-event", turnBoundary: true, continuation: { source: "restart" } } }] };
+    { role: "assistant", content: [{ type: "text", text: "continuing after restart" }], stopReason: "stop", timestamp: T0 + 4, __openclaw: { id: "row0004", runId: "run-r2-event", turnBoundary: true, continuation: { source: "restart" } } }] };
   const b = await bridge({ link });
   try {
     const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
@@ -712,8 +715,8 @@ test("I2: a run whose terminal event was missed (write link dropped/reconnected)
     assert.equal((await send(b, A, K1)).status, 202);
     b.writeLink.emit("chat", { runId: K1, sessionKey: key, seq: 1, state: "delta", deltaText: "par" });
     b.writeLink.isUp = () => false; // the link dropped: final/error/aborted never arrive on it
-    b.link.history[key] = { messages: [{ role: "user", idempotencyKey: `${K1}:user`, content: "hello", timestamp: 1, __openclaw: { id: "row0001" } },
-      { role: "assistant", content: [{ type: "text", text: "partial and then the full reply" }], stopReason: "stop", timestamp: 2, __openclaw: { id: "row0002", runId: K1 } }] };
+    b.link.history[key] = { messages: [{ role: "user", idempotencyKey: `${K1}:user`, content: "hello", timestamp: T0 + 1, __openclaw: { id: "row0001" } },
+      { role: "assistant", content: [{ type: "text", text: "partial and then the full reply" }], stopReason: "stop", timestamp: T0 + 2, __openclaw: { id: "row0002", runId: K1 } }] };
     b.link.waits[K1] = "ok";
     let r = await b.call("GET", `/threads/${A}/runs/${K1}`);
     assert.equal(r.json.status, "done"); assert.equal(r.json.text, "partial and then the full reply");
@@ -754,12 +757,12 @@ test("Codex: a resumed reply is bound to ITS turn: polling an earlier turn never
   const link = fakeLink();
   const key = `agent:main:app:owner:${A}`;
   link.history[key] = { messages: [
-    { role: "user", idempotencyKey: `${K1}:user`, content: "first", timestamp: 1, __openclaw: { id: "row0001" } },
-    { role: "assistant", content: [{ type: "text", text: "first reply" }], stopReason: "stop", timestamp: 2, __openclaw: { id: "row0002", runId: K1 } },
-    { role: "user", idempotencyKey: `${K2}:user`, content: "second", timestamp: 3, __openclaw: { id: "row0003" } },
-    { role: "assistant", content: [{ type: "text", text: "second, cut" }], timestamp: 4, __openclaw: { id: "row0004", runId: K2 } },
-    { role: "assistant", content: [{ type: "text", text: "second continued" }], stopReason: "stop", timestamp: 6, __openclaw: { id: "row0006", runId: "run-r2", continuation: { source: "restart" } } },
-    { role: "assistant", content: [{ type: "text", text: "someone else's run" }], timestamp: 7, __openclaw: { id: "row0007", runId: "run-other" } }] };
+    { role: "user", idempotencyKey: `${K1}:user`, content: "first", timestamp: T0 + 1, __openclaw: { id: "row0001" } },
+    { role: "assistant", content: [{ type: "text", text: "first reply" }], stopReason: "stop", timestamp: T0 + 2, __openclaw: { id: "row0002", runId: K1 } },
+    { role: "user", idempotencyKey: `${K2}:user`, content: "second", timestamp: T0 + 3, __openclaw: { id: "row0003" } },
+    { role: "assistant", content: [{ type: "text", text: "second, cut" }], timestamp: T0 + 4, __openclaw: { id: "row0004", runId: K2 } },
+    { role: "assistant", content: [{ type: "text", text: "second continued" }], stopReason: "stop", timestamp: T0 + 6, __openclaw: { id: "row0006", runId: "run-r2", continuation: { source: "restart" } } },
+    { role: "assistant", content: [{ type: "text", text: "someone else's run" }], timestamp: T0 + 7, __openclaw: { id: "row0007", runId: "run-other" } }] };
   link.waits[K1] = "ok";
   const b = await bridge({ link });
   try {
@@ -834,7 +837,7 @@ test("I4: thread media is served for a hex tid (an inline image of that conversa
   try {
     const key = `agent:main:app:owner:${A}`;
     const png = Buffer.alloc(80); Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png);
-    const row = { role: "user", content: [{ type: "text", text: "look" }, { type: "image", data: png.toString("base64"), mimeType: "image/png" }], timestamp: 1, __openclaw: { id: "imgrow001" } };
+    const row = { role: "user", content: [{ type: "text", text: "look" }, { type: "image", data: png.toString("base64"), mimeType: "image/png" }], timestamp: T0 + 1, __openclaw: { id: "imgrow001" } };
     b.link.history[key] = (p) => ({ messages: [row] });
     const h = await b.call("GET", `/threads/${A}/history`);
     const ref = h.json.messages[0].media[0].ref;
@@ -891,8 +894,9 @@ test("m5: a legacy reset under way makes a thread send to 'legacy' busy; legacy 
   try {
     const reset = b.call("POST", "/new", {});
     await until(() => !!resetGate);
-    assert.deepEqual((await send(b, "legacy", K1)).json, { ok: false, error: "busy", busyThread: "legacy" });
-    resetGate(); await reset;
+    try {
+      assert.deepEqual((await within(send(b, "legacy", K1), 3000, "thread send to legacy during /new")).json, { ok: false, error: "busy", busyThread: "legacy" });
+    } finally { resetGate(); await within(reset, 3000, "/new"); }
     await Promise.all([b.call("POST", "/thinking", { level: "low" }), b.call("POST", "/threads/legacy/thinking", { level: "high" })]);
     assert.deepEqual(timeline, ["start:low", "end:low", "start:high", "end:high"], "never interleaved");
   } finally { await b.close(); }
@@ -926,9 +930,9 @@ test("Codex: an OLDER turn behind a tool-heavy later turn is located by bounded 
     ? { role: "toolResult", toolCallId: `c${i}`, content: [], timestamp: t0 + i, __openclaw: { id: `tool${String(i).padStart(5, "0")}` } }
     : { role: "assistant", content: [{ type: "toolCall", id: `c${i + 1}`, name: "read" }], timestamp: t0 + i, __openclaw: { id: `tool${String(i).padStart(5, "0")}`, runId: K2 } }));
   const all = [
-    { role: "user", idempotencyKey: `${K1}:user`, content: "old question", timestamp: 1, __openclaw: { id: "old00001" } },
-    { role: "assistant", content: [{ type: "text", text: "old answer" }], stopReason: "stop", timestamp: 2, __openclaw: { id: "old00002", runId: K1 } },
-    { role: "user", idempotencyKey: `${K2}:user`, content: "new question", timestamp: 3, __openclaw: { id: "new00003" } },
+    { role: "user", idempotencyKey: `${K1}:user`, content: "old question", timestamp: T0 + 1, __openclaw: { id: "old00001" } },
+    { role: "assistant", content: [{ type: "text", text: "old answer" }], stopReason: "stop", timestamp: T0 + 2, __openclaw: { id: "old00002", runId: K1 } },
+    { role: "user", idempotencyKey: `${K2}:user`, content: "new question", timestamp: T0 + 3, __openclaw: { id: "new00003" } },
     ...tools(300, 4)];
   const pager = (hasOlderKnown = true, win = Infinity) => (p) => {
     if (!p.messageId) return { messages: all.slice(-p.limit), hasMore: all.length > p.limit };
@@ -959,8 +963,8 @@ test("Codex: an OLDER turn behind a tool-heavy later turn is located by bounded 
 });
 
 // ---------------------------------------------------------------- fix round 2: integration repro shapes (P2-B4-1-INTEGRATION) ----------
-const userRow = (K, id, t = 1) => ({ role: "user", idempotencyKey: `${K}:user`, content: "hello", timestamp: t, __openclaw: { id } });
-const replyRow = (K, id, text, t = 2, extra = {}) => ({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop", timestamp: t, __openclaw: { id, runId: K }, ...extra });
+const userRow = (K, id, t = T0 + 1) => ({ role: "user", idempotencyKey: `${K}:user`, content: "hello", timestamp: t, __openclaw: { id } });
+const replyRow = (K, id, text, t = T0 + 2, extra = {}) => ({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop", timestamp: t, __openclaw: { id, runId: K }, ...extra });
 
 test("BUG-1 (repro 1): a repeat send answered ack:\"ok\" after a restart (agent.wait times out) ends 'done' with the reply text, never 'running'", async () => {
   const link = fakeLink();
@@ -1012,7 +1016,7 @@ test("BUG-1 (repro 3): a gateway crash while the bridge stays up: the resumed tu
     assert.equal((await send(b, A, K1)).status, 202);
     // SIGKILL lost the partial reply under K; the engine resumed the turn in a new run (integration s7c)
     link.history[key] = { messages: [userRow(K1, "row0001"),
-      { role: "assistant", content: [{ type: "text", text: "RESUMED ack s7c" }], stopReason: "stop", timestamp: 5, __openclaw: { id: "row0005", runId: "1d963dd6-run", continuation: { source: "restart" } } }] };
+      { role: "assistant", content: [{ type: "text", text: "RESUMED ack s7c" }], stopReason: "stop", timestamp: T0 + 5, __openclaw: { id: "row0005", runId: "1d963dd6-run", continuation: { source: "restart" } } }] };
     await sleep(1600);
     const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
     assert.equal(r.json.status, "unknown"); assert.equal(r.json.interrupted, true);
@@ -1101,7 +1105,7 @@ test("round-2 edges: two real finals keep the FIRST; ack 'ok' is done even with 
     // a reply row of K that is NOT final (mid-turn text before a tool step, no stop reason): still running
     await sleep(W + 20);
     assert.equal((await send(b, A, K2)).status, 202);
-    b.link.history[key] = { messages: [userRow(K2, "row0010"), { role: "assistant", content: [{ type: "text", text: "let me check" }], stopReason: "toolUse", timestamp: 3, __openclaw: { id: "row0011", runId: K2 } }] };
+    b.link.history[key] = { messages: [userRow(K2, "row0010"), { role: "assistant", content: [{ type: "text", text: "let me check" }], stopReason: "toolUse", timestamp: T0 + 3, __openclaw: { id: "row0011", runId: K2 } }] };
     await sleep(1600);
     assert.equal((await b.call("GET", `/threads/${A}/runs/${K2}`)).json.status, "running");
     // ack "ok" with history unreadable and agent.wait timing out: done (no final will ever come)
@@ -1131,7 +1135,7 @@ test("N1 (R2-A): a missed final in a tool-heavy turn (>50 rows) finalises with t
   const b = await bridge({ link });
   try {
     assert.equal((await send(b, A, K1)).status, 202);
-    const all = [userRow(K1, "row0001"), ...toolRowsN(60, 10), { role: "assistant", content: [{ type: "text", text: "FINAL ANSWER" }], stopReason: "stop", timestamp: 100, __openclaw: { id: "row9999", runId: K1 } }];
+    const all = [userRow(K1, "row0001"), ...toolRowsN(60, 10), { role: "assistant", content: [{ type: "text", text: "FINAL ANSWER" }], stopReason: "stop", timestamp: T0 + 100, __openclaw: { id: "row9999", runId: K1 } }];
     link.history[key] = (p) => {
       if (!p.messageId) return { messages: all.slice(-p.limit), hasMore: all.length > p.limit };
       const at = all.findIndex((m) => m.__openclaw.id === p.messageId);
@@ -1157,7 +1161,7 @@ test("N1 (R2-B): the run ends between reads: agent.wait is read FIRST; text neve
     const orig = link.request.bind(link);
     link.request = async (m, p, o) => { if (m === "agent.wait" || m === "chat.history") order.push(m); return orig(m, p, o); };
     link.history[key] = () => (++reads === 1 ? { messages: [userRow(K1, "row0001")] }
-      : { messages: [userRow(K1, "row0001"), { role: "assistant", content: [{ type: "text", text: "FINAL" }], stopReason: "stop", timestamp: 2, __openclaw: { id: "row0002", runId: K1 } }] });
+      : { messages: [userRow(K1, "row0001"), { role: "assistant", content: [{ type: "text", text: "FINAL" }], stopReason: "stop", timestamp: T0 + 2, __openclaw: { id: "row0002", runId: K1 } }] });
     link.waits[K1] = "ok"; // terminal, but the first history page does not have the reply row yet
     await sleep(1600);
     const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
@@ -1183,8 +1187,8 @@ test("N1: a notice-only final (no reply text in the event) is pending and filled
 test("Codex: the resumed reply text is the continuation's answer, never a trailing engine status notice", async () => {
   const link = fakeLink(); const key = `agent:main:app:owner:${A}`;
   link.history[key] = { messages: [userRow(K1, "row0001"),
-    { role: "assistant", content: [{ type: "text", text: "continued answer" }], stopReason: "stop", timestamp: 5, __openclaw: { id: "row0005", runId: "run-r2", continuation: { source: "restart" } } },
-    { role: "assistant", content: [{ type: "text", text: "↪️ Model Fallback: x", openclawStatusNotice: true }], timestamp: 6, __openclaw: { id: "row0006", runId: "run-r2" } }] };
+    { role: "assistant", content: [{ type: "text", text: "continued answer" }], stopReason: "stop", timestamp: T0 + 5, __openclaw: { id: "row0005", runId: "run-r2", continuation: { source: "restart" } } },
+    { role: "assistant", content: [{ type: "text", text: "↪️ Model Fallback: x", openclawStatusNotice: true }], timestamp: T0 + 6, __openclaw: { id: "row0006", runId: "run-r2" } }] };
   const b = await bridge({ link });
   try {
     const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
@@ -1199,7 +1203,7 @@ test("Codex: an UNCACHED run whose turn holds K's final reply (stopReason stop) 
   try {
     const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
     assert.equal(r.json.status, "done"); assert.equal(r.json.text, "finished before the restart");
-    link.history[key] = { messages: [userRow(K1, "row0001"), { role: "assistant", content: [{ type: "text", text: "let me check" }], stopReason: "toolUse", timestamp: 2, __openclaw: { id: "row0002", runId: K1 } }] };
+    link.history[key] = { messages: [userRow(K1, "row0001"), { role: "assistant", content: [{ type: "text", text: "let me check" }], stopReason: "toolUse", timestamp: T0 + 2, __openclaw: { id: "row0002", runId: K1 } }] };
     assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.status, "unknown", "a non-final row is not completion");
   } finally { await b.close(); }
 });
@@ -1252,13 +1256,14 @@ test("N6 (#24): /threads/legacy/reset holds the SEND MUTEX: a thread send arrivi
   const b = await bridge({ link, gatewayCall: gc });
   try {
     const reset = b.call("POST", "/threads/legacy/reset", {});
-    await until(() => !!release);
+    await within(until(() => !!release), 3000, "reset reached sessions.reset");
     const s = send(b, B, K1);
-    await sleep(100);
-    assert.equal(b.writeLink.sends.length, 0, "no write while the reset runs");
-    release();
-    assert.equal((await reset).status, 200);
-    assert.equal((await s).status, 202);
+    try {
+      await sleep(100);
+      assert.equal(b.writeLink.sends.length, 0, "no write while the reset runs");
+    } finally { release(); }
+    assert.equal((await within(reset, 3000, "legacy reset")).status, 200);
+    assert.equal((await within(s, 3000, "the send after the reset")).status, 202);
     assert.equal(b.writeLink.sends.length, 1);
   } finally { await b.close(); }
 });
@@ -1276,11 +1281,12 @@ test("N6 (#38): a RESEND to 'legacy' during legacy /new is busy (legacy), nothin
   const b = await bridge({ link, gatewayCall: gc });
   try {
     const reset = b.call("POST", "/new", {});
-    await until(() => !!release);
-    const r = await b.call("POST", `/threads/legacy/sends/${K1}/resend`, { message: "hello", originalAt: Date.now() - 1000, sessionSha256: await sha("s") });
-    assert.deepEqual(r.json, { ok: false, error: "busy", busyThread: "legacy" });
-    assert.equal(b.writeLink.sends.length, 0);
-    release(); await reset;
+    await within(until(() => !!release), 3000, "/new reached sessions.reset");
+    try {
+      const r = await within(b.call("POST", `/threads/legacy/sends/${K1}/resend`, { message: "hello", originalAt: Date.now() - 1000, sessionSha256: await sha("s") }), 3000, "resend to legacy during /new");
+      assert.deepEqual(r.json, { ok: false, error: "busy", busyThread: "legacy" });
+      assert.equal(b.writeLink.sends.length, 0);
+    } finally { release(); await within(reset, 3000, "/new"); }
   } finally { await b.close(); }
 });
 
@@ -1290,8 +1296,8 @@ test("Codex (7f6843e): agent.wait ok before the final row is readable: a toolUse
   const b = await bridge({ link });
   try {
     assert.equal((await send(b, A, K1)).status, 202);
-    const preamble = { role: "assistant", content: [{ type: "text", text: "let me look that up" }, { type: "toolCall", id: "c1", name: "read" }], stopReason: "toolUse", timestamp: 2, __openclaw: { id: "row0002", runId: K1 } };
-    const textOnlyPreamble = { role: "assistant", content: [{ type: "text", text: "one moment" }], stopReason: "toolUse", timestamp: 3, __openclaw: { id: "row0003", runId: K1 } };
+    const preamble = { role: "assistant", content: [{ type: "text", text: "let me look that up" }, { type: "toolCall", id: "c1", name: "read" }], stopReason: "toolUse", timestamp: T0 + 2, __openclaw: { id: "row0002", runId: K1 } };
+    const textOnlyPreamble = { role: "assistant", content: [{ type: "text", text: "one moment" }], stopReason: "toolUse", timestamp: T0 + 3, __openclaw: { id: "row0003", runId: K1 } };
     link.history[key] = { messages: [userRow(K1, "row0001"), preamble, textOnlyPreamble] };
     link.waits[K1] = "ok";
     await sleep(1600);
@@ -1304,15 +1310,15 @@ test("Codex (7f6843e): agent.wait ok before the final row is readable: a toolUse
   // the terminal stop reasons count as final; toolUse / restart / none do not
   const { isFinalReply } = await import("./app-bridge-threads.js");
   const row = (stopReason) => ({ role: "assistant", content: [{ type: "text", text: "x" }], stopReason });
-  for (const r of ["stop", "end_turn", "length", "error", "aborted", "timeout", "cancelled"]) assert.equal(isFinalReply(row(r)), true, r);
-  for (const r of ["toolUse", "restart", undefined, "rpc", "STOP"]) assert.equal(isFinalReply(row(r)), false, String(r));
+  for (const r of ["stop", "end_turn", "length", "max_tokens", "error", "timeout", "blocked", "aborted", "rpc", "cancelled", "superseded"]) assert.equal(isFinalReply(row(r)), true, r);
+  for (const r of ["toolUse", "restart", undefined, "STOP", "other"]) assert.equal(isFinalReply(row(r)), false, String(r));
 });
 
 
 test("Codex (f0b6276 :561): an UNCACHED terminal run with only a toolUse preamble is done + textPending, never the preamble as its answer", async () => {
   const link = fakeLink(); const key = `agent:main:app:owner:${A}`;
   link.history[key] = { messages: [userRow(K1, "row0001"),
-    { role: "assistant", content: [{ type: "text", text: "Let me check" }], stopReason: "toolUse", timestamp: 2, __openclaw: { id: "row0002", runId: K1 } }] };
+    { role: "assistant", content: [{ type: "text", text: "Let me check" }], stopReason: "toolUse", timestamp: T0 + 2, __openclaw: { id: "row0002", runId: K1 } }] };
   link.waits[K1] = "ok";
   const b = await bridge({ link }); // wrapper restart / cache eviction: no live record
   try {
@@ -1327,7 +1333,7 @@ test("Codex (f0b6276 :561): an UNCACHED terminal run with only a toolUse preambl
   const pre = { role: "assistant", content: [{ type: "text", text: "pre" }], stopReason: "toolUse", __openclaw: { runId: K1 } };
   assert.equal(runOutcome({ live: null, wait: "timeout", seg: { state: "found", rows: [pre] }, K: K1, messageText: mt }).status, "unknown");
   const e = runOutcome({ live: null, wait: "error", seg: { state: "found", rows: [] }, K: K1, messageText: mt });
-  assert.deepEqual([e.status, e.text, e.textPending], ["error", "", true]);
+  assert.deepEqual([e.status, e.text, e.textPending], ["error", "", false], "F2b: an error without a final row settles, never pending");
 });
 
 test("Codex (f0b6276 :393): /threads/legacy/history pages across a reset with the reset-ledger cursor (as legacy /history)", async () => {
@@ -1337,10 +1343,10 @@ test("Codex (f0b6276 :393): /threads/legacy/history pages across a reset with th
   fs.writeFileSync(path.join(dir, "app-bridge", "resets.json"), JSON.stringify([{ resetId: "reset0001", anchorId: "before0002", at: 5 }]));
   const lkey = "agent:main:app:owner";
   const beforeRows = [
-    { role: "user", content: "old question", timestamp: 1, __openclaw: { id: "before0001" } },
-    { role: "assistant", content: [{ type: "text", text: "old answer" }], stopReason: "stop", timestamp: 2, __openclaw: { id: "before0002" } }];
-  const resetRow = { role: "system", content: "", timestamp: 3, __openclaw: { id: "reset0001", kind: "reset" } };
-  const afterRows = [{ role: "user", content: "new question", timestamp: 4, __openclaw: { id: "after0001" } }];
+    { role: "user", content: "old question", timestamp: T0 + 1, __openclaw: { id: "before0001" } },
+    { role: "assistant", content: [{ type: "text", text: "old answer" }], stopReason: "stop", timestamp: T0 + 2, __openclaw: { id: "before0002" } }];
+  const resetRow = { role: "system", content: "", timestamp: T0 + 3, __openclaw: { id: "reset0001", kind: "reset" } };
+  const afterRows = [{ role: "user", content: "new question", timestamp: T0 + 4, __openclaw: { id: "after0001" } }];
   const link = fakeLink();
   link.history[lkey] = { messages: [resetRow, ...afterRows] }; // the engine's default projection starts at the reset row
   const gc = async (method, params) => {
@@ -1359,4 +1365,133 @@ test("Codex (f0b6276 :393): /threads/legacy/history pages across a reset with th
     assert.equal((await b.call("GET", `/threads/legacy/history?before=before0002.reset0001`)).status, 200, "the dotted ledger cursor is accepted for legacy");
     assert.equal((await b.call("GET", `/threads/${A}/history?before=before0002.reset0001`)).status, 400, "but never for a thread (no ledger there)");
   } finally { await b.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+// ---------------------------------------------------------------- fix round 3 (final review F1-F4, integration re-run NEW-1..5) -------
+
+test("F1: after an ack_lost write that never reached the engine, the run becomes 'unknown' once the window passes (never 'running' for ever, never not_written)", async () => {
+  let clock = Date.now();
+  const link = fakeLink();
+  const b = await bridge({ link, now: () => clock });
+  try {
+    b.writeLink.behave = () => { throw Object.assign(new Error("ack_lost"), { code: "ack_lost" }); };
+    assert.equal((await send(b, A, K1)).json.reason, "ack_lost");
+    let r = await b.call("GET", `/threads/${A}/runs/${K1}`); // history empty (complete), agent.wait timeout
+    assert.equal(r.json.status, "running", "inside the window: still possibly arriving");
+    clock += 31_000;
+    r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.equal(r.json.status, "unknown"); assert.notEqual(r.json.error, "not_written");
+    link.waits[K1] = "pending"; clock += 2000;
+    assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.status, "queued", "pending is evidence of acceptance");
+  } finally { await b.close(); }
+});
+
+test("F4: a queued run (agent.wait pending) before its user row exists answers 'queued', not 404", async () => {
+  const link = fakeLink();
+  link.waits[K1] = "pending";
+  const b = await bridge({ link });
+  try {
+    const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.equal(r.status, 200); assert.equal(r.json.status, "queued"); assert.equal(r.json.located, false);
+    delete link.waits[K1];
+    assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).status, 404, "without any evidence: still 404");
+  } finally { await b.close(); }
+});
+
+test("F3: an aborted run read without a live record is 'stopped' with its partial (the gateway-injected abort row), not 'done'", async () => {
+  const link = fakeLink(); const key = `agent:main:app:owner:${A}`;
+  link.history[key] = { messages: [userRow(K1, "row0001"),
+    { role: "assistant", content: [{ type: "text", text: "PARTIAL" }], stopReason: "stop", provider: "openclaw", model: "gateway-injected", idempotencyKey: K1, openclawAbort: { aborted: true, origin: "rpc" }, timestamp: T0 + 2, __openclaw: { id: "row0002" } }] };
+  const b = await bridge({ link });
+  try {
+    const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.equal(r.json.status, "stopped"); assert.equal(r.json.text, "PARTIAL");
+  } finally { await b.close(); }
+});
+
+test("NEW-4: an interrupted run polled inside the 1.5 s throttle keeps its last decided outcome (no flapping to the raw live record)", async () => {
+  const link = fakeLink(); const key = `agent:main:app:owner:${A}`;
+  const b = await bridge({ link });
+  try {
+    assert.equal((await send(b, A, K1)).status, 202);
+    link.history[key] = { messages: [userRow(K1, "row0001"),
+      { role: "assistant", content: [{ type: "text", text: "RESUMED" }], stopReason: "stop", timestamp: T0 + 5, __openclaw: { id: "row0005", runId: "run-c2", continuation: { source: "restart" } } }] };
+    const seen = [];
+    for (let i = 0; i < 6; i++) {
+      const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+      seen.push([r.json.status, r.json.interrupted, r.json.resumed?.runId ?? null]);
+      await sleep(i % 2 ? 1600 : 200);
+    }
+    assert.deepEqual(seen, Array(6).fill(["unknown", true, "run-c2"]));
+  } finally { await b.close(); }
+});
+
+test("#47: a live run whose newest history page cannot be read is 'unknown' for that poll (never 'absent' -> done + textPending)", async () => {
+  const link = fakeLink();
+  const b = await bridge({ link });
+  try {
+    assert.equal((await send(b, A, K1)).status, 202);
+    link.failHistory = true; link.waits[K1] = "ok";
+    const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.deepEqual([r.json.status, r.json.textPending, r.json.located], ["unknown", undefined, false]);
+  } finally { await b.close(); }
+});
+
+test("NEW-2: a final event without a message, then the gateway-injected '⚠️ Exec failed', never replace K's real final row", async () => {
+  const link = fakeLink(); const key = `agent:main:app:owner:${A}`;
+  const b = await bridge({ link });
+  try {
+    assert.equal((await send(b, A, K1)).status, 202);
+    b.writeLink.emit("chat", { runId: K1, sessionKey: key, seq: 1, state: "final" });
+    b.writeLink.emit("chat", { runId: K1, sessionKey: key, seq: 2, state: "final", message: { role: "assistant", content: [{ type: "text", text: "⚠️ Exec failed" }], stopReason: "stop", api: "openai-responses", provider: "openclaw", model: "gateway-injected", idempotencyKey: K1, openclawDelivery: { replyToId: K1 } } });
+    link.history[key] = { messages: [userRow(K1, "row0001"), replyRow(K1, "row0002", "TOOL_RESULT:Exec denied (user-denied)"),
+      { role: "assistant", content: [{ type: "text", text: "⚠️ Exec failed" }], stopReason: "stop", provider: "openclaw", model: "gateway-injected", idempotencyKey: K1, openclawDelivery: { replyToId: K1 }, timestamp: T0 + 3, __openclaw: { id: "row0003", idempotencyKey: K1 } }] };
+    const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.equal(r.json.status, "done"); assert.equal(r.json.text, "TOOL_RESULT:Exec denied (user-denied)");
+  } finally { await b.close(); }
+});
+
+test("NEW-1: the pre-check refused because the engine is still starting is 503 engine_starting, with NO 'every send blocked' alarm", async () => {
+  const warnings = [];
+  const link = fakeLink();
+  const orig = link.request.bind(link);
+  link.request = async (m, p, o) => {
+    if (m === "agent.wait") throw Object.assign(new Error("agent.wait unavailable during gateway startup"), { code: "UNAVAILABLE", refused: true, retryAfterMs: 250 });
+    return orig(m, p, o);
+  };
+  const b = await bridge({ link, log: { warn: (_c, msg) => warnings.push(msg), info() {} } });
+  try {
+    assert.deepEqual((await send(b, A, K1)).json, { ok: false, error: "engine_starting", retryAfterMs: 250 });
+    assert.ok(!warnings.some((w) => /every thread send is blocked/.test(w)), warnings.join("|"));
+    assert.equal(b.writeLink.sends.length, 0);
+  } finally { await b.close(); }
+  // a NON-startup refusal of the pre-check is still precheck_refused, with the alarm
+  const link2 = fakeLink(); const w2 = [];
+  const o2 = link2.request.bind(link2);
+  link2.request = async (m, p, o) => { if (m === "agent.wait") throw Object.assign(new Error("missing scope"), { code: "INVALID_REQUEST", refused: true }); return o2(m, p, o); };
+  const b2 = await bridge({ link: link2, log: { warn: (_c, msg) => w2.push(msg), info() {} } });
+  try {
+    assert.equal((await send(b2, A, K1)).json.reason, "precheck_refused");
+    assert.ok(w2.some((w) => /every thread send is blocked/.test(w)));
+  } finally { await b2.close(); }
+});
+
+test("NEW-5: POST /approvals/:id answers a thread approval as session 'app' with its thread, like the list", async () => {
+  const link = fakeLink();
+  link.pendingKind = () => "exec";
+  link.approvalThreadOf = (id) => (id === "approval-t-0001" ? A : "unknown");
+  const orig = link.request.bind(link);
+  link.request = async (m, p, o) => {
+    if (m === "approval.resolve") return { applied: true, approval: { id: p.id, status: "resolved", decision: p.decision, presentation: { kind: "exec" }, source: { sessionKey: `agent:main:app:owner:${A}` } } };
+    return orig(m, p, o);
+  };
+  const b = await bridge({ link });
+  const off = await bridge({ link, threads: false });
+  try {
+    const r = await b.call("POST", "/approvals/approval-t-0001", { decision: "deny" });
+    assert.equal(r.json.approval.session, "app"); assert.equal(r.json.approval.thread, A);
+    const r0 = await off.call("POST", "/approvals/approval-t-0001", { decision: "deny" });
+    assert.equal(r0.json.approval.session, "other", "flag off: unchanged"); assert.ok(!("thread" in r0.json.approval));
+  } finally { await b.close(); await off.close(); }
 });

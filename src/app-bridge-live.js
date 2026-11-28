@@ -119,8 +119,15 @@ export function createLiveRoutes({ link, log, threads = false }) {
         }
       }
       const r = await link.request("approval.resolve", { id, kind, decision });
+      const view = decidedView(r?.approval);
+      // B4 (flag on, NEW-5): the same classification as the list and history: an app conversation's approval is the app's
+      if (threads && view) {
+        const known = link.approvalThreadOf?.(id);
+        view.thread = known && known !== "unknown" ? known : approvalThread(r?.approval?.source?.sessionKey);
+        if (view.thread !== null && view.thread !== "unknown") view.session = "app";
+      }
       link.forgetApproval(id);
-      res.json({ ok: true, applied: r?.applied === true, approval: decidedView(r?.approval) });
+      res.json({ ok: true, applied: r?.applied === true, approval: view });
     } catch (err) {
       if (err?.refused) {
         const notFound = err.reason === "APPROVAL_NOT_FOUND" || /not found|expired/i.test(err.message ?? "");

@@ -64,65 +64,126 @@ export function userRowRunId(m) {
 /** A reply row's run id when it is a chat.send run (= clientMsgId), else null (HTTP rows carry chatcmpl_… ids). */
 export const assistantRunId = (m) => (m?.role === "assistant" && typeof m.__openclaw?.runId === "string" && CLIENT_MSG_ID_RE.test(m.__openclaw.runId) ? m.__openclaw.runId : null);
 /**
- * The stop reasons that END a turn in OpenClaw 2026.11.10 (dist: stop, length, error, aborted, timeout, cancelled; end_turn from
- * providers that report it). NOT final: "toolUse" (a preamble before a tool step), "restart" (cut by a restart), none at all.
+ * How a row ENDS a run, by its stopReason (OpenClaw 2026.11.10: the dist compares stop, length, error, aborted, toolUse, restart,
+ * timeout, rpc, cancelled; providers report end_turn / max_tokens; the review lists blocked and superseded). One table, here:
+ *   done     a final reply:            stop, end_turn, length, max_tokens (length / max_tokens: final but TRUNCATED)
+ *   error    final, the run failed:    error, timeout, blocked (refused by a before_agent_run hook)
+ *   stopped  final, the run stopped:   aborted, rpc (chat.abort), cancelled, superseded (replaced by a newer run)
+ * NOT final: toolUse (a preamble before a tool step), restart (cut by a restart), none / anything else.
  */
-export const FINAL_STOP_REASONS = Object.freeze(new Set(["stop", "end_turn", "length", "error", "aborted", "timeout", "cancelled"]));
-/** K's final reply row: an assistant row with a final stop reason, no tool call still pending, not a status notice. */
-export function isFinalReply(m) {
-  if (m?.role !== "assistant" || isStatusNotice(m)) return false;
+export const STOP_CLASS = Object.freeze({
+  stop: "done", end_turn: "done", length: "done", max_tokens: "done",
+  error: "error", timeout: "error", blocked: "error",
+  aborted: "stopped", rpc: "stopped", cancelled: "stopped", superseded: "stopped",
+});
+export const TRUNCATED_STOPS = Object.freeze(new Set(["length", "max_tokens"]));
+export const FINAL_STOP_REASONS = Object.freeze(new Set(Object.keys(STOP_CLASS)));
+/** The injected partial of an aborted run (gateway-injected, `openclawAbort.aborted`): K STOPPED, its text is the partial (F3). */
+export const isAbortPartial = (m) => m?.role === "assistant" && m.openclawAbort?.aborted === true;
+/**
+ * The class a row ends its run with ("done" | "error" | "stopped"), or null when it does not end it: not an assistant row, an
+ * engine notice, a tool call still pending (whatever its stopReason), or a non-final stopReason.
+ */
+export function stopClass(m) {
+  if (m?.role !== "assistant") return null;
+  if (isAbortPartial(m)) return "stopped";
+  if (isStatusNotice(m)) return null;
   const calls = Array.isArray(m.content) && m.content.some((p) => p?.type === "toolCall" || p?.type === "tool_use");
-  return !calls && FINAL_STOP_REASONS.has(m.stopReason);
+  if (calls) return null;
+  return Object.hasOwn(STOP_CLASS, m.stopReason) ? STOP_CLASS[m.stopReason] : null;
 }
-const TERMINAL = new Set(["done", "error", "stopped"]);
+/** K's final row: any row that ends the run (stopClass not null). */
+export const isFinalReply = (m) => stopClass(m) !== null;
 
 /**
- * THE run-outcome rule (one pure function; decision table in docs/BASHT_APP_BRIDGE.md "Run outcome"). Nothing is read or written here.
- *   live  null (no record: wrapper restart / eviction) | { status: running|done|error|stopped, text, finalText } from chat events
- *         (finalText: the first non-notice final reply event arrived; then the run is SETTLED and the engine is not consulted)
- *   wait  agent.wait {runId:K, timeoutMs:0}: "ok" | "error" | "timeout" | "pending" | null (no answer)
- *   seg   { state: "found", rows } (K's user-turn segment: after K's user row, up to the next user row) | { state: "absent" }
- *         (paging read the whole history: K's user row is not in this conversation) | { state: "unreachable" } (could not tell)
- * Returns { status, text, textPending, interrupted, resumed, located } or { notFound: true } (uncached and absent).
- * - A FINAL row: K's own assistant row with a terminal stopReason (FINAL_STOP_REASONS), no pending tool call, not a status notice.
- * - Continuations: rows with continuation.source "restart" and a runId other than K, INSIDE the segment; the LATEST one (in row
- *   order) is the resumed reply; its text is ITS final row only. A later user turn is outside the segment by construction.
+ * Engine notices, never the model's reply (data-driven: every notice shape observed in the lab and integration evidence is listed
+ * HERE, and nowhere else). A matching final event or history row never becomes a run's text.
  */
-export function runOutcome({ live, wait, seg, K, messageText }) {
+export const ENGINE_NOTICE_RULES = Object.freeze([
+  // "↪️ Model Fallback: …" (integration BUG-2): every content part flagged openclawStatusNotice
+  { id: "status-notice", test: (m) => Array.isArray(m?.content) && m.content.length > 0 && m.content.every((p) => p && typeof p === "object" && p.openclawStatusNotice === true) },
+  // "⚠️ Exec failed" after a denied exec (integration NEW-2): a transcript-only gateway-injected assistant message
+  { id: "gateway-injected", test: (m) => m?.provider === "openclaw" && m?.model === "gateway-injected" && !m?.openclawAbort },
+  // a channel delivery mirror (the same transcript-only class in the engine: provider openclaw, model delivery-mirror)
+  { id: "delivery-mirror", test: (m) => m?.provider === "openclaw" && m?.model === "delivery-mirror" },
+]);
+export function isStatusNotice(m) {
+  return !!m && typeof m === "object" && ENGINE_NOTICE_RULES.some((r) => r.test(m));
+}
+
+const TERMINAL = new Set(["done", "error", "stopped"]);
+/** F1: without any evidence that the engine accepted K (no "<K>:user", agent.wait neither ok/error nor pending), a live record
+ * stops claiming "running" this long after it was created: "unknown" (never not_written: that is not proven). */
+export const ACCEPT_EVIDENCE_MS = 30_000;
+/** F2: a run the engine says is done whose final row never becomes readable stops being textPending this long after K's last row. */
+export const TEXT_PENDING_MAX_MS = 30_000;
+
+/** The rows of run `runId` in a segment: tagged with its runId, or an assistant row carrying its idempotency key (injected rows). */
+const rowsOfRun = (rows, runId) => rows.filter((m) => m?.__openclaw?.runId === runId || (m?.role === "assistant" && (m.idempotencyKey ?? m.__openclaw?.idempotencyKey) === runId));
+
+/**
+ * THE run-outcome rule (one pure function; decision table in docs/BASHT_APP_BRIDGE.md "Run outcome"). Nothing is read or written.
+ *   live  null | { status: running|done|error|stopped, text, finalText, startedAt } from chat events (settled = finalText + terminal)
+ *   wait  agent.wait {runId:K, timeoutMs:0}: "ok" | "error" | "timeout" | "pending" | null (no answer)
+ *   seg   { state: "found", rows, userAt } | { state: "absent" } (the whole history read: K is not there) | { state: "unreachable" }
+ *   now   the clock (ms)
+ * Returns { status: running|queued|done|error|stopped|unknown, text, textPending, interrupted, resumed, located, truncated?, incomplete? }
+ * or { notFound: true }.
+ */
+export function runOutcome({ live, wait, seg, K, messageText, now = Date.now() }) {
   const settled = !!live && live.finalText === true && TERMINAL.has(live.status);
   const liveTerminal = !!live && TERMINAL.has(live.status);
-  if (!live && seg.state === "absent") return { notFound: true };
-  if (seg.state !== "found") {
-    // cached and absent: the user row is not visible yet (just sent): the live state; unreachable: honest unknown unless settled
-    if (settled) return { status: live.status, text: live.text, textPending: false, interrupted: false, resumed: null, located: seg.state !== "unreachable" };
-    if (seg.state === "unreachable") return { status: liveTerminal ? live.status : "unknown", text: "", textPending: liveTerminal, interrupted: false, resumed: null, located: false };
-    const status = liveTerminal ? live.status : wait === "ok" ? "done" : wait === "error" ? "error" : live.status;
-    return { status, text: status === "running" ? live.text : "", textPending: TERMINAL.has(status), interrupted: false, resumed: null, located: true };
+  const out = (status, text, textPending, extra = {}) => ({ status, text, textPending, interrupted: false, resumed: null, located: true, ...extra });
+  if (seg.state === "absent") {
+    if (settled) return out(live.status, live.text, false);
+    if (!live) return wait === "pending" ? out("queued", "", false, { located: false }) : { notFound: true }; // F4
+    if (liveTerminal) return out(live.status, live.status === "done" ? "" : live.text, live.status === "done");
+    if (wait === "ok") return out("done", "", true);
+    if (wait === "error") return out("error", "", false);
+    if (wait === "pending") return out("queued", live.text, false);
+    // F1: no "<K>:user" after a complete read and no engine run: after the window, the honest answer is unknown, not running
+    if (now - (live.startedAt ?? now) > ACCEPT_EVIDENCE_MS) return out("unknown", "", false);
+    return out(live.status, live.text, false);
+  }
+  if (seg.state === "unreachable") {
+    if (settled) return out(live.status, live.text, false, { located: false });
+    if (liveTerminal) return out(live.status, live.status === "done" ? "" : live.text, live.status === "done", { located: false });
+    return out("unknown", "", false, { located: false });
   }
   const rows = seg.rows;
-  const finalOf = (runId) => rows.filter((m) => m?.__openclaw?.runId === runId).findLast((m) => isFinalReply(m)) ?? null;
+  const finalOf = (runId) => rowsOfRun(rows, runId).findLast((m) => isFinalReply(m)) ?? null;
+  const kRows = rowsOfRun(rows, K);
   const kFinal = finalOf(K);
   const conts = rows.filter((m) => isResumedRow(m) && m.__openclaw?.runId !== K).map((m) => m.__openclaw.runId);
   const latest = conts.length ? conts.at(-1) : null;
   const latestFinal = latest ? finalOf(latest) : null;
+  // the latest continuation's text only from ITS final row (#32b: never its partial)
   const resumed = latest ? { runId: String(latest).slice(0, 100), text: latestFinal ? messageText(latestFinal) : "", textPending: !latestFinal } : null;
+  const extra = { interrupted: latest !== null, resumed };
+  if (settled) return { ...out(live.status, live.text, false), ...extra };
   let status;
-  if (settled || liveTerminal) status = live.status;
-  else if (kFinal) status = wait === "error" ? "error" : "done";
+  if (liveTerminal) status = live.status;
+  else if (kFinal) status = stopClass(kFinal) === "done" && wait === "error" ? "error" : stopClass(kFinal);
   else if (wait === "ok") status = "done";
   else if (wait === "error") status = "error";
   else if (latest) status = "unknown"; // K was interrupted; the engine continued it in another run (never re-executed here)
+  else if (wait === "pending") status = "queued";
   else status = live ? live.status : "unknown";
-  const text = settled ? live.text : kFinal ? messageText(kFinal) : status === "running" ? live.text : "";
-  const textPending = TERMINAL.has(status) && !settled && !kFinal;
-  return { status, text, textPending, interrupted: latest !== null, resumed, located: true };
+  if (kFinal) return { ...out(status, messageText(kFinal), false), ...extra, ...(TRUNCATED_STOPS.has(kFinal.stopReason) ? { truncated: true } : {}) };
+  if (status === "running" || status === "queued") return { ...out(status, live?.text ?? "", false), ...extra };
+  // terminal without a final row: stopped / error settle with what exists (F2b); done waits for its final row, bounded (F2a)
+  if (status === "stopped" || status === "error") return { ...out(status, live?.text ?? "", false), ...extra };
+  if (status === "done") {
+    const lastAt = Math.max(Number(seg.userAt) || 0, ...kRows.map((m) => Number(m.timestamp) || 0));
+    if (now - lastAt > TEXT_PENDING_MAX_MS) {
+      const last = kRows.filter((m) => m.role === "assistant" && !isStatusNotice(m)).at(-1);
+      return { ...out("done", last ? messageText(last) : "", false, { incomplete: true }), ...extra };
+    }
+    return { ...out("done", "", true), ...extra };
+  }
+  return { ...out(status, "", false), ...extra };
 }
 
-/** An engine status notice (not the model's reply): every content part is flagged `openclawStatusNotice` (integration BUG-2). */
-export function isStatusNotice(m) {
-  const c = m?.content;
-  return Array.isArray(c) && c.length > 0 && c.every((p) => p && typeof p === "object" && p.openclawStatusNotice === true);
-}
 /** The first reply row of a run the ENGINE resumed after a restart (lab L5): `continuation.source === "restart"`. */
 export const isResumedRow = (m) => m?.role === "assistant" && m.__openclaw?.continuation?.source === "restart";
 
@@ -130,6 +191,16 @@ export const isResumedRow = (m) => m?.role === "assistant" && m.__openclaw?.cont
  * The answer a thread send gives for one failure, from the closed list (src/thread-keys.js DEFINITE_REFUSALS) or 502
  * outcome_unknown. Anything not recognised here is UNKNOWN: it may have reached the engine. Never `engine_unavailable`.
  */
+/**
+ * The gateway refusing work during its startup: UNAVAILABLE with details.reason "startup-sidecars" (chat.send), or the startup
+ * wording the engine uses for other methods ("agent.wait unavailable during gateway startup", integration NEW-1; "… has not
+ * completed startup inspection …"). Admission refused: nothing ran.
+ */
+export function isEngineStarting(err) {
+  if (!err?.refused || err.code !== "UNAVAILABLE") return false;
+  return err.reason === "startup-sidecars" || /\bunavailable during gateway startup\b|has not completed startup/i.test(String(err.message ?? ""));
+}
+
 export function classifySendError(err) {
   const c = err?.code;
   if (c === "bad_params") return { status: 400, error: "bad_request" };
@@ -144,7 +215,7 @@ export function classifySendError(err) {
     if (c === "INVALID_REQUEST" && /exceeds size limit/i.test(msg)) return { status: 413, error: "too_large", reason: "engine_limit" };
     // the gateway's admission refused the send during its startup (details.reason "startup-sidecars", retryable): nothing was
     // admitted, so nothing ran (integration F1: 0 model calls). Definite; the API may let the owner try again shortly.
-    if (c === "UNAVAILABLE" && err.reason === "startup-sidecars") return { status: 503, error: "engine_starting", ...(err.retryAfterMs ? { retryAfterMs: err.retryAfterMs } : {}) };
+    if (isEngineStarting(err)) return { status: 503, error: "engine_starting", ...(err.retryAfterMs ? { retryAfterMs: err.retryAfterMs } : {}) };
     return { status: 502, error: "outcome_unknown", reason: "engine_refused" };
   }
   return { status: 502, error: "outcome_unknown", reason: "exception" };
@@ -473,6 +544,8 @@ export function registerThreadRoutes(router, ctx) {
       // after a bridge restart the in-memory record is gone: ask the ENGINE whether this id already ran (in any conversation, m3)
       let w;
       try { w = await link.request("agent.wait", { runId: K, timeoutMs: 0 }, { timeoutMs: PRECHECK_TIMEOUT_MS }); } catch (err) {
+        // NEW-1: the engine is still starting: the same definite refusal as a chat.send during startup, and NO "blocked" alarm
+        if (isEngineStarting(err)) return reply(res, 503, "engine_starting", err.retryAfterMs ? { retryAfterMs: err.retryAfterMs } : {});
         // N2: an engine REFUSAL of this call (unknown method, missing scope, bad params) would block every thread send: reported
         // distinctly (and logged loudly) so it is seen at once; no answer at all is the ordinary precheck_failed. Both: nothing sent.
         if (err?.refused || err?.code === "not_allowed" || err?.code === "bad_params") {
@@ -566,29 +639,41 @@ export function registerThreadRoutes(router, ctx) {
     if (!live && rows === null) return reply(res, 502, "engine_unavailable"); // could not read at all: never "no such run"
     // locate K's user-turn segment: the newest page, else the bounded paging (cached 5 s) — whenever the run is not settled,
     // cached or not, whatever agent.wait said
-    let seg;
-    const first = rows ? turnSegment(rows, K) : null;
-    if (first) seg = { state: "found", rows: first };
-    else if (!read) seg = { state: "absent" }; // a throttled running record keeps its live state between engine reads
-    else if (rows === null) seg = { state: "unreachable" };
-    else {
-      const f = await findTurnCached(k.qualified, K);
-      seg = f.found ? { state: "found", rows: turnSegment(f.rows, K) } : f.complete ? { state: "absent" } : { state: "unreachable" };
+    const segmentOf = (all) => { const r = turnSegment(all, K); return r ? { state: "found", rows: r, userAt: Number(all.find((m) => userRowRunId(m) === K)?.timestamp) || 0 } : null; };
+    let seg = null;
+    let o;
+    const liveView = live ? { status: live.status, text: live.text, finalText: live.finalText === true, startedAt: live.startedAt } : null;
+    if (!read && live && live.lastOutcome && !settled) {
+      // NEW-4: between engine reads (the 1.5 s throttle) the LAST DECIDED outcome stands (interrupted, resumed, unknown…); only a
+      // still-running answer follows the live stream. It never regresses to the raw live fields.
+      o = live.lastOutcome.status === "running" ? { ...live.lastOutcome, text: live.text } : live.lastOutcome;
+    } else {
+      if (rows) seg = segmentOf(rows);
+      if (!seg) {
+        if (!read) seg = { state: "absent" }; // settled, or a first poll inside the throttle: the live state decides
+        else if (rows === null) seg = { state: "unreachable" }; // the newest page could not be read: never "absent" (#47)
+        else {
+          const f = await findTurnCached(k.qualified, K);
+          seg = f.found ? segmentOf(f.rows) : f.complete ? { state: "absent" } : { state: "unreachable" };
+        }
+      }
+      o = runOutcome({ live: liveView, wait, seg, K, messageText: ctx.messageText, now: now() });
     }
-    const o = runOutcome({ live: live ? { status: live.status, text: live.text, finalText: live.finalText === true } : null, wait, seg, K, messageText: ctx.messageText });
     if (o.notFound) return reply(res, 404, "not_found"); // m2: an uncached run is reported only when K's user row is in THIS conversation
     if (live) {
-      if (seg.state === "found" && live.status === "running") live.steps = stepsFrom(seg.rows, 0);
+      live.lastOutcome = o;
+      if (seg?.state === "found" && live.status === "running") live.steps = stepsFrom(seg.rows, 0);
       // persist only what the engine settled: a terminal status, and the final row's text (never "unknown", never a preamble)
       if (TERMINAL.has(o.status) && !TERMINAL.has(live.status)) { live.status = o.status; live.finishedAt = now(); }
-      if (TERMINAL.has(o.status) && !o.textPending && !live.finalText && o.text) { live.text = o.text; live.finalText = true; }
+      if (TERMINAL.has(o.status) && !o.textPending && !o.incomplete && !live.finalText && o.text) { live.text = o.text; live.finalText = true; }
     }
-    const steps = live ? live.steps : seg.state === "found" ? stepsFrom(seg.rows, 0) : [];
+    const steps = live ? live.steps : seg?.state === "found" ? stepsFrom(seg.rows, 0) : [];
     res.json({ ok: true, runId: K, thread: k.tid, status: o.status, text: ctx.cleanLiveText(o.text, { streaming: o.status === "running" }), phase: live?.phase ?? null,
       steps, startedAt: live?.startedAt ?? null, finishedAt: live?.finishedAt ?? null,
       ...(live?.errorCode ? { errorCode: live.errorCode } : {}),
       // the engine continued this turn in a NEW run after a restart (lab L5): shown as what it is, never re-executed by the bridge
-      interrupted: o.interrupted, resumed: o.resumed, ...(o.textPending ? { textPending: true } : {}), ...(o.located ? {} : { located: false }), boot: ctx.boot() });
+      interrupted: o.interrupted, resumed: o.resumed, ...(o.textPending ? { textPending: true } : {}), ...(o.located ? {} : { located: false }),
+      ...(o.truncated ? { truncated: true } : {}), ...(o.incomplete ? { incomplete: true } : {}), boot: ctx.boot() });
   });
 
   router.post("/threads/:tid/runs/:runId/abort", async (req, res) => {
