@@ -17,7 +17,7 @@
 // (src/thread-keys.js) and never forwards one it was given. Nothing here is retried, and nothing is ever re-sent on its own.
 import crypto from "node:crypto";
 import { mediaHandler, parseImages } from "./app-bridge-media.js";
-import { stepsFrom } from "./app-bridge-convo.js";
+import { isResetRow, stepsFrom } from "./app-bridge-convo.js";
 import { CHAT_HISTORY_MAX, SESSIONS_CAP_PARAMS } from "./gateway-link.js";
 import { CLIENT_MSG_ID_RE, DEFINITE_REFUSALS, commandRefusal, isClientMsgId, parseTid, threadKeys, threadOfKey } from "./thread-keys.js";
 
@@ -340,7 +340,9 @@ export async function reconcile(link, qualified, K, since) {
       // more rows before these? an anchored page must SAY so (anchor.hasOlder); not knowing is incomplete, never "nothing older"
       const more = anchor ? (typeof r?.anchor?.hasOlder === "boolean" ? r.anchor.hasOlder : null) : r?.hasMore === true || rows.length >= RECONCILE_PAGE;
       if (more === null) break;
-      if (!more) { complete = true; break; }
+      // a reset boundary is not the start of the history: anchored reads stay inside one reset segment, and a reset keeps the
+      // session id, so "nothing older" past a reset row is NOT proven absence. Fail closed (Codex 7fc95c5, A1).
+      if (!more) { if (!rows.some(isResetRow)) complete = true; break; }
       if (!oldest || !MESSAGE_ID_RE.test(oldest.__openclaw.id)) break;
       anchor = oldest.__openclaw.id;
     }
@@ -373,7 +375,7 @@ export async function findTurn(link, qualified, K) {
       if (rows.some((m) => userRowRunId(m) === K)) return { found: true, complete: true, rows: all };
       const more = anchor ? (typeof r?.anchor?.hasOlder === "boolean" ? r.anchor.hasOlder : null) : r?.hasMore === true || rows.length >= RECONCILE_PAGE;
       if (more === null) return { found: false, complete: false, rows: null };
-      if (!more) return { found: false, complete: true, rows: null };
+      if (!more) return { found: false, complete: !rows.some(isResetRow), rows: null }; // a reset boundary: cannot tell (as reconcile)
       const oldest = rows.find((m) => typeof m?.__openclaw?.id === "string");
       if (!oldest || !MESSAGE_ID_RE.test(oldest.__openclaw.id)) return { found: false, complete: false, rows: null };
       anchor = oldest.__openclaw.id;

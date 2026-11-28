@@ -1577,3 +1577,24 @@ test("Codex 8bf7bf8 :649: a settled record whose resumed reply is still pending 
     assert.equal(link.requests.length, before, "nothing pending any more: settled, no engine reads");
   } finally { await b.close(); }
 });
+
+
+test("Codex 7fc95c5 (A1): a send that sits BEFORE a legacy reset is never 'absent': reconcile is incomplete, resend never dispatches, the run is unknown", async () => {
+  const lkey = "agent:main:app:owner";
+  const link = fakeLink();
+  link.sessions[lkey] = { key: lkey, sessionId: "sid-legacy" }; // a reset keeps the session id
+  // the engine's view after the reset: it starts at the reset row, and anchored reads stay inside this segment
+  const segment = [{ role: "system", content: "", timestamp: T0 + 3, __openclaw: { id: "reset0001", kind: "reset" } },
+    { role: "user", content: "after the reset", timestamp: T0 + 4, __openclaw: { id: "after0001" } }];
+  link.history[lkey] = (p) => (p.messageId ? { messages: segment.slice(0, segment.findIndex((m) => m.__openclaw.id === p.messageId) + 1), anchor: { hasOlder: false } } : { messages: segment, hasMore: false });
+  const b = await bridge({ link }); // no in-memory record of K1 (bridge restart); agent.wait K1 -> timeout (state lost)
+  try {
+    const st = await b.call("GET", `/threads/legacy/sends/${K1}?since=${Date.now() - 60_000}`);
+    assert.deepEqual([st.json.found, st.json.complete], [false, false], "a reset boundary is not proven absence");
+    const r = await b.call("POST", `/threads/legacy/sends/${K1}/resend`, { message: "hello", originalAt: Date.now() - 60_000, sessionSha256: await sha("sid-legacy") });
+    assert.deepEqual(r.json, { ok: false, error: "resend_not_allowed", reason: "reconcile_incomplete" });
+    assert.equal(b.writeLink.sends.length, 0, "never dispatched again");
+    const run = await b.call("GET", `/threads/legacy/runs/${K1}`);
+    assert.equal(run.status, 200); assert.deepEqual([run.json.status, run.json.located], ["unknown", false], "not 404: could not tell");
+  } finally { await b.close(); }
+});
