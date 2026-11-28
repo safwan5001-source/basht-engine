@@ -31,6 +31,7 @@ import { reviewLines } from './daftra-approve.mjs';
 import { validateRequest } from './daftra-broker.mjs';
 import { createOperatorAuth, constantTimeEqual, totpBase32, otpauthUri } from './daftra-operator-auth.mjs';
 import { validateGet, performGet, validateInvoicePdfRequest, fetchInvoicePdf, BadRead } from './daftra-broker-reads.mjs';
+import { createHqRouter, HqRefused } from './hq-broker-router.mjs';
 
 const MAX_API_BODY = 256 * 1024;
 const MAX_FORM_BODY = 16 * 1024;
@@ -128,7 +129,7 @@ const STATUS_OUTCOME = Object.freeze({
 // options: { env, fetcher, now, log, publicHost, privateHost }
 export function createBrokerService(options = {}) {
   const env = { ...(options.env ?? process.env) };
-  const fetcher = options.fetcher ?? fetch;
+  let fetcher = options.fetcher ?? fetch;                // replaced by the HQ egress-governed wrapper only when BROKER_HQ_ENABLED=1
   const now = options.now ?? Date.now;
   const cfg = loadServiceConfig(env);
   const issues = [...cfg.issues];
@@ -210,6 +211,11 @@ export function createBrokerService(options = {}) {
       auditHead = mac; auditStat = await statAudit();
     });
   }
+  // ---- BASHT HQ extension (OFF unless BROKER_HQ_ENABLED=1: with the flag unset `hq` is null and nothing below changes) -----
+  const hq = env.BROKER_HQ_ENABLED === '1'
+    ? createHqRouter({ env, fetcher, now, log: (o) => log(o), audit: (event, fields) => audit(event, fields), auditLedger: options.hqAuditLedger, controls: options.hqControls, sleep: options.hqSleep })
+    : null;
+  if (hq) fetcher = hq.wrapFetch(fetcher);               // the broker's own Daftra traffic goes through the egress module too
   const auditThrottled = (key, event, fields, everyMs = 60_000) => {
     const t = now(); if (t - (lastAuditKey.get(key) ?? 0) < everyMs) return Promise.resolve();
     lastAuditKey.set(key, t); return audit(event, fields).catch(() => {});
@@ -371,7 +377,8 @@ export function createBrokerService(options = {}) {
     // (2) method / route / content type
     const url = new URL(req.url, 'http://x');
     const cmd = Object.hasOwn(API_ROUTES, url.pathname) ? API_ROUTES[url.pathname] : null;
-    if (!cmd) return jsonReply(res, 404, { ok: false, error: 'Not found' });
+    const hqRoute = !cmd && hq !== null && hq.ownsPath(url.pathname);
+    if (!cmd && !hqRoute) return jsonReply(res, 404, { ok: false, error: 'Not found' });
     if (req.method !== 'POST') return jsonReply(res, 405, { ok: false, error: 'Method not allowed' });
     // (3) bearer token (constant time, exactly one Authorization header)
     const authHeaders = []; for (let i = 0; i < req.rawHeaders.length; i += 2) if (req.rawHeaders[i].toLowerCase() === 'authorization') authHeaders.push(req.rawHeaders[i + 1]);
@@ -382,19 +389,27 @@ export function createBrokerService(options = {}) {
     tokenDigests.forEach((d, i) => { if (given && timingSafeEqual(d, given)) { okToken = true; matchedIndex = i; } });
     if (!okToken) { noteEvent('agent_auth_failed', peer); return jsonReply(res, 401, { ok: false, error: 'Unauthorized', refused: 'UNAUTHORIZED' }); }
     rate.delete('authfail:' + peer);
-    const isRead = READ_CMDS.has(cmd);
+    const isRead = READ_CMDS.has(cmd) || hqRoute;
     if (isRead) {
       if (!hit('get:' + matchedIndex, getPerMin)) { noteEvent('agent_get_rate_limited'); return jsonReply(res, 429, { ok: false, error: 'Read rate limit', refused: 'RATE_LIMIT' }); }
     } else if (!hit('tok:' + matchedIndex, perMin)) { noteEvent('agent_rate_limited'); return jsonReply(res, 429, { ok: false, error: 'Rate limit', refused: 'RATE_LIMIT' }); }
     if (!/^application\/json(\s*;\s*charset=utf-8)?$/i.test(String(req.headers['content-type'] ?? ''))) return jsonReply(res, 415, { ok: false, error: 'Content-Type must be application/json' });
     // (4) body
-    let body;
+    let body; let rawText = '';
     try {
       const raw = await readBody(req, MAX_API_BODY);
-      body = JSON.parse(raw.toString('utf8'));
+      rawText = raw.toString('utf8');
+      body = JSON.parse(rawText);
     } catch (e) { return jsonReply(res, e.status ?? 400, { ok: false, error: e.status === 413 ? 'Request too large' : 'Invalid JSON', refused: 'BAD_REQUEST' }); }
     if (!body || typeof body !== 'object' || Array.isArray(body) || Object.hasOwn(body, 'cmd')) return jsonReply(res, 400, { ok: false, error: 'Body must be a JSON object without cmd', refused: 'BAD_REQUEST' });
     if (!configured) return jsonReply(res, 503, { ok: false, error: 'Broker service is not configured', refused: 'NOT_CONFIGURED' });
+    // HQ (flag-gated): its own routes, then attested identity / per-agent policy / kill switch / holds for the Daftra routes.
+    if (hqRoute) { const r = await hq.handle({ req, path: url.pathname, rawBody: rawText, body }); return jsonReply(res, r.status, r.body); }
+    let hqGate = null;
+    if (hq) {
+      try { hqGate = await hq.gate({ req, cmd, path: url.pathname, rawBody: rawText }); }
+      catch (e) { if (e instanceof HqRefused) return jsonReply(res, e.status, { ok: false, error: e.message, refused: e.code }); throw e; }
+    }
     try {
       let result;
       if (isRead) return await handleRead(res, cmd, body);
@@ -413,7 +428,7 @@ export function createBrokerService(options = {}) {
           await prune();
           if (index.size >= maxProposals || indexBytes >= maxBytes) { noteEvent('agent_store_full'); return jsonReply(res, 429, { ok: false, error: 'Proposal store is full; wait for old proposals to expire', refused: 'STORE_FULL' }); }
           if (pendingCount() >= maxPending) { noteEvent('agent_pending_cap'); return jsonReply(res, 429, { ok: false, error: 'Too many proposals awaiting operator approval', refused: 'PENDING_CAP' }); }
-          const actor = 'agent:' + (msg.actor ?? 'unknown');
+          const actor = hqGate?.actor ?? ('agent:' + (msg.actor ?? 'unknown'));      // HQ: derived from the verified identity
           const p = cmd === 'propose'
             ? await createProposal(msg.type, msg.input, { env: brokerEnv, fetcher, actor, now: now() })
             : await proposeDuplicate({ source: msg.source, id: msg.docId, overrides: msg.overrides }, { env: brokerEnv, fetcher, actor, now: now() });
@@ -804,11 +819,13 @@ export function createBrokerService(options = {}) {
     const pub = await listenOn(publicServer, pubPort, options.publicHost ?? env.BROKER_PUBLIC_HOST ?? '::');
     const priv = await listenOn(privateServer, privPort, options.privateHost ?? env.BROKER_PRIVATE_HOST ?? '::');
     timer = setInterval(() => { flushAgg(); prune().catch(() => {}); }, 60_000); timer.unref?.();
+    if (hq) { hq.start(); log({ level: hq.ready ? 'info' : 'warn', msg: hq.ready ? 'HQ extension enabled' : 'HQ extension enabled but NOT ready: HQ routes and attested requests are refused', issues: hq.issues }); }
     return { public: pub, private: priv };
   }
   let timer = null;
   async function close() {
     if (timer) { clearInterval(timer); timer = null; }
+    hq?.stop();
     await flushAgg().catch(() => {});
     await auth.flush().catch(() => {});
     await auditQueue.catch(() => {});                       // let in-flight audit appends finish before the volume is released
@@ -817,7 +834,7 @@ export function createBrokerService(options = {}) {
   return {
     listen, close, publicServer, privateServer, issues, configured, writesEnabled, exposure,
     publicAddress: () => publicServer.address(), privateAddress: () => privateServer.address(),
-    _auth: auth, _brokerEnv: brokerEnv, _stateDir: cfg.stateDir, _flushAggregates: flushAgg, _prune: prune, _indexSize: () => index.size, _indexBytes: () => indexBytes, _pendingCount: pendingCount,
+    _auth: auth, _brokerEnv: brokerEnv, _hq: hq, _stateDir: cfg.stateDir, _flushAggregates: flushAgg, _prune: prune, _indexSize: () => index.size, _indexBytes: () => indexBytes, _pendingCount: pendingCount,
   };
 }
 
