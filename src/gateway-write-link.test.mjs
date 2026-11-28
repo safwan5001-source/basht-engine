@@ -42,7 +42,7 @@ const up = async (o = {}, linkOpts = {}) => {
 };
 
 test("D-B4-10 default: ONE named config — write+admin+approvals, gateway-client/backend, no caps, suppress flag always on", async () => {
-  assert.equal(WRITE_LINK_CONFIG.decisionStatus, "PENDING OWNER DECISION");
+  assert.equal(WRITE_LINK_CONFIG.decisionStatus, "APPROVED 2026-11-28 (option A)");
   assert.equal(WRITE_LINK_CONFIG.decision, "D-B4-10");
   assert.deepEqual([...WRITE_LINK_CONFIG.scopes], ["operator.write", "operator.admin", "operator.approvals"]);
   assert.deepEqual([...WRITE_LINK_CONFIG.caps], []);

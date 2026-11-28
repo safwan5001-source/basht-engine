@@ -20,7 +20,8 @@ import crypto from "node:crypto";
 import { CLIENT_MSG_ID_RE, UNQUALIFIED_THREAD_KEY_RE } from "./thread-keys.js";
 
 /**
- * PENDING OWNER DECISION D-B4-10.
+ * D-B4-10: APPROVED by the owner on 2026-11-28 — option A, a separate send connection restricted to chat.send / chat.abort,
+ * suppressCommandInterpretation always on, no widening of any other connection's scopes.
  *
  * The approved plan §4.4 said chat.send never goes on an admin connection. The P2-B4-1 lab (L1 a/b/c/f) showed that a write-only
  * (or write+approvals) connection is NOT equivalent to the app's HTTP path: its turns run with senderIsOwner:false, memory written
@@ -42,7 +43,7 @@ import { CLIENT_MSG_ID_RE, UNQUALIFIED_THREAD_KEY_RE } from "./thread-keys.js";
 export const WRITE_LINK_CONFIG = Object.freeze({
   profile: "A", // plan v2.2 `writeLinkProfile`; reported in /status (flag on)
   decision: "D-B4-10",
-  decisionStatus: "PENDING OWNER DECISION",
+  decisionStatus: "APPROVED 2026-11-28 (option A)",
   role: "operator",
   client: Object.freeze({ id: "gateway-client", mode: "backend" }),
   scopes: Object.freeze(["operator.write", "operator.admin", "operator.approvals"]),

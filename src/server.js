@@ -738,7 +738,7 @@ async function appBridgeTranscribe(filePath) {
 // BASHT app bridge (C2/C4): off unless BASHT_APP_TOKEN is set. See src/app-bridge.js for the trust model.
 // B0: with the bridge on, one persistent loopback operator link to the gateway (src/gateway-link.js); it reconnects on its own.
 // B4 (BASHT_THREADS=on only): thread fields on approvals/events, the thread reads on this link, and a SEPARATE write link for
-// chat.send / chat.abort (src/gateway-write-link.js; its scopes are WRITE_LINK_CONFIG, PENDING OWNER DECISION D-B4-10).
+// chat.send / chat.abort (src/gateway-write-link.js; its scopes are WRITE_LINK_CONFIG, D-B4-10 approved: option A).
 // Flag off: no write link is created and the admin link behaves exactly as before.
 const BASHT_THREADS_ON = threadsEnabled(process.env);
 const pendingLink = createGatewayLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log, threads: BASHT_THREADS_ON });

@@ -564,7 +564,7 @@ carries `retryAfterMs` when the engine gave one; it also covers the already-used
 **Unchanged:** `isReadable`, `/sessions`, `/history?key`, `/media?key`, `/search`, `/new`, `/model`. A thread key is 404 on the legacy
 routes, and `/sessions` output is byte-identical after threads exist (tested).
 
-### The write link (`src/gateway-write-link.js`) — PENDING OWNER DECISION D-B4-10
+### The write link (`src/gateway-write-link.js`) — D-B4-10 approved (option A, 2026-11-28)
 
 A second loopback WebSocket, **only** for `chat.send` and `chat.abort`; `chat.send` is never sent on the admin link (whose allowlist
 is unchanged). Its scopes and connect params are ONE object, `WRITE_LINK_CONFIG`: `[operator.write, operator.admin, operator.approvals]`,

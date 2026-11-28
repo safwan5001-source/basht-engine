@@ -18,9 +18,9 @@ Always on (not behind the flag; legitimate traffic is unchanged): the wrapper-le
 With the flag off the engine is the batch-3 engine for every existing route (tests: "flag off …" in `src/app-bridge-threads.test.mjs`
 and `src/gateway-link-threads.test.mjs`; the whole pre-existing suite passes unchanged).
 
-## PENDING OWNER DECISION D-B4-10: the write link's scopes
+## D-B4-10 (approved 2026-11-28: option A): the write link's scopes
 
-`src/gateway-write-link.js` `WRITE_LINK_CONFIG` is the single place. Default (lab Option A): `[operator.write, operator.admin,
+`src/gateway-write-link.js` `WRITE_LINK_CONFIG` is the single place. Approved configuration (Option A): `[operator.write, operator.admin,
 operator.approvals]`, `gateway-client`/`backend`, no caps, `suppressCommandInterpretation: true` on every `chat.send`; methods
 closed to `chat.send`/`chat.abort`, params closed. Why: the lab (P2-B4-1-LAB L1 and L1-alt) found that without `operator.admin` the
 turns run with `senderIsOwner:false`, memory written from them is untrusted and quarantines `MEMORY.md` (sticky), and `/model`,
