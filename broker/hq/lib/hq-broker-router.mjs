@@ -5,8 +5,9 @@
 //
 // When enabled:
 //   * POST /v1/hq/web_fetch   `broker__web_fetch` (alias `broker__web_fetch_allowlisted`): attested + audit-correlated identity,
-//                             per-agent policy, kill switch, unified egress policy + DLP on the URL (per-agent mode: official
-//                             allowlist or open-with-DLP), every redirect hop re-checked, response size capped while streaming.
+//                             per-agent policy, kill switch, unified egress policy + DLP on the URL (per-agent mode: curated
+//                             allowlist by default — official or research; open-with-DLP only as a time-boxed owner decision),
+//                             every redirect hop re-checked, response size capped while streaming.
 //   * gate(...) for the existing Daftra routes:
 //       - ATTESTED requests: actor derived from the VERIFIED claims (never from body text), per-agent policy, session binding (E-16),
 //         and the control plane's POST /internal/v1/hq/preflight (kill switch, oversight hold, budget, readiness, tenant access,
@@ -39,7 +40,12 @@
 //                                             BROKER_HQ_CP_SECRET_TD_A / _TD_B are REFUSED on an executor (HQ stays not ready).
 //   BROKER_HQ_CP_SECRET_TD_B                  td-b-readonly only: the control plane's HQ_GATEWAY_TDB_SECRET
 //   BROKER_HQ_REQUIRE_SESSION_BINDING=0       opt out of the E-16 rule (default ON)
-//   BROKER_HQ_EGRESS_ALLOWLISTS               JSON { agentId: [domain, ...] | ["*"] } (default: hq-egress.mjs DEFAULT_AGENT_ALLOWLISTS)
+//   BROKER_HQ_EGRESS_ALLOWLISTS               JSON { agentId: [domain, ...] } (default: hq-egress.mjs DEFAULT_AGENT_ALLOWLISTS). R2.3: ["*"] is
+//                                             refused (no end date) and the agent keeps its curated list (startup warning).
+//   BROKER_HQ_EGRESS_AGENTS                   JSON { agentId: { mode: "allowlist", list?: "official"|"research", domains?: [...] }
+//                                             | { mode: "open-with-dlp", until: "<ISO date>", reason?: "..." } }. open-with-dlp is an
+//                                             OWNER DECISION (logged at startup and audited as egress_owner_decision); refused without
+//                                             a valid future `until`; reverts to the allowlist once `until` has passed.
 //   BROKER_HQ_WEB_FETCH_MAX_BYTES             response cap (default 2 MiB allowlist mode, 1 MiB open mode; at most 8 MiB)
 //   BROKER_HQ_DLP_CANARIES                    comma-separated canary tokens
 //   BROKER_HQ_DLP_CUSTOMER_NAMES_FILE         JSON array of customer names (file, so names never sit in the environment)
@@ -91,7 +97,12 @@ export function hqConfigFromEnv(env = process.env) {
   let allowlists = DEFAULT_AGENT_ALLOWLISTS;
   if (env.BROKER_HQ_EGRESS_ALLOWLISTS) {
     try { const j = JSON.parse(env.BROKER_HQ_EGRESS_ALLOWLISTS); if (!j || typeof j !== 'object' || Array.isArray(j) || !Object.values(j).every((v) => Array.isArray(v) && v.every((d) => typeof d === 'string'))) throw new Error(); allowlists = j; }
-    catch { issues.push('BROKER_HQ_EGRESS_ALLOWLISTS must be JSON {agent: [domains] | ["*"]}'); }
+    catch { issues.push('BROKER_HQ_EGRESS_ALLOWLISTS must be JSON {agent: [domains]}'); }
+  }
+  let egressAgents = {};
+  if (env.BROKER_HQ_EGRESS_AGENTS) {
+    try { const j = JSON.parse(env.BROKER_HQ_EGRESS_AGENTS); if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error(); egressAgents = j; }
+    catch { issues.push('BROKER_HQ_EGRESS_AGENTS must be JSON {agent: {mode, until?, list?, domains?}}'); }
   }
   const capRaw = Number(env.BROKER_HQ_WEB_FETCH_MAX_BYTES);
   const fetchCap = Number.isSafeInteger(capRaw) && capRaw > 0 ? Math.min(capRaw, MAX_FETCH_BYTES_CEILING) : null;
@@ -103,7 +114,7 @@ export function hqConfigFromEnv(env = process.env) {
   }
   let tenantId = null;
   if (env.BROKER_HQ_TENANT_ID) { if (TENANT_RE.test(env.BROKER_HQ_TENANT_ID)) tenantId = env.BROKER_HQ_TENANT_ID; else issues.push('BROKER_HQ_TENANT_ID is not a control-plane tenant id'); }
-  return { enabled, role, attestation, legacyHolds, correlation, keys, allowlists, fetchCap, canaries, customerNames, tenantId, issues, warnings };
+  return { enabled, role, attestation, legacyHolds, correlation, keys, allowlists, egressAgents, fetchCap, canaries, customerNames, tenantId, issues, warnings };
 }
 
 /**
@@ -144,7 +155,7 @@ export function createHqRouter(options = {}) {
   const dlp = createDlp({ canaries: cfg.canaries, customerNames: cfg.customerNames, now });
   let tenantHost = null; try { tenantHost = new URL(env.DAFTRA_BASE_URL).hostname.toLowerCase(); } catch { /* not configured */ }
   const pdfHosts = String(env.DAFTRA_PDF_REDIRECT_HOSTS ?? '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
-  const egress = createEgressPolicy({ allowlists: cfg.allowlists, dlp, audit, channels: { daftra: { hosts: [tenantHost, ...pdfHosts].filter(Boolean), domains: ['daftra.com'], dlp: false } } });
+  const egress = createEgressPolicy({ allowlists: cfg.allowlists, agents: cfg.egressAgents, dlp, audit, now, channels: { daftra: { hosts: [tenantHost, ...pdfHosts].filter(Boolean), domains: ['daftra.com'], dlp: false } } });
   const rawFetch = options.fetcher ?? fetch;
 
   // ---- control plane: ONE principal (BROKER for the executor, TD-B for the read-only TD-B broker) --------------------------
@@ -284,7 +295,7 @@ export function createHqRouter(options = {}) {
 
   const ROUTES = new Set(['/v1/hq/web_fetch']);
   return {
-    enabled: cfg.enabled, ready, issues, warnings: cfg.warnings, egress, cfg, preflight, bindings, contexts, role: cfg.role,
+    enabled: cfg.enabled, ready, issues, warnings: [...cfg.warnings, ...egress.configWarnings], egress, cfg, preflight, bindings, contexts, role: cfg.role,
     start: () => {}, stop: () => {},
     ownsPath: (p) => cfg.enabled && ROUTES.has(p),
     gate,

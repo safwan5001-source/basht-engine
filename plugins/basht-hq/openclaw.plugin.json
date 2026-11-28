@@ -177,6 +177,42 @@
               }
             }
           },
+          "agents": {
+            "type": "object",
+            "description": "R2.3 per-agent egress mode. Default for every new agent: allowlist (official for mizan/miyar, research for rawaj/mimar/ibdaa/haseen). open-with-dlp is an OWNER DECISION and requires `until` (ISO date); it is refused without one and reverts to the allowlist once it has passed.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "allowlist",
+                    "open-with-dlp"
+                  ]
+                },
+                "until": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "list": {
+                  "type": "string",
+                  "enum": [
+                    "official",
+                    "research"
+                  ]
+                },
+                "domains": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
           "canaries": {
             "type": "array",
             "items": {

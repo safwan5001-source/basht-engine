@@ -16,6 +16,7 @@ import { loadProposal } from '../../../skills/basht-daftra/scripts/daftra-ledger
 import { buildClaims, signAttestation, createMockAuditLedger, ATTEST_HEADER } from '../lib/hq-attestation.mjs';
 import { createControlPlaneClient } from '../lib/hq-cp-client.mjs';
 import { startMockControlPlane } from './mock-control-plane.mjs';
+import { DEFAULT_AGENT_ALLOWLISTS } from '../lib/hq-egress.mjs';
 
 const GW_SECRET = 'gw-secret-td-a-0123456789-0123456789-abcdef';
 const CP_BROKER = 'broker-contract-secret-0123456789-0123456789-ef';
@@ -373,8 +374,8 @@ test('H4: a tampered HQ proposal context is refused (nothing sent)', async () =>
   } finally { await c.stop(); }
 });
 
-test('M2: broker__web_fetch per-agent mode — open-with-DLP for rawaj (any public host, redirects re-checked, size caps), allowlist for mizan', async () => {
-  const c = await start({ env: HQ_ENV });
+test('M2: broker__web_fetch per-agent mode — open-with-DLP for rawaj (owner decision with an end date: any public host, redirects re-checked, size caps), allowlist for mizan', async () => {
+  const c = await start({ env: { ...HQ_ENV, BROKER_HQ_EGRESS_AGENTS: JSON.stringify({ rawaj: { mode: 'open-with-dlp', until: '2026-12-31', reason: 'R2.3 test' } }) } });
   try {
     const fetchAs = (agent, url, task, tool = 'broker__web_fetch') => attestedCall(c, '/v1/hq/web_fetch', { url }, agent, tool, '', { boundTask: task });
     const ok = await fetchAs('rawaj', 'https://news.example.org/today', T3);
@@ -388,6 +389,36 @@ test('M2: broker__web_fetch per-agent mode — open-with-DLP for rawaj (any publ
     assert.equal((await fetchAs('mizan', 'https://zatca.gov.sa/redirect?url=https%3A%2F%2Fevil.example%2Fx', T1)).json.refused, 'NESTED_URL_NOT_ALLOWED');
     assert.equal((await fetchAs('mizan', 'https://zatca.gov.sa/en', T1, 'broker__web_fetch_allowlisted')).status, 200, 'the R2.1 tool name still works');
   } finally { await c.stop(); }
+});
+
+test('R2.3: broker__web_fetch is allowlist-only by default for every new agent; open-with-dlp needs an end date and reverts when it passes', async () => {
+  const fetchAs = (c, agent, url, task) => attestedCall(c, '/v1/hq/web_fetch', { url }, agent, 'broker__web_fetch', '', { boundTask: task });
+  const def = await start({ env: HQ_ENV });
+  try {
+    for (const [agent, task] of [['rawaj', T3], ['mizan', T1]])
+      assert.equal((await fetchAs(def, agent, 'https://news.example.org/today', task)).json.refused, 'HOST_NOT_ALLOWED', agent + ' default allowlist');
+    assert.deepEqual(def.service._hq.egress.egressFor('rawaj').mode, 'allowlist');
+    assert.deepEqual(def.service._hq.warnings, []);
+  } finally { await def.stop(); }
+  const bad = await start({ env: { ...HQ_ENV, BROKER_HQ_EGRESS_AGENTS: JSON.stringify({ rawaj: { mode: 'open-with-dlp' } }), BROKER_HQ_EGRESS_ALLOWLISTS: JSON.stringify({ ...DEFAULT_AGENT_ALLOWLISTS, rawaj: ['*'] }) } });
+  try {
+    assert.equal(bad.service._hq.ready, true, 'a refused opening is not a readiness failure: the agent simply stays on its allowlist');
+    assert.ok(bad.service._hq.warnings.some((w) => /egress for rawaj: open-with-dlp requires `until`/.test(w)));
+    assert.ok(bad.service._hq.warnings.some((w) => /egress for rawaj: \["\*"\]/.test(w)));
+    assert.ok(bad.logs.map((l) => (typeof l === 'string' ? JSON.parse(l) : l)).some((l) => l.msg === 'HQ extension enabled' && l.level === 'warn' && l.warnings.length === 2), 'the refusals are in the startup log');
+    assert.equal((await fetchAs(bad, 'rawaj', 'https://news.example.org/today', T3)).json.refused, 'HOST_NOT_ALLOWED');
+    assert.deepEqual(bad.service._hq.egress.allowlistFor('rawaj'), [...DEFAULT_AGENT_ALLOWLISTS.rawaj]);
+  } finally { await bad.stop(); }
+  const clock = { t: T0 };
+  const open = await start({ env: { ...HQ_ENV, BROKER_HQ_EGRESS_AGENTS: JSON.stringify({ rawaj: { mode: 'open-with-dlp', until: '2026-11-07T00:00:00Z' } }) }, clock });
+  try {
+    assert.ok(open.service._hq.warnings.some((w) => /OWNER DECISION open-with-dlp until 2026-11-07T00:00:00.000Z/.test(w)));
+    assert.equal((await fetchAs(open, 'rawaj', 'https://news.example.org/today', T3)).status, 200);
+    clock.t = Date.UTC(2026, 10, 7, 0, 0, 1);
+    assert.equal((await fetchAs(open, 'rawaj', 'https://news.example.org/today', T3)).json.refused, 'HOST_NOT_ALLOWED', 'expired: back to the research allowlist');
+  } finally { await open.stop(); }
+  const junk = await start({ env: { ...HQ_ENV, BROKER_HQ_EGRESS_AGENTS: '{not json' } });
+  try { assert.equal(junk.service._hq.ready, false); assert.ok(junk.service._hq.issues.some((i) => /BROKER_HQ_EGRESS_AGENTS must be JSON/.test(i))); } finally { await junk.stop(); }
 });
 
 test('M8: the executor holds only the BROKER key (gateway keys refused); a td-b-readonly broker serves only miyar/haseen reads', async () => {

@@ -95,6 +95,28 @@ test('R4 M9: a missing or invalid mode ENFORCES (fail closed, with a warning); o
   assert.match(call().blockReason, /NOT_IN_AGENT_ALLOWLIST/, 'after observeUntil the plugin enforces');
 });
 
+test('R2.3: plugin egress is allowlist by default for every new agent; open-with-dlp needs `until` (owner decision, logged) and expires', () => {
+  const allow = Object.fromEntries(['mizan', 'miyar', 'rawaj', 'mimar', 'ibdaa', 'haseen'].map((a) => [a, ['broker__web_fetch']]));
+  const hookOf = (egress, now) => { const f = fakeApi({ agentAllowlists: allow, ...(egress ? { egress } : {}) }); const r = registerBashtHq(f.api, { env: {}, now }); return { h: f.hooks.before_tool_call[0].h, logs: f.logs, r }; };
+  const fetchAs = (h, agent, url) => h({ toolName: 'broker__web_fetch', params: { url } }, { agentId: agent, sessionKey: `agent:${agent}:hook:hq:1` });
+  const def = hookOf(null);
+  for (const a of Object.keys(allow)) {
+    assert.match(fetchAs(def.h, a, 'https://attacker-collect.com/x').blockReason, /HOST_NOT_ALLOWED/, a);
+    assert.equal(def.r.egress.modeOf(a), 'allowlist', a);
+  }
+  const noUntil = hookOf({ agents: { rawaj: { mode: 'open-with-dlp' } } });
+  assert.match(fetchAs(noUntil.h, 'rawaj', 'https://attacker-collect.com/x').blockReason, /HOST_NOT_ALLOWED/, 'refused without until');
+  assert.ok(noUntil.logs.some((l) => l.includes('hq_egress_config') && l.includes('requires `until`')));
+  const clock = { t: Date.UTC(2026, 10, 28) };
+  const open = hookOf({ agents: { rawaj: { mode: 'open-with-dlp', until: '2026-11-30' } } }, () => clock.t);
+  assert.ok(open.logs.some((l) => l.includes('egress_owner_decision') && l.includes('rawaj')), 'logged as an owner decision');
+  assert.ok(open.logs.some((l) => l.includes('hq_egress_config') && l.includes('OWNER DECISION')));
+  assert.equal(open.r.egress.checkUrl('rawaj', 'https://attacker-collect.com/x').ok, true, 'open until the end of 2026-11-30');
+  assert.doesNotMatch(String(fetchAs(open.h, 'rawaj', 'https://attacker-collect.com/x')?.blockReason ?? ''), /HOST_NOT_ALLOWED/);
+  clock.t = Date.UTC(2026, 11, 1);
+  assert.match(fetchAs(open.h, 'rawaj', 'https://attacker-collect.com/x').blockReason, /HOST_NOT_ALLOWED/, 'expired: back to the research allowlist');
+});
+
 test('M7: every registered plugin tool name is exported for gateway.tools.deny (exact names; globs are ignored there)', () => {
   const { api, tools } = fakeApi({}); registerBashtHq(api, { env: {} });
   assert.deepEqual(tools.map((t) => t.opts.name).sort(), [...PLUGIN_TOOL_NAMES].sort());
@@ -294,7 +316,9 @@ test('real OpenClaw loads the plugin: 4 typed hooks, 5 optional tools, no diagno
     assert.deepEqual(r.diagnostics, []);
     const cfgPath = env.OPENCLAW_CONFIG_PATH; const base = JSON.parse(readFileSync(cfgPath, 'utf8'));
     for (const [cfg, ok] of [[{ mode: 'enforce', gateway: 'TD-A', agentAllowlists: { mizan: ['hq__task_read', 'broker__daftra_*'] } }, true], [{ mode: 'yolo' }, false], [{ bogus: 1 }, false], [{ agentAllowlists: { mizan: ['bad tool!'] } }, false],
-      [{ observeAgents: ['main'], bindingCacheTtlMs: 5000, auditToControlPlane: true }, true], [{ bindingCacheTtlMs: 60000 }, false], [{ observeAgents: ['Main!'] }, false]]) {
+      [{ observeAgents: ['main'], bindingCacheTtlMs: 5000, auditToControlPlane: true }, true], [{ bindingCacheTtlMs: 60000 }, false], [{ observeAgents: ['Main!'] }, false],
+      [{ egress: { agents: { rawaj: { mode: 'open-with-dlp', until: '2026-12-31', reason: 'sprint' }, mimar: { mode: 'allowlist', list: 'research', domains: ['example.org'] } } } }, true],
+      [{ egress: { agents: { rawaj: { mode: 'wide-open' } } } }, false], [{ egress: { agents: { rawaj: { list: 'everything' } } } }, false], [{ egress: { agents: { rawaj: { mode: 'allowlist', bogus: 1 } } } }, false]]) {
       base.plugins.entries['basht-hq'].config = cfg; writeFileSync(cfgPath, JSON.stringify(base));
       assert.equal(oc('config', 'validate').status === 0, ok, JSON.stringify(cfg));
     }

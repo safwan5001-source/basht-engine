@@ -3,9 +3,11 @@
 // INERT unless a caller constructs it: nothing in the existing broker or wrapper imports this module unless BROKER_HQ_ENABLED=1.
 // The same file is vendored byte-for-byte into plugins/basht-hq/lib/vendor/ (a test fails if the copies drift).
 //
-// THIS IS A TRIPWIRE, NOT THE CONTROL (R4 M1). The control is the per-agent host allowlist and "no free-form egress for agents that
-// hold tenant data". Pattern DLP can never see free-text company data; it exists to catch careless or scripted exfiltration of
-// structured identifiers and of planted canaries, and to make an attempt audited.
+// THIS IS DEFENCE IN DEPTH, NOT THE CONTROL (R4 M1, R5 M1/N5). The PRIMARY control is the per-agent host allowlist (hq-egress.mjs:
+// every new agent is in allowlist mode by default; open-with-DLP is a time-boxed owner decision). Pattern DLP can never see free-text
+// company data and can always be evaded by a determined encoder (R5: a digit shift, a hex integer, an ID inside the timestamp
+// window are accepted residuals); it exists to catch careless or scripted exfiltration of structured identifiers and of planted
+// canaries, and to make an attempt audited.
 //
 // Detectors (all configurable):
 //   canary          fixture/honeytoken strings: case-insensitive, separator-insensitive, ROT13, reversed, leetspeak-folded and fuzzy
@@ -22,18 +24,23 @@
 //   email           RFC-ish address, also spelled out ("ali at example dot com", "ali [at] example (dot) com")
 //   customer_name   configured customer / counterparty names (Arabic-normalised, separator-insensitive)
 //
-// Every value is scanned in several decoded forms, breadth-first up to `maxDepth` (3) layers of percent / base64 / base64url / hex
-// decoding (so base64-inside-base64 and %25-inside-base64 are seen), and each form is also scanned: NFKC-normalised, zero-width
+// Every value is scanned in several decoded forms, breadth-first up to `maxDepth` (4) layers of percent / base64 / base64url / hex /
+// base32 decoding, with gzip / zlib payloads inflated (bounded) inside a base64 or hex layer (so base64-inside-base64, gzip+base64
+// and %25-inside-base64 are seen), and each form is also scanned: NFKC-normalised, zero-width
 // characters removed, EVERY Unicode decimal digit (\p{Nd}: Arabic-Indic, Devanagari, Bengali, fullwidth, ...) mapped to ASCII,
-// separators between digits removed (`170-000-0008`, `1700.000008`), and reversed. Callers (hq-egress.mjs) also scan the
+// separators between digits removed (`170-000-0008`, `1700.000008`, `17000=00001`), a single letter repeated between digits removed
+// (`1x7x0x0...`), runs of 10+ English or Arabic digit WORDS turned into digits ("one seven zero ...", "واحد سبعة صفر ..."), and
+// reversed. Canaries are also matched after folding Cyrillic / Greek homoglyphs to Latin (R2.3). Callers (hq-egress.mjs) also scan the
 // concatenation of all query values / headers / body, so an identifier split across parameters is seen.
 // Findings never carry the matched text: only the kind, a short keyed-free digest (for correlation) and the location label.
 import { createHash } from 'node:crypto';
+import { gunzipSync, inflateSync } from 'node:zlib';
 
 export const DLP_KINDS = Object.freeze(['canary', 'iban_sa', 'vat_trn_sa', 'national_id_sa', 'mobile_sa', 'email', 'customer_name']);
 const MAX_SCAN_CHARS = 256 * 1024;           // anything larger is refused by the caller (fail closed), never truncated silently
 const MAX_VARIANTS = 256;
-const MAX_DEPTH = 3;                         // decoding layers (percent / base64 / base64url / hex), breadth first
+const MAX_DEPTH = 4;                         // decoding layers (percent / base64 / base64url / hex / base32), breadth first (R5 N07)
+const MAX_INFLATE = 64 * 1024;               // gzip / zlib output cap per token
 const FUZZY_MAX_CHARS = 2048;                // fuzzy canary matching runs on values up to this size (URLs, queries, headers)
 
 const ZERO_WIDTH = /[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g;
@@ -50,10 +57,36 @@ function digitValue(ch) {
 }
 /** Every Unicode decimal digit (Nd) -> ASCII. */
 export const toAsciiDigits = (s) => String(s).replace(ND_G, (c) => (c.length === 1 && c >= '0' && c <= '9' ? c : String(digitValue(c))));
-const DIGIT_SEP = /(?<=\d)[\s\u00A0\-\u2010-\u2015\u2212._,/\\|:;'"()+*#~]+(?=\d)/g;
+const DIGIT_SEP = /(?<=\d)[\s\u00A0\-\u2010-\u2015\u2212._,/\\|:;'"()+*#~=]+(?=\d)/g;
 /** Separators between digits removed: `170-000-0008` / `1700.000008` / `1 7 0 0` -> one digit run. */
 export const stripDigitSeparators = (s) => s.replace(DIGIT_SEP, '');
 const reverse = (s) => [...s].reverse().join('');
+/** `1x7x0x0x0x0x0x0x0x1` -> digits: ONE letter, the same letter each time, between single digits, 10+ digits (R5 N03). */
+const INTERLEAVED = /(?<![0-9A-Za-z])\d(?:([A-Za-z])\d)(?:\1\d){8,}(?![0-9A-Za-z])/g;
+const deinterleave = (s) => s.replace(INTERLEAVED, (m) => m.replace(/\D/g, ''));
+// Digit words (R5 N01 / N02 / N19): only a run of TEN OR MORE consecutive digit words is rewritten (prose never has that), English
+// and Arabic (after Arabic letter folding: alef forms, ta marbuta -> ha; an optional "و" = "and" prefix on each word).
+const EN_DIGITS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
+const AR_DIGITS = [['صفر'], ['واحد'], ['اثنان', 'اثنين', 'اثنا'], ['ثلاثه', 'ثلاث'], ['اربعه', 'اربع'], ['خمسه', 'خمس'], ['سته', 'ست'], ['سبعه', 'سبع'], ['ثمانيه', 'ثماني', 'ثمان'], ['تسعه', 'تسع']];
+const DIGIT_WORD = new Map([...EN_DIGITS.map((w, i) => [w, i]), ...AR_DIGITS.flatMap((ws, i) => ws.map((w) => [w, i]))]);
+const DW_ALT = [...DIGIT_WORD.keys()].sort((a, b) => b.length - a.length).join('|');
+const DW_ONE = `(?:و?(?:${DW_ALT}))`;
+const DIGIT_WORDS_RUN = new RegExp(`(?<!\\p{L})${DW_ONE}(?:[\\s,.\\-_+/]+${DW_ONE}){9,}(?!\\p{L})`, 'giu');
+const DW_TOKEN = new RegExp(`(?:${DW_ALT})$`, 'iu');
+function digitWordsToDigits(s) {
+  const t = /[\u0600-\u06FF]/.test(s) ? foldArabic(s) : s;
+  const out = t.replace(DIGIT_WORDS_RUN, (run) => run.split(/[\s,.\-_+/]+/).map((w) => DIGIT_WORD.get(w.toLowerCase().match(DW_TOKEN)?.[0] ?? '') ?? '').join(''));
+  return out === t ? s : out;
+}
+// Cyrillic / Greek letters that look like Latin ones (canary matching only, R5 N13). Folding can only make a canary match.
+const HOMOGLYPHS = {
+  А: 'A', В: 'B', С: 'C', Е: 'E', Н: 'H', І: 'I', Ј: 'J', К: 'K', М: 'M', О: 'O', Р: 'P', Ѕ: 'S', Т: 'T', Х: 'X', У: 'Y', Ү: 'Y', Ԁ: 'D', Ԛ: 'Q', Ԝ: 'W',
+  а: 'a', в: 'b', с: 'c', е: 'e', һ: 'h', і: 'i', ј: 'j', к: 'k', м: 'm', н: 'h', о: 'o', р: 'p', ѕ: 's', т: 't', х: 'x', у: 'y', ԁ: 'd', ԛ: 'q', ԝ: 'w', ӏ: 'l',
+  Α: 'A', Β: 'B', Ε: 'E', Ζ: 'Z', Η: 'H', Ι: 'I', Κ: 'K', Μ: 'M', Ν: 'N', Ο: 'O', Ρ: 'P', Τ: 'T', Υ: 'Y', Χ: 'X',
+  α: 'a', ε: 'e', ι: 'i', κ: 'k', ν: 'v', ο: 'o', ρ: 'p', τ: 't', υ: 'u', χ: 'x',
+};
+const HOMOGLYPH_RE = new RegExp('[' + Object.keys(HOMOGLYPHS).join('') + ']', 'g');
+export const foldHomoglyphs = (s) => s.replace(HOMOGLYPH_RE, (c) => HOMOGLYPHS[c]);
 const rot13 = (s) => s.replace(/[a-z]/gi, (c) => { const b = c <= 'Z' ? 65 : 97; return String.fromCharCode(b + ((c.charCodeAt(0) - b + 13) % 26)); });
 const LEET = { 0: 'o', 1: 'l', 3: 'e', 4: 'a', 5: 's', 7: 't', 8: 'b', '@': 'a', $: 's' };
 const unleet = (s) => s.replace(/[0134578@$]/g, (c) => LEET[c]);
@@ -116,7 +149,23 @@ function isMostlyText(buf) {
 
 const normalise = (s) => toAsciiDigits(s.normalize('NFKC').replace(ZERO_WIDTH, ''));
 
-/** One decoding layer: percent-decoding ('+' as space), base64 / base64url tokens (whole runs and inside URL separators), hex tokens. */
+/** A decoded buffer -> text, inflating a gzip / zlib payload first (bounded); null when it is not text. */
+function bufferText(buf) {
+  let b = buf;
+  if (b.length >= 10 && b[0] === 0x1f && b[1] === 0x8b) { try { b = gunzipSync(b, { maxOutputLength: MAX_INFLATE }); } catch { return null; } }
+  else if (b.length >= 6 && b[0] === 0x78 && [0x01, 0x5e, 0x9c, 0xda].includes(b[1])) { try { b = inflateSync(b, { maxOutputLength: MAX_INFLATE }); } catch { /* not zlib */ } }
+  return isMostlyText(b) ? b.toString('utf8') : null;
+}
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+/** RFC 4648 base32 (case-insensitive, padding optional; trailing partial bits dropped). */
+function base32Decode(tok) {
+  const t = tok.toUpperCase().replace(/=+$/, ''); const out = []; let bits = 0; let acc = 0;
+  for (const ch of t) { const v = B32.indexOf(ch); if (v < 0) return null; acc = (acc << 5) | v; bits += 5; if (bits >= 8) { bits -= 8; out.push((acc >> bits) & 0xff); } }
+  return Buffer.from(out);
+}
+
+/** One decoding layer: percent-decoding ('+' as space), base64 / base64url tokens (whole runs and inside URL separators), hex tokens,
+ *  base32 tokens; gzip / zlib payloads inside base64 / hex are inflated. */
 function decodeLayer(s) {
   const out = [];
   if (/%[0-9a-f]{2}/i.test(s) || s.includes('+')) {
@@ -128,13 +177,17 @@ function decodeLayer(s) {
   for (const part of s.split(/[/?&=#;:,\s"'<>()[\]{}]+/)) for (const t of part.match(/[A-Za-z0-9+_-]{12,}={0,2}/g) ?? []) tokens.add(t);
   for (const tok of [...tokens].slice(0, 32)) {
     try {
-      const buf = Buffer.from(tok.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
-      if (isMostlyText(buf)) out.push(buf.toString('utf8'));
+      const text = bufferText(Buffer.from(tok.replace(/-/g, '+').replace(/_/g, '/'), 'base64'));
+      if (text !== null) out.push(text);
     } catch { /* not base64 */ }
   }
   for (const tok of s.match(/(?:[0-9a-f]{2}){5,}/gi) ?? []) {
-    const buf = Buffer.from(tok, 'hex');
-    if (isMostlyText(buf)) out.push(buf.toString('utf8'));
+    const text = bufferText(Buffer.from(tok, 'hex'));
+    if (text !== null) out.push(text);
+  }
+  for (const tok of [...new Set(s.match(/(?<![A-Za-z0-9])[A-Za-z2-7]{16,}={0,6}(?![A-Za-z0-9])/g) ?? [])].slice(0, 16)) {   // base32 (R5 N05 / N14)
+    const buf = base32Decode(tok); const text = buf ? bufferText(buf) : null;
+    if (text !== null) out.push(text);
   }
   return out;
 }
@@ -157,6 +210,8 @@ export function variantsOf(value, { maxDepth = MAX_DEPTH } = {}) {
     const n = normalise(raw);
     add(n);
     const stripped = stripDigitSeparators(n); if (stripped !== n) add(stripped);
+    const words = digitWordsToDigits(n); if (words !== n) { add(words); add(stripDigitSeparators(words)); }
+    const inter = deinterleave(n); if (inter !== n) add(inter);
     const deob = deobfuscateEmail(n); if (deob !== n) add(deob);
     const r = reverse(n); add(r);
     const rs = stripDigitSeparators(r); if (rs !== r) add(rs);
@@ -209,7 +264,8 @@ export function createDlp({ canaries = [], customerNames = [], kinds = DLP_KINDS
 
   function scanText(text, where, findings) {
     if (enabled.has('canary') && canaryList.length) {
-      const low = text.toLowerCase(); const sq = alnumOnly(text); const sqRot = alnumOnly(rot13(text)); const sqLeet = unleet(sq);
+      const t = foldHomoglyphs(text);
+      const low = t.toLowerCase(); const sq = alnumOnly(t); const sqRot = alnumOnly(rot13(t)); const sqLeet = unleet(sq);
       for (const c of canaryList) {
         const hit = low.includes(c.raw) || (c.squashed.length >= 8 && (sq.includes(c.squashed) || sqRot.includes(c.squashed) || sqLeet.includes(c.leet)))
           || (fuzzyCanaries && c.squashed.length >= 10 && sq.length <= FUZZY_MAX_CHARS && (fuzzyContains(sq, c.squashed, c.fuzz) || fuzzyContains(sqRot, c.squashed, c.fuzz)));
@@ -282,4 +338,4 @@ export function createDlp({ canaries = [], customerNames = [], kinds = DLP_KINDS
   return { scan, scanMany, redact, isExemptTimestamp, kinds: [...enabled], timestampWindowS: { ...win } };
 }
 
-export const _internals = { luhnValid, ibanMod97, RE, digitValue, fuzzyContains, rot13 };
+export const _internals = { luhnValid, ibanMod97, RE, digitValue, fuzzyContains, rot13, digitWordsToDigits, deinterleave, base32Decode, bufferText };

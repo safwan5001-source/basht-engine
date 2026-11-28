@@ -27,7 +27,7 @@ export const DEFAULTS = Object.freeze({
   exportMainNative: false,
   agentAllowlists: {},                                // E-07: { agentId: ["hq__task_read", "broker__daftra_read*", ...] } — every path
   requireSessionBinding: true,                        // E-16: new agents' hq__/broker__ calls (reads included) need a bound session
-  egress: { allowlists: null, canaries: [], customerNamesFile: null },
+  egress: { allowlists: null, agents: {}, canaries: [], customerNamesFile: null },   // R2.3: agents = per-agent mode (open-with-dlp needs `until`)
 });
 
 /** Returns the effective config; `c.warnings` lists every value that was replaced by its fail-closed default. */
@@ -58,8 +58,9 @@ export function registerBashtHq(api, { env = process.env, fetcher, now = Date.no
 
   let customerNames = [];
   if (cfg.egress.customerNamesFile) { try { customerNames = JSON.parse(readFileSync(cfg.egress.customerNamesFile, 'utf8')).filter((n) => typeof n === 'string'); } catch { warn({ evt: 'hq_config_invalid', what: 'customerNamesFile' }); } }
-  const egress = createEgressPolicy({ allowlists: cfg.egress.allowlists ?? DEFAULT_AGENT_ALLOWLISTS, dlpOptions: { canaries: cfg.egress.canaries ?? [], customerNames, now }, audit: (event, f) => logLine({ evt: event, ...f }) });
+  const egress = createEgressPolicy({ allowlists: cfg.egress.allowlists ?? DEFAULT_AGENT_ALLOWLISTS, agents: cfg.egress.agents ?? {}, now, dlpOptions: { canaries: cfg.egress.canaries ?? [], customerNames, now }, audit: (event, f) => logLine({ evt: event, ...f }) });
   for (const w of cfg.warnings) warn({ evt: 'hq_config_invalid', what: w });
+  for (const w of egress.configWarnings) warn({ evt: 'hq_egress_config', what: w });          // refusals and owner decisions (R2.3)
   if (cfg.mode === 'observe' || cfg.observeAgents.length) warn({ evt: 'hq_observe_only', mode: cfg.mode, observe_agents: cfg.observeAgents, until: cfg.observeUntil ?? 'no end date set' });
   const preflight = createPreflightCache({ cp, ttlMs: cfg.preflightTtlMs, now, log: warn, tenantFor: (agent) => (agent === cfg.mainAgentId ? cfg.defaultTenantId ?? undefined : undefined) });
   const bindings = createBindingCache({ cp, now, ttlMs: cfg.bindingCacheTtlMs });

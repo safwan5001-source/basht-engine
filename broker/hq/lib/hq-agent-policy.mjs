@@ -4,9 +4,10 @@
 // Unknown agents are denied everything. `main` keeps exactly the Daftra capabilities it has today through the skill (reads and
 // operator-approved proposals) and gets nothing new: no web fetch, no GitHub, no media (C10 #3).
 // R2.2 (M2): native `web_fetch` is denied to the new agents by the plugin (it cannot re-check redirects); they fetch through
-// broker__web_fetch, whose egress mode is per agent (hq-egress.mjs): official allowlist for mizan/miyar, open-with-DLP for
-// rawaj/mimar/ibdaa/haseen. miyar/haseen are TD-B agents: the TD-A executor broker refuses them (R4 M8) and only a TD-B
-// read-only broker (BROKER_HQ_ROLE=td-b-readonly) serves them.
+// broker__web_fetch, whose egress mode is per agent (hq-egress.mjs): R2.3 allowlist mode for every new agent — the `official` list
+// for mizan/miyar, the `research` list for rawaj/mimar/ibdaa/haseen; open-with-DLP only as a time-boxed owner decision.
+// miyar/haseen are TD-B agents: the TD-A executor broker refuses them (R4 M8) and only a TD-B read-only broker
+// (BROKER_HQ_ROLE=td-b-readonly) serves them.
 export const BROKER_OPS = Object.freeze({
   web_fetch: 'read',
   daftra_get: 'read', daftra_invoice_pdf: 'read', daftra_show: 'read', daftra_status: 'read',

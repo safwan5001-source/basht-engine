@@ -14,7 +14,8 @@ const WEB_FETCH_PARAMS = { type: 'object', additionalProperties: false, required
 export const BROKER_TOOLS = Object.freeze([
   {
     // R4 M2: the new agents' ONLY way to fetch a page (native web_fetch is denied to them). The broker applies the agent's egress
-    // mode (official allowlist for mizan/miyar, open-with-DLP for rawaj/mimar/ibdaa/haseen), re-checks every redirect hop and caps the
+    // mode (R2.3: curated allowlist by default — official for mizan/miyar, research for rawaj/mimar/ibdaa/haseen; open-with-DLP only
+    // as a time-boxed owner decision), re-checks every redirect hop and caps the
     // response size.
     name: 'broker__web_fetch', route: '/v1/hq/web_fetch', label: 'Fetch a web page',
     description: 'Fetch a web page through the BASHT broker (your egress policy applies; redirects are re-checked). Never put customer data in the URL.',

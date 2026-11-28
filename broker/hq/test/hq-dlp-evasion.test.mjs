@@ -38,8 +38,10 @@ test('R4 M1/M2: all 13 reviewer evasion URLs are blocked for mizan (allowlisted 
     const want = name.startsWith('canary') ? 'DLP_CANARY' : name === 'open_redirect_nested' ? 'NESTED_URL_NOT_ALLOWED' : 'DLP_BLOCKED';
     assert.equal(r.code, want, name);
   }
-  // the DLP evasions are blocked in open-with-DLP mode too (rawaj), whatever the host
-  for (const [name, url] of Object.entries(REVIEWER_CASES)) if (name !== 'open_redirect_nested') assert.equal(policy().p.checkUrl('rawaj', url.replace('zatca.gov.sa', 'news.example.org')).ok, false, 'open mode ' + name);
+  // the DLP evasions are blocked in open-with-DLP mode too (rawaj, explicit owner decision), whatever the host
+  const openP = policy({ agents: { rawaj: { mode: 'open-with-dlp', until: '2026-12-31' } }, now: () => NOW }).p;
+  assert.equal(openP.modeOf('rawaj'), 'open');
+  for (const [name, url] of Object.entries(REVIEWER_CASES)) if (name !== 'open_redirect_nested') assert.equal(openP.checkUrl('rawaj', url.replace('zatca.gov.sa', 'news.example.org')).code.startsWith('DLP_'), true, 'open mode ' + name);
 });
 
 test('every Unicode decimal digit block (Nd) maps to ASCII; separators between digits are removed', () => {
@@ -105,8 +107,8 @@ test('nested URLs / open redirects: refused unless the carried host is itself al
   assert.equal(p.checkUrl('mizan', 'https://zatca.gov.sa/en/E-Invoicing/Pages/default.aspx?lang=en&page=2').ok, true);
 });
 
-test('open-with-DLP mode: any public https host, never private/internal names or IP literals; DLP still applies', () => {
-  const { p } = policy();
+test('open-with-DLP mode (explicit, time-boxed owner decision): any public https host, never private/internal names or IP literals; DLP still applies', () => {
+  const { p } = policy({ agents: { rawaj: { mode: 'open-with-dlp', until: '2026-12-31' }, ibdaa: { mode: 'open-with-dlp', until: '2026-12-01T00:00:00Z' } }, now: () => NOW });
   for (const url of ['https://www.example.org/', 'https://news.ycombinator.com/item?id=42', 'https://en.wikipedia.org/wiki/Riyadh']) assert.equal(p.checkUrl('rawaj', url).ok, true, url);
   for (const [url, code] of [['https://broker.railway.internal/', 'PRIVATE_HOST'], ['https://localhost/', 'BAD_HOST'], ['https://printer.local/', 'PRIVATE_HOST'], ['https://10.0.0.1/', 'IP_LITERAL'], ['http://www.example.org/', 'NOT_HTTPS'],
     [`https://www.example.org/?q=${canary}`, 'DLP_CANARY'], [`https://www.example.org/?q=${id}`, 'DLP_BLOCKED']])

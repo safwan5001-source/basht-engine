@@ -14,7 +14,8 @@
 //   5. allow / deny lists per tool   -> e.g. hq__oversight_alert only miyar/haseen; broker__github_*/media_* never main
 //   6. egress -> native `web_fetch` is DENIED to new agents (R4 M2: OpenClaw follows its redirects unchecked) — they use
 //      broker__web_fetch, whose every hop the broker re-checks; native web_search keeps the DLP check on the query; the broker web
-//      fetch URL is checked here too (per-agent mode: official allowlist or open-with-DLP, DLP, nested URLs)
+//      fetch URL is checked here too (per-agent mode, R2.3: curated allowlist by default, open-with-DLP only as a time-boxed owner
+//      decision; DLP; nested URLs)
 //   7. session binding (E-16, R4 H3, new agents, READS INCLUDED, EVERY governed tool incl. hq__knowledge_search) -> the session must
 //      be bound by the control plane to one task; a task_id / tenant_id in the call must equal the binding (else BLOCK); the bound
 //      ones are injected into the params of every governed tool (enforce mode), so a read can never name another tenant/task or
