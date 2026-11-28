@@ -212,6 +212,9 @@ test("run outcome decision table (pure function): every row, incl. F1-F4, stop c
   const withCall = { ...row("stop", "calling"), content: [{ type: "text", text: "calling" }, { type: "toolCall", id: "c", name: "read" }] };
   assert.deepEqual(run(null, "timeout", found(withCall)), ["unknown", "", false]);
   assert.deepEqual(run(running(), "timeout", found(withCall)), ["running", "s", false]);
+  // row 9: K's user row is there, no reply yet, agent.wait pending: queued (cached or not)
+  assert.deepEqual(run(null, "pending", found()), ["queued", "", false]);
+  assert.deepEqual(run(running(), "pending", found(row("toolUse", "pre"))), ["queued", "s", false]);
   // #32b: a continuation without a final row: resumed.text "" + textPending, never its partial
   const cont = { role: "assistant", content: [{ type: "text", text: "cont partial" }], stopReason: "toolUse", timestamp: NOW, __openclaw: { runId: "R1", continuation: { source: "restart" } } };
   const o = runOutcome({ live: null, wait: "timeout", seg: found(row("toolUse", "pre"), cont), K, messageText: mt, now: NOW });
