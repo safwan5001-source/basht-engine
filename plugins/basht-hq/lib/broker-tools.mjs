@@ -10,11 +10,21 @@ const str = (description, extra = {}) => ({ type: 'string', description, ...extr
 const TASK = str('Control-plane task id (UUID) this call belongs to', { pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' });
 const TENANT = str('Control-plane tenant id (defaults to the configured tenant)', { pattern: '^[a-z][a-z0-9-]{1,47}$' });
 
+const WEB_FETCH_PARAMS = { type: 'object', additionalProperties: false, required: ['url'], properties: { url: str('https:// URL'), task_id: TASK, tenant_id: TENANT } };
 export const BROKER_TOOLS = Object.freeze([
   {
+    // R4 M2: the new agents' ONLY way to fetch a page (native web_fetch is denied to them). The broker applies the agent's egress
+    // mode (official allowlist for mizan/miyar, open-with-DLP for rawaj/mimar/ibdaa/haseen), re-checks every redirect hop and caps the
+    // response size.
+    name: 'broker__web_fetch', route: '/v1/hq/web_fetch', label: 'Fetch a web page',
+    description: 'Fetch a web page through the BASHT broker (your egress policy applies; redirects are re-checked). Never put customer data in the URL.',
+    parameters: WEB_FETCH_PARAMS,
+    body: (p) => ({ url: p.url, ...(p.task_id ? { task_id: p.task_id } : {}) }),
+  },
+  {
     name: 'broker__web_fetch_allowlisted', route: '/v1/hq/web_fetch', label: 'Fetch an official page',
-    description: 'Fetch a page from an allowlisted official source (e.g. zatca.gov.sa). Never put customer data in the URL.',
-    parameters: { type: 'object', additionalProperties: false, required: ['url'], properties: { url: str('https:// URL on an allowlisted domain'), task_id: TASK, tenant_id: TENANT } },
+    description: 'Fetch a page from an allowlisted official source (e.g. zatca.gov.sa). Never put customer data in the URL. (Same as broker__web_fetch.)',
+    parameters: WEB_FETCH_PARAMS,
     body: (p) => ({ url: p.url, ...(p.task_id ? { task_id: p.task_id } : {}) }),
   },
   {
@@ -36,6 +46,10 @@ export const BROKER_TOOLS = Object.freeze([
     body: (p) => ({ type: p.type, input: p.input }),
   },
 ]);
+
+/** Every tool name this plugin registers (exact). R4 M7: each MUST also be listed in `gateway.tools.deny` (globs are ignored there),
+ *  so that the operator direct-invoke path stays closed even if the plugin is disabled or only observing. */
+export const PLUGIN_TOOL_NAMES = Object.freeze(BROKER_TOOLS.map((t) => t.name));
 
 export function validateBrokerUrl(raw, { allowLoopback = false } = {}) {
   const u = new URL(String(raw));

@@ -1,37 +1,58 @@
 // BASHT HQ — client for the REAL control plane (safwan-api `services/api/app/hq/`, routes under /internal/v1/hq/*).
 // INERT unless constructed. Vendored byte-for-byte into plugins/basht-hq/lib/vendor/.
 //
-// Wire contract (app/hq/auth.py, principal = gateway):
-//   headers  x-hq-gw (TD-A | TD-B), x-hq-agent, x-hq-ts (unix SECONDS), x-hq-nonce ([A-Za-z0-9_-]{22,64}), x-hq-sig (hex)
-//   x-hq-sig = hex(HMAC-SHA256(key, "basht-hq-gw-v1\n<gw>\n<METHOD>\n<path?query>\n<ts>\n<nonce>\n<sha256(body)>\n<agent>"))
-//   The asserted agent is INSIDE the signature: one request asserts exactly one agent (the host-resolved agentId).
-//   TD-A may assert any agent except miyar/haseen; TD-B may assert only miyar/haseen (403 agent_not_in_gateway_domain).
-//   Key: the env var NAMED in `secretEnv` (the value of the control plane's HQ_GATEWAY_TDA_SECRET / _TDB_SECRET); never logged.
+// Wire contract (app/hq/auth.py; docs/hq/HQ-CONTROL-PLANE-COORDINATION.md §7). Four principals; this client speaks the three
+// machine ones:
+//   gateway  x-hq-gw TD-A | TD-B   key = the CP's HQ_GATEWAY_TDA_SECRET / HQ_GATEWAY_TDB_SECRET (the basht-hq PLUGIN on a gateway)
+//            x-hq-sig = hex(HMAC-SHA256(key, "basht-hq-gw-v1\n<gw>\n<METHOD>\n<path?query>\n<ts>\n<nonce>\n<sha256(body)>\n<agent>"))
+//   BROKER   x-hq-gw BROKER         key = the CP's HQ_BROKER_SECRET (the broker; R1.2, R4 M8: it holds NO gateway key)
+//            x-hq-sig = hex(HMAC-SHA256(key, "basht-hq-broker-v1\nBROKER\n<METHOD>\n<path?query>\n<ts>\n<nonce>\n<sha256(body)>\n<agent>"))
+//   headers  x-hq-gw, x-hq-agent, x-hq-ts (unix SECONDS), x-hq-nonce ([A-Za-z0-9_-]{22,64}), x-hq-sig (hex), each exactly once
+//   The asserted agent is INSIDE the signature: one request asserts exactly one agent (the host-resolved / attested agentId).
+//   TD-A and BROKER may assert any agent except miyar/haseen; TD-B may assert only miyar/haseen (403 agent_not_in_gateway_domain).
+//   BROKER may call only BROKER_ROUTES (403 broker_route_forbidden elsewhere; refused locally here before any network).
+//   Effect OUTCOMES (in_flight, confirm, fail, retry) are BROKER-only (403 effect_outcome_broker_only; refused locally for gateways).
+//   Key: the env var NAMED in `secretEnv`; never logged.
+// Session rule (R1.2 §7.4): every gateway / broker call on tenant data carries the acting agent's HOST session key (`session_key`);
+// the CP derives tenant/task from the live binding and refuses a contradicting tenant/task. Only `main` without a binding omits it
+// and then names the tenant explicitly.
 // Errors are FastAPI HTTPExceptions: { "detail": { "code": "...", ...extra } } — 401 service_auth_failed (no oracle), 403 policy,
 // 404, 409, 422, 423 effect_paused {reasons}, 429, 503. Parameterised reads are POST with a JSON body.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export const CP_SPEC = 'basht-hq-gw-v1';
+export const CP_BROKER_SPEC = 'basht-hq-broker-v1';
 export const CP_PREFIX = '/internal/v1/hq';
 export const CP_MAX_SKEW_S = 60;
+export const BROKER_PRINCIPAL = 'BROKER';
 export const GATEWAYS = Object.freeze(['TD-A', 'TD-B']);
+export const PRINCIPALS = Object.freeze([...GATEWAYS, BROKER_PRINCIPAL]);
 export const OVERSIGHT_AGENTS = Object.freeze(['miyar', 'haseen']);
+// §7.3: the only routes the BROKER principal may call
+export const BROKER_ROUTES = Object.freeze(['/sessions/binding', '/preflight', '/effects/reserve', '/effects/in_flight', '/effects/confirm', '/effects/unknown',
+  '/effects/fail', '/effects/retry', '/effects/get', '/approvals/consume', '/usage', '/broker/events']);
+export const BROKER_ONLY_ROUTES = Object.freeze(['/effects/in_flight', '/effects/confirm', '/effects/fail', '/effects/retry', '/broker/events']);
 const AGENT_RE = /^[a-z][a-z0-9_-]{1,31}$/;
+const SESSION_RE = /^[A-Za-z0-9:_.-]{1,200}$/;
 const sha = (b) => createHash('sha256').update(b ?? '').digest('hex');
 
 export class ControlPlaneError extends Error {
-  constructor(message, { status = 0, code = 'CP_ERROR', reasons } = {}) { super(message); this.name = 'ControlPlaneError'; this.status = status; this.code = code; if (reasons) this.reasons = reasons; }
+  constructor(message, { status = 0, code = 'CP_ERROR', reasons, extra } = {}) { super(message); this.name = 'ControlPlaneError'; this.status = status; this.code = code; if (reasons) this.reasons = reasons; if (extra) this.extra = extra; }
 }
 
+const specOf = (principal) => (principal === BROKER_PRINCIPAL ? CP_BROKER_SPEC : CP_SPEC);
 export const cpCanonical = ({ gateway, method, target, ts, nonce, bodySha256, agent }) =>
-  [CP_SPEC, gateway, String(method).toUpperCase(), target, String(ts), nonce, bodySha256, agent].join('\n');
+  [specOf(gateway), gateway, String(method).toUpperCase(), target, String(ts), nonce, bodySha256, agent].join('\n');
 export const cpSign = (secret, canonical) => createHmac('sha256', secret).update(canonical).digest('hex');
-/** Same static binding rule as app/hq/auth.py assertion_allowed(). */
+/** Same static binding rule as app/hq/auth.py assertion_allowed() (BROKER = the TD-A rule). */
 export function assertionAllowed(gateway, agent) {
   if (agent === 'owner') return false;
   if (OVERSIGHT_AGENTS.includes(agent)) return gateway === 'TD-B';
-  return gateway === 'TD-A';
+  return gateway === 'TD-A' || gateway === BROKER_PRINCIPAL;
 }
+/** Adds `session_key` when one is given (gateway / broker on tenant data); never sends an empty one. */
+const withSession = (body, sessionKey) => (typeof sessionKey === 'string' && sessionKey ? { session_key: sessionKey, ...body } : body);
+const defined = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== ''));
 
 function validateBaseUrl(raw) {
   const u = new URL(String(raw));
@@ -48,7 +69,8 @@ function validateBaseUrl(raw) {
  */
 export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv = 'BASHT_HQ_CP_SECRET', env = process.env, fetcher = fetch, timeoutMs = 3_000, now = Date.now } = {}) {
   const base = baseUrl ? validateBaseUrl(baseUrl) : null;
-  if (!GATEWAYS.includes(gateway)) throw new Error('gateway must be TD-A or TD-B');
+  if (!PRINCIPALS.includes(gateway)) throw new Error('principal must be TD-A, TD-B or BROKER');
+  const isBroker = gateway === BROKER_PRINCIPAL;
   if (!/^[A-Z][A-Z0-9_]{2,63}$/.test(String(secretEnv))) throw new Error('secretEnv must be an environment variable NAME');
 
   async function request(method, path, body, { agent, signal } = {}) {
@@ -58,6 +80,9 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     if (typeof agent !== 'string' || !AGENT_RE.test(agent)) throw new ControlPlaneError('a host-resolved agent id is required', { code: 'CP_BAD_AGENT' });
     if (!assertionAllowed(gateway, agent)) throw new ControlPlaneError(`gateway ${gateway} cannot assert ${agent}`, { code: 'agent_not_in_gateway_domain', status: 403 });
     if (!/^\/[a-z][a-z0-9/_-]{0,80}$/.test(path)) throw new ControlPlaneError('bad control-plane path', { code: 'CP_BAD_PATH' });
+    if (isBroker && !BROKER_ROUTES.includes(path)) throw new ControlPlaneError('the broker principal may not call ' + path, { code: 'broker_route_forbidden', status: 403 });
+    if (!isBroker && BROKER_ONLY_ROUTES.includes(path)) throw new ControlPlaneError(path + ' is recorded by the broker only', { code: 'effect_outcome_broker_only', status: 403 });
+    if (body && typeof body === 'object' && body.session_key !== undefined && !SESSION_RE.test(String(body.session_key))) throw new ControlPlaneError('session key does not match the host session grammar', { code: 'CP_BAD_SESSION' });
     const target = CP_PREFIX + path;
     const payload = body === undefined ? '' : JSON.stringify(body);
     const ts = Math.floor(now() / 1000); const nonce = randomBytes(24).toString('base64url');
@@ -76,40 +101,47 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     let json = null; try { json = text ? JSON.parse(text) : {}; } catch { throw new ControlPlaneError('control-plane reply is not JSON', { status: res.status, code: 'CP_BAD_REPLY' }); }
     if (res.status < 200 || res.status >= 300) {
       const d = json?.detail && typeof json.detail === 'object' ? json.detail : {};
-      throw new ControlPlaneError('control plane refused (' + res.status + ')', { status: res.status, code: typeof d.code === 'string' ? d.code : 'CP_HTTP_' + res.status, reasons: Array.isArray(d.reasons) ? d.reasons.filter((r) => typeof r === 'string') : undefined });
+      const extra = {}; for (const k of ['blocking_effect_id', 'blocking_state', 'action_class', 'state']) if (typeof d[k] === 'string') extra[k] = d[k];
+      throw new ControlPlaneError('control plane refused (' + res.status + ')', { status: res.status, code: typeof d.code === 'string' ? d.code : 'CP_HTTP_' + res.status, reasons: Array.isArray(d.reasons) ? d.reasons.filter((r) => typeof r === 'string') : undefined, extra: Object.keys(extra).length ? extra : undefined });
     }
     return json;
   }
 
   const as = (agent, o) => ({ ...(o ?? {}), agent });
   return {
-    request, gateway,
+    request, gateway, principal: gateway, isBroker,
     configured: () => Boolean(base) && typeof env[secretEnv] === 'string' && Buffer.byteLength(env[secretEnv]) >= 32,
     // tasks        -> task row { tenant_id, task_id, assignee, state, effect_status, ... } | 404 task_not_found
-    getTask: (agent, { tenant_id, task_id }, o) => request('POST', '/tasks/get', { tenant_id, task_id }, as(agent, o)),
+    getTask: (agent, { tenant_id, task_id, session_key }, o) => request('POST', '/tasks/get', withSession(defined({ tenant_id, task_id }), session_key), as(agent, o)),
     createTask: (agent, body, o) => request('POST', '/tasks', body, as(agent, o)),
     transitionTask: (agent, body, o) => request('POST', '/tasks/transition', body, as(agent, o)),
     // grants       -> { active, grant_id, valid_until } | { active: false, reason }
-    checkGrant: (agent, { agent_id = agent, tenant_id, operation, task_id }, o) => request('POST', '/grants/check', { agent_id, tenant_id, operation, ...(task_id ? { task_id } : {}) }, as(agent, o)),
-    // preflight    -> { decision: allow|deny, reasons: [...] } (kill switch, oversight hold, budget, readiness, tenant, grant)
-    preflight: (agent, { agent_id = agent, tenant_id, task_id, operation } = {}, o) => request('POST', '/preflight', { agent_id, ...(tenant_id ? { tenant_id } : {}), ...(task_id ? { task_id } : {}), ...(operation ? { operation } : {}) }, as(agent, o)),
+    checkGrant: (agent, { agent_id = agent, tenant_id, operation, task_id, session_key }, o) => request('POST', '/grants/check', withSession(defined({ agent_id, tenant_id, operation, task_id }), session_key), as(agent, o)),
+    // preflight    -> { decision: allow|deny, reasons: [...], tenant_id, task_id } (kill switch, oversight hold, budget, readiness,
+    //                 tenant, grant; the BOUND tenant's holds / kill switch are always evaluated)
+    preflight: (agent, { agent_id = agent, tenant_id, task_id, operation, session_key } = {}, o) => request('POST', '/preflight', withSession(defined({ agent_id, tenant_id, task_id, operation }), session_key), as(agent, o)),
     // budget       -> { agent_id, decision, alert_level, budgets }
     checkBudget: (agent, o) => request('POST', '/budget/check', { agent_id: agent }, as(agent, o)),
     recordUsage: (agent, body, o) => request('POST', '/usage', { agent_id: agent, ...body }, as(agent, o)),
-    // effects      -> reserve/retry { execute, effect }; confirm/unknown/fail/get -> effect row
-    reserveEffect: (agent, body, o) => request('POST', '/effects/reserve', body, as(agent, o)),
-    getEffect: (agent, { tenant_id, effect_id }, o) => request('POST', '/effects/get', { tenant_id, effect_id }, as(agent, o)),
-    confirmEffect: (agent, { tenant_id, effect_id, effect_ref }, o) => request('POST', '/effects/confirm', { tenant_id, effect_id, effect_ref }, as(agent, o)),
-    markEffectUnknown: (agent, { tenant_id, effect_id, error }, o) => request('POST', '/effects/unknown', { tenant_id, effect_id, error }, as(agent, o)),
-    failEffect: (agent, { tenant_id, effect_id, error }, o) => request('POST', '/effects/fail', { tenant_id, effect_id, error }, as(agent, o)),
-    retryEffect: (agent, { tenant_id, effect_id }, o) => request('POST', '/effects/retry', { tenant_id, effect_id }, as(agent, o)),
-    // session binding (E-16) — PROPOSED, NOT IN R1: POST /sessions/binding {agent_id, session_key}
-    //   -> { agent_id, session_key, tenant_id, task_id, bound_at, expires_at } | 404 session_not_bound | 403 binding_of_another_agent
-    //   (the binding itself is written by the control plane when it wakes the agent for a task: POST /sessions/bind, owner/CP only)
+    // effects (R1.2 §7.5): reserve {session_key, step, payload_digest, action, ...} -> { execute, effect } | 409 effect_unresolved
+    //   | 423 effect_paused; in_flight (BROKER: the send permission) -> confirm | fail (definite) | unknown; retry only from not_found
+    reserveEffect: (agent, body, o) => request('POST', '/effects/reserve', defined(body), as(agent, o)),
+    getEffect: (agent, { tenant_id, effect_id, session_key }, o) => request('POST', '/effects/get', withSession(defined({ tenant_id, effect_id }), session_key), as(agent, o)),
+    markEffectInFlight: (agent, { tenant_id, effect_id, lease_seconds, session_key }, o) => request('POST', '/effects/in_flight', withSession(defined({ tenant_id, effect_id, lease_seconds }), session_key), as(agent, o)),
+    confirmEffect: (agent, { tenant_id, effect_id, effect_ref, session_key }, o) => request('POST', '/effects/confirm', withSession(defined({ tenant_id, effect_id, effect_ref }), session_key), as(agent, o)),
+    markEffectUnknown: (agent, { tenant_id, effect_id, error, session_key }, o) => request('POST', '/effects/unknown', withSession(defined({ tenant_id, effect_id, error }), session_key), as(agent, o)),
+    failEffect: (agent, { tenant_id, effect_id, error, session_key }, o) => request('POST', '/effects/fail', withSession(defined({ tenant_id, effect_id, error }), session_key), as(agent, o)),
+    retryEffect: (agent, { tenant_id, effect_id, session_key }, o) => request('POST', '/effects/retry', withSession(defined({ tenant_id, effect_id }), session_key), as(agent, o)),
+    // session binding (E-16, R1.1): POST /sessions/binding {agent_id, session_key}
+    //   -> { agent_id, session_key, tenant_id, task_id, bound_at, expires_at, binding_id, gateway } | 404 session_not_bound | 403
     getSessionBinding: (agent, { session_key }, o) => request('POST', '/sessions/binding', { agent_id: agent, session_key }, as(agent, o)),
     // approvals    -> request { created, approval }; consume (verify_and_consume) -> approval row | 409 approval_* / grant_inactive
-    requestApproval: (agent, body, o) => request('POST', '/approvals/request', body, as(agent, o)),
-    consumeApproval: (agent, { tenant_id, task_id, request_id, action, payload_digest }, o) => request('POST', '/approvals/consume', { tenant_id, task_id, request_id, action, payload_digest }, as(agent, o)),
+    requestApproval: (agent, body, o) => request('POST', '/approvals/request', defined(body), as(agent, o)),
+    consumeApproval: (agent, { tenant_id, task_id, request_id, action, payload_digest, session_key }, o) => request('POST', '/approvals/consume', withSession(defined({ tenant_id, task_id, request_id, action, payload_digest }), session_key), as(agent, o)),
+    // R1.1 gateway tool-call audit export (append-only hash chain): metadata only
+    appendToolEvent: (agent, event, o) => request('POST', '/gateway/tool-events', defined(event), as(agent, o)),
+    // R1.2 broker audit events (BROKER only): {session_key?, event, outcome, effect_id?, params_digest?, risk?, tenant_id?} -> { seq }
+    brokerEvent: (agent, body, o) => request('POST', '/broker/events', defined(body), as(agent, o)),
   };
 }
 
@@ -119,7 +151,7 @@ export function verifyGatewayRequest({ keys, method, target, headers, body = '',
   const [gw, agent, tsRaw, nonce, sig] = ['x-hq-gw', 'x-hq-agent', 'x-hq-ts', 'x-hq-nonce', 'x-hq-sig'].map(h);
   const deny = { ok: false, status: 401, code: 'service_auth_failed' };
   if (!gw || !agent || !tsRaw || !nonce || !sig) return deny;
-  if (!GATEWAYS.includes(gw) || !AGENT_RE.test(agent) || !/^[0-9]{1,12}$/.test(tsRaw) || !/^[A-Za-z0-9_-]{22,64}$/.test(nonce) || !/^[0-9a-f]{64}$/.test(sig)) return deny;
+  if (!PRINCIPALS.includes(gw) || !AGENT_RE.test(agent) || !/^[0-9]{1,12}$/.test(tsRaw) || !/^[A-Za-z0-9_-]{22,64}$/.test(nonce) || !/^[0-9a-f]{64}$/.test(sig)) return deny;
   const ks = keys?.[gw] ?? [];
   if (!ks.length) return { ok: false, status: 503, code: 'hq_gateway_unconfigured' };
   if (Math.abs(nowS() - Number(tsRaw)) > CP_MAX_SKEW_S) return deny;

@@ -5,17 +5,21 @@ import { mkdtemp, rm, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createMemoryEffectLedger, createFileEffectLedger, executeEffect, reconcileEffect, recoverInFlight, effectKey, payloadDigest, fingerprintOf, effectIdOf,
-  EffectRejected, createDaftraDraftTarget } from '../lib/hq-effects.mjs';
+  EffectRejected, createDaftraDraftTarget as createTarget, reconcileLookup } from '../lib/hq-effects.mjs';
 
-// Mock Daftra: drafts carry `notes`; it can "crash after send" (record the draft, then fail to answer).
-function mockDaftra() {
+// these tests model a list endpoint the owner has verified (drafts + notes); hq-effects-reconcile tests cover listVerified=false
+const createDaftraDraftTarget = (o) => createTarget({ listVerified: true, ...o });
+const daftraTime = (ms) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+
+// Mock Daftra: drafts carry `notes` and a `created` time (newest first); it can "crash after send" (record the draft, then fail to answer).
+export function mockDaftra({ now = Date.now } = {}) {
   const invoices = []; let mode = 'ok'; let nextId = 9000;
   const fetch = async (url, init = {}) => {
     const u = new URL(url);
     if (init.method === 'POST' && u.pathname === '/api2/invoices.json') {
       if (mode === 'reject') return new Response(JSON.stringify({ message: 'invalid client' }), { status: 422 });
       if (mode === 'down') throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
-      const inv = JSON.parse(init.body).Invoice; const id = nextId++; invoices.push({ ...inv, id });
+      const inv = JSON.parse(init.body).Invoice; const id = nextId++; invoices.push({ ...inv, id, created: daftraTime(now()) });
       if (mode === 'crash_after_send') throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });   // created, but no answer
       if (mode === 'hang_after_send') return new Promise(() => {});
       if (mode === 'error500_after_send') return new Response('{}', { status: 500 });
@@ -24,12 +28,13 @@ function mockDaftra() {
     if ((init.method ?? 'GET') === 'GET' && u.pathname === '/api2/invoices.json') {
       if (mode === 'lookup_down') return new Response('{}', { status: 503 });
       const limit = Number(u.searchParams.get('limit')); const page = Number(u.searchParams.get('page'));
-      const rows = invoices.slice().reverse().slice((page - 1) * limit, page * limit);
+      const rows = invoices.slice().reverse().slice((page - 1) * limit, page * limit).map((r) => ({ notes: null, ...r }));
       return new Response(JSON.stringify({ code: 200, data: rows.map((r) => ({ Invoice: r })), pagination: { next: page * limit < invoices.length ? 'n' : null } }), { status: 200 });
     }
     return new Response('{}', { status: 404 });
   };
-  return { invoices, fetch, set mode(m) { mode = m; }, get mode() { return mode; } };
+  const seed = (n, { at = now(), notes = 'other draft' } = {}) => { for (let i = 0; i < n; i++) invoices.push({ id: nextId++, client_id: 1, notes, created: daftraTime(at) }); };
+  return { invoices, fetch, seed, set mode(m) { mode = m; }, get mode() { return mode; } };
 }
 
 const base = { agentId: 'mizan', taskId: 'task-1', step: 'create_draft', payload: { Invoice: { client_id: 4, notes: 'March fuel' } } };
@@ -71,7 +76,7 @@ for (const [name, make] of [['memory', async () => ({ ledger: createMemoryEffect
     d.mode = 'ok';
     for (let i = 0; i < 3; i++) assert.equal((await executeEffect({ ledger, ...base, perform: target.perform, lookup: target.lookup })).status, 'effect_unknown');
     assert.equal(d.invoices.length, 1, 'no retry while unknown');
-    const rec = await reconcileEffect({ ledger, key: r1.key, lookup: target.lookup });
+    const rec = await reconcileEffect({ ledger, key: r1.key, lookup: target.lookup, minAgeMs: 0 });
     assert.equal(rec.status, 'confirmed'); assert.equal(rec.record.result.record_id, '9000');
     const after = await executeEffect({ ledger, ...base, perform: target.perform, lookup: target.lookup });
     assert.equal(after.status, 'confirmed'); assert.equal(after.replay, true); assert.equal(d.invoices.length, 1);
@@ -85,7 +90,7 @@ for (const [name, make] of [['memory', async () => ({ ledger: createMemoryEffect
     const r1 = await executeEffect({ ledger, ...base, perform: target.perform, lookup: target.lookup, timeoutMs: 30 });
     assert.equal(r1.status, 'effect_unknown');
     d.mode = 'lookup_down';
-    assert.equal((await reconcileEffect({ ledger, key: r1.key, lookup: target.lookup })).status, 'unknown');
+    assert.equal((await reconcileEffect({ ledger, key: r1.key, lookup: target.lookup, minAgeMs: 0 })).status, 'unknown');
     d.mode = 'error500_after_send';
     const r2 = await executeEffect({ ledger, ...base, step: 'other', perform: target.perform, lookup: target.lookup });
     assert.equal(r2.status, 'effect_unknown');
@@ -99,7 +104,7 @@ for (const [name, make] of [['memory', async () => ({ ledger: createMemoryEffect
     const r1 = await executeEffect({ ledger, ...base, perform: target.perform, lookup: target.lookup });
     assert.equal(r1.status, 'effect_unknown'); assert.equal(d.invoices.length, 0);
     d.mode = 'ok';
-    assert.equal((await reconcileEffect({ ledger, key: r1.key, lookup: target.lookup })).status, 'not_found');
+    assert.equal((await reconcileEffect({ ledger, key: r1.key, lookup: target.lookup, minAgeMs: 0 })).status, 'not_found');
     const [a, b] = await Promise.all([executeEffect({ ledger, ...base, perform: target.perform, lookup: target.lookup }), executeEffect({ ledger, ...base, perform: target.perform, lookup: target.lookup })]);
     assert.equal(d.invoices.length, 1, 'two concurrent retries, one effect');
     assert.ok([a, b].some((r) => r.status === 'confirmed' && r.attempt === 2));
@@ -113,7 +118,7 @@ for (const [name, make] of [['memory', async () => ({ ledger: createMemoryEffect
     const r1 = await executeEffect({ ledger, ...base, perform: target.perform, lookup: target.lookup });
     assert.equal(r1.status, 'failed'); assert.equal(r1.code, 'DAFTRA_422');
     d.mode = 'ok';
-    let lookups = 0; const lookup = async (fp) => { lookups++; return target.lookup(fp); };
+    let lookups = 0; const lookup = async (fp, o) => { lookups++; return target.lookup(fp, o); };
     const r2 = await executeEffect({ ledger, ...base, perform: target.perform, lookup });
     assert.equal(r2.status, 'confirmed'); assert.equal(r2.attempt, 2); assert.equal(lookups, 1); assert.equal(d.invoices.length, 1);
     const noLookup = await executeEffect({ ledger, ...base, step: 's2', perform: async () => { throw new EffectRejected('no'); } });
@@ -138,7 +143,7 @@ test('[file] process crash after persisting in_flight: a fresh process recovers 
   const recovered = await recoverInFlight(ledgerB);
   assert.equal(recovered.length, 1); assert.equal(recovered[0].state, 'unknown');
   assert.equal((await executeEffect({ ledger: ledgerB, ...base, perform: target.perform, lookup: target.lookup })).status, 'effect_unknown');
-  assert.equal((await reconcileEffect({ ledger: ledgerB, key: recovered[0].key, lookup: target.lookup })).status, 'confirmed');
+  assert.equal((await reconcileEffect({ ledger: ledgerB, key: recovered[0].key, lookup: target.lookup, minAgeMs: 0 })).status, 'confirmed');
   assert.equal(daftra.invoices.length, 1);
   await rm(d0, { recursive: true, force: true });
 });
@@ -162,9 +167,64 @@ test('keys, ids and the reconcile grace period', async () => {
   assert.throws(() => effectKey({ agentId: 'a|b', taskId: 't', step: 's', payloadDigest: pd }));
   const ledger = createMemoryEffectLedger(); const clock = { t: 1_000_000 };
   const r = await executeEffect({ ledger, ...base, perform: async () => { throw new Error('boom'); }, now: () => clock.t });
-  const early = await reconcileEffect({ ledger, key: r.key, lookup: async () => ({ found: false }), minAgeMs: 60_000, now: () => clock.t });
+  const miss = async () => ({ found: false, exhaustive: true });
+  assert.equal((await reconcileEffect({ ledger, key: r.key, lookup: miss, now: () => clock.t })).status, 'unknown', 'default grace period (2 min) applies');
+  const early = await reconcileEffect({ ledger, key: r.key, lookup: miss, minAgeMs: 60_000, now: () => clock.t });
   assert.equal(early.status, 'unknown');
   clock.t += 61_000;
-  assert.equal((await reconcileEffect({ ledger, key: r.key, lookup: async () => ({ found: false }), minAgeMs: 60_000, now: () => clock.t })).status, 'not_found');
+  assert.equal((await reconcileEffect({ ledger, key: r.key, lookup: async () => ({ found: false }), minAgeMs: 60_000, now: () => clock.t })).status, 'unknown', 'a non-exhaustive miss never concludes not_found');
+  assert.equal((await reconcileEffect({ ledger, key: r.key, lookup: async () => ({ found: false, undetermined: true, reason: 'x' }), minAgeMs: 60_000, now: () => clock.t })).status, 'undetermined');
+  assert.equal((await reconcileEffect({ ledger, key: r.key, lookup: miss, minAgeMs: 60_000, now: () => clock.t })).status, 'not_found');
+});
+
+// ---- R4 H5: the reconciler never concludes not_found from a partial scan ----------------------------------------------------
+test('H5: >150 newer documents since the send: the scan pages past them to the window start (found / exhaustive not_found)', async () => {
+  const clock = { t: Date.UTC(2026, 10, 20, 9) };
+  const d = mockDaftra({ now: () => clock.t });
+  d.seed(40, { at: clock.t - 3 * 86400_000 });                                   // older than the window (3 days before)
+  const ledger = createMemoryEffectLedger();
+  const target = createDaftraDraftTarget({ baseUrl: 'https://nepras.daftra.com', fetcher: d.fetch });
+  d.mode = 'crash_after_send';
+  const r1 = await executeEffect({ ledger, ...base, perform: target.perform, lookup: target.lookup, now: () => clock.t });
+  assert.equal(r1.status, 'effect_unknown');
+  clock.t += 3600_000; d.seed(180, { at: clock.t });                             // a busy tenant: 180 drafts created after ours
+  let pages = 0; const counting = async (u, i) => { if ((i?.method ?? 'GET') === 'GET') pages++; return d.fetch(u, i); };
+  const t2 = createDaftraDraftTarget({ baseUrl: 'https://nepras.daftra.com', fetcher: counting });
+  const R4_OLD_LIMIT = createTarget({ baseUrl: 'https://nepras.daftra.com', fetcher: d.fetch, maxPages: 3, listVerified: true });
+  assert.equal((await R4_OLD_LIMIT.lookup(fingerprintOf(r1.effectId), { since: clock.t - 3600_000 })).undetermined, true, 'the R2 limit (3 x 50) is now undetermined, not not_found');
+  const rec = await reconcileEffect({ ledger, key: r1.key, lookup: t2.lookup, now: () => clock.t });
+  assert.equal(rec.status, 'confirmed', 'found on page 4'); assert.ok(pages >= 4);
+  // the same tenant, a request that never arrived: every row since (send - margin) is scanned, then not_found
+  d.mode = 'down';
+  const r2 = await executeEffect({ ledger, ...base, step: 'other', perform: target.perform, lookup: target.lookup, now: () => clock.t });
+  clock.t += 10 * 60_000; d.mode = 'ok'; d.seed(30, { at: clock.t });
+  pages = 0;
+  const miss = await t2.lookup(fingerprintOf(r2.effectId), { since: clock.t - 10 * 60_000 });
+  assert.equal(miss.found, false); assert.equal(miss.exhaustive, true); assert.ok(miss.scanned > 200, 'scanned ' + miss.scanned); assert.ok(pages >= 5);
+  assert.equal((await reconcileEffect({ ledger, key: r2.key, lookup: t2.lookup, now: () => clock.t })).status, 'not_found');
+  assert.equal(d.invoices.length, 40 + 1 + 180 + 30);
+});
+
+test('H5: anything that prevents proving absence is `undetermined` (owner must decide), never not_found', async () => {
+  const clock = { t: Date.UTC(2026, 10, 20, 9) };
+  const fp = fingerprintOf('eff_' + 'a'.repeat(32));
+  const listing = (rows, next = null) => async () => new Response(JSON.stringify({ data: rows.map((r) => ({ Invoice: r })), pagination: { next } }), { status: 200 });
+  const at = (h) => daftraTime(clock.t + h * 3600_000);
+  const cases = [
+    ['no send time', createTarget({ baseUrl: 'https://x.daftra.com', fetcher: listing([]), listVerified: true }), undefined],
+    ['notes missing from the list', createTarget({ baseUrl: 'https://x.daftra.com', fetcher: listing([{ id: 1, created: at(1) }]), listVerified: true }), clock.t],
+    ['no creation time', createTarget({ baseUrl: 'https://x.daftra.com', fetcher: listing([{ id: 1, notes: '' }]), listVerified: true }), clock.t],
+    ['not newest first', createTarget({ baseUrl: 'https://x.daftra.com', fetcher: listing([{ id: 1, notes: '', created: at(-1) }, { id: 2, notes: '', created: at(5) }]), listVerified: true }), clock.t],
+    ['page cap before the window start', createTarget({ baseUrl: 'https://x.daftra.com', fetcher: listing([{ id: 1, notes: '', created: at(2) }], 'n'), maxPages: 4, listVerified: true }), clock.t],
+    ['list endpoint not verified (default)', createTarget({ baseUrl: 'https://x.daftra.com', fetcher: listing([{ id: 1, notes: '', created: at(-48) }]) }), clock.t],
+  ];
+  for (const [name, target, since] of cases) {
+    const r = await target.lookup(fp, { since });
+    assert.equal(r.found, false, name); assert.equal(r.undetermined, true, name); assert.ok(!r.exhaustive, name);
+    const body = await reconcileLookup({ tenantId: 'nebras', effectId: 'eff', lookup: target.lookup, since });
+    assert.equal(body.undetermined, true, name); assert.equal(body.result, undefined, 'no reconcile body to submit: ' + name);
+  }
+  const ok = createTarget({ baseUrl: 'https://x.daftra.com', fetcher: listing([{ id: 2, notes: null, created: at(1) }, { id: 1, notes: '', created: at(-48) }]), listVerified: true });
+  assert.deepEqual(await reconcileLookup({ tenantId: 'nebras', effectId: 'eff', lookup: ok.lookup, since: clock.t }), { tenant_id: 'nebras', effect_id: 'eff', result: 'not_found' });
 });
 // The control-plane-backed executor (executeEffectViaControlPlane) is covered by hq-cp-contract.test.mjs.

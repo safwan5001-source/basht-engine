@@ -9,8 +9,9 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { registerBashtHq, resolveConfig } from '../lib/plugin.mjs';
+import { registerBashtHq, resolveConfig, PLUGIN_TOOL_NAMES } from '../lib/plugin.mjs';
 import { BROKER_TOOLS } from '../lib/broker-tools.mjs';
+import { createAuditExporter } from '../lib/audit-export.mjs';
 import { buildClaims, signAttestation, createMockAuditLedger, ATTEST_HEADER } from '../lib/vendor/hq-attestation.mjs';
 import { createControlPlaneClient } from '../lib/vendor/hq-cp-client.mjs';
 import { startMockControlPlane } from '../../../broker/hq/test/mock-control-plane.mjs';
@@ -23,7 +24,8 @@ import { loadProposal } from '../../../skills/basht-daftra/scripts/daftra-ledger
 const here = dirname(fileURLToPath(import.meta.url));
 const pluginDir = resolve(here, '..'); const repo = resolve(pluginDir, '../..');
 const GW_SECRET = 'gw-secret-td-a-0123456789-0123456789-abcdef';     // broker attestation key (TD-A host + broker)
-const CP_TDA = 'tda-contract-secret-0123456789-0123456789-ab';        // control plane HQ_GATEWAY_TDA_SECRET (TD-A host + broker)
+const CP_TDA = 'tda-contract-secret-0123456789-0123456789-ab';        // control plane HQ_GATEWAY_TDA_SECRET (TD-A host ONLY)
+const CP_BROKER = 'broker-contract-secret-0123456789-0123456789-ef';  // control plane HQ_BROKER_SECRET (broker ONLY, R4 M8)
 const CANARY = 'BASHT-CANARY-7f3a9c2e1b5d';
 const T1 = '6f1c2a9e-3b4d-4e5f-8a6b-7c8d9e0f1a2b';
 const T2 = '0b8e8c2d-1111-4222-8333-944455556666';
@@ -50,8 +52,9 @@ test('manifest, package.json and entry agree with what register() actually regis
   assert.deepEqual(tools.map((t) => t.opts.name).sort(), [...manifest.contracts.tools].sort());
   assert.ok(tools.every((t) => t.opts.optional === true && manifest.toolMetadata[t.opts.name].optional === true), 'broker tools are opt-in');
   assert.deepEqual(BROKER_TOOLS.map((t) => t.name).sort(), [...manifest.contracts.tools].sort());
-  for (const k of Object.keys(resolveConfig({}))) assert.ok(Object.hasOwn(manifest.configSchema.properties, k), 'config key in schema: ' + k);
-  assert.equal(resolveConfig({}).mode, 'observe', 'observe-only by default'); assert.equal(resolveConfig({ mode: 'bogus' }).mode, 'observe');
+  for (const k of Object.keys(resolveConfig({})).filter((x) => x !== 'warnings')) assert.ok(Object.hasOwn(manifest.configSchema.properties, k), 'config key in schema: ' + k);
+  assert.equal(manifest.configSchema.properties.mode.default, 'enforce');
+  assert.deepEqual([...PLUGIN_TOOL_NAMES].sort(), [...manifest.contracts.tools].sort());
   assert.equal(resolveConfig({}).requireSessionBinding, true); assert.equal(resolveConfig({ gateway: 'x' }).gateway, 'TD-A');
 });
 
@@ -67,7 +70,39 @@ test('vendored modules are byte-identical to the broker copies (broker/hq/lib)',
   for (const f of vendored) assert.equal(readFileSync(join(pluginDir, 'lib/vendor', f), 'utf8'), readFileSync(join(repo, 'broker/hq/lib', f), 'utf8'), f + ' drifted');
 });
 
-test('after_tool_call export: metadata + params digest only (to the Gateway log: R1 has no gateway audit-append route)', () => {
+test('R4 M9: a missing or invalid mode ENFORCES (fail closed, with a warning); observe-only is explicit — globally (with an end date) or per principal', async () => {
+  assert.equal(resolveConfig({}).mode, 'enforce', 'enforce by default');
+  for (const bad of ['ENFORCE', 'bogus', '', null, 1]) { const c = resolveConfig({ mode: bad }); assert.equal(c.mode, 'enforce', String(bad)); assert.ok(c.warnings.length, 'warned: ' + bad); }
+  assert.equal(resolveConfig({ mode: 'observe' }).mode, 'observe');
+  assert.deepEqual(resolveConfig({ observeAgents: 'main' }).observeAgents, []);
+  const { api, hooks, logs } = fakeApi({ mode: 'ENFORCE', agentAllowlists: { mizan: [] } });
+  registerBashtHq(api, { env: {} });
+  assert.ok(logs.some((l) => l.includes('mode is not observe|enforce: ENFORCING')));
+  const before = hooks.before_tool_call[0].h;
+  assert.match(before({ toolName: 'hq__oversight_alert', params: {} }, { agentId: 'mizan', sessionKey: 'agent:mizan:hook:hq:1' }).blockReason, /NOT_IN_AGENT_ALLOWLIST/, 'a typo no longer downgrades to observe');
+  // per-principal observe: main's governed tools observed during a canary, every new agent still enforced
+  const per = fakeApi({ observeAgents: ['main'], agentAllowlists: { mizan: [] } }); registerBashtHq(per.api, { env: {} });
+  const h = per.hooks.before_tool_call[0].h;
+  assert.equal(h({ toolName: 'hq__oversight_alert', params: {} }, { agentId: 'main' }), undefined, 'main observed');
+  assert.match(h({ toolName: 'hq__oversight_alert', params: {} }, { agentId: 'mizan', sessionKey: 'agent:mizan:hook:hq:1' }).blockReason, /NOT_IN_AGENT_ALLOWLIST/, 'mizan enforced');
+  assert.ok(per.logs.some((l) => l.includes('hq_observe_only')));
+  // a global observe window ends: enforce afterwards
+  const clock = { t: Date.UTC(2026, 11, 1) };
+  const win = fakeApi({ mode: 'observe', observeUntil: '2026-12-02T00:00:00Z', agentAllowlists: { mizan: [] } }); registerBashtHq(win.api, { env: {}, now: () => clock.t });
+  const wh = win.hooks.before_tool_call[0].h; const call = () => wh({ toolName: 'hq__oversight_alert', params: {} }, { agentId: 'mizan', sessionKey: 'agent:mizan:hook:hq:1' });
+  assert.equal(call(), undefined, 'inside the observe window');
+  clock.t = Date.UTC(2026, 11, 3);
+  assert.match(call().blockReason, /NOT_IN_AGENT_ALLOWLIST/, 'after observeUntil the plugin enforces');
+});
+
+test('M7: every registered plugin tool name is exported for gateway.tools.deny (exact names; globs are ignored there)', () => {
+  const { api, tools } = fakeApi({}); registerBashtHq(api, { env: {} });
+  assert.deepEqual(tools.map((t) => t.opts.name).sort(), [...PLUGIN_TOOL_NAMES].sort());
+  for (const n of ['broker__daftra_read', 'broker__daftra_status', 'broker__daftra_propose', 'broker__web_fetch', 'broker__web_fetch_allowlisted']) assert.ok(PLUGIN_TOOL_NAMES.includes(n), n);
+  assert.ok(PLUGIN_TOOL_NAMES.every((n) => /^[a-z0-9_]+$/.test(n)), 'exact names only');
+});
+
+test('after_tool_call export: metadata + params digest only; the Gateway log line is always written', () => {
   const { api, hooks, logs } = fakeApi({});
   const h = registerBashtHq(api, { env: {} });
   const after = hooks.after_tool_call[0].h;
@@ -84,7 +119,7 @@ test('after_tool_call export: metadata + params digest only (to the Gateway log:
 // ------------------------------------------------------------------------------------------------------------------------
 async function world({ mode = 'enforce' } = {}) {
   const clock = { t: Date.now() }; const now = () => clock.t;
-  const cp = await startMockControlPlane({ keys: { 'TD-A': [CP_TDA] }, access: { mizan: ['nebras'], main: ['nebras'], rawaj: ['nebras'] },
+  const cp = await startMockControlPlane({ keys: { 'TD-A': [CP_TDA], BROKER: [CP_BROKER] }, access: { mizan: ['nebras'], main: ['nebras'], rawaj: ['nebras'] },
     tasks: [{ tenant_id: 'nebras', task_id: T1, assignee: 'mizan', state: 'in_progress' }, { tenant_id: 'nebras', task_id: T2, assignee: 'mizan', state: 'assigned' }],
     grants: [{ tenant_id: 'nebras', grantee: 'mizan', operations: ['broker__daftra_*'], task_ids: [] }] });
   const ledger = createMockAuditLedger({ now });
@@ -95,15 +130,15 @@ async function world({ mode = 'enforce' } = {}) {
     OPERATOR_PASSWORD, OPERATOR_TOTP_SEED: TOTP_SEED, BROKER_STATE_DIR: stateDir, BROKER_ALLOW_LOOPBACK_HOST: '1', BROKER_PREAUTH_RPS: '2000',
     BROKER_HQ_ENABLED: '1', BROKER_HQ_GATEWAYS: 'TD-A', BROKER_HQ_GATEWAY_SECRET_TD_A: GW_SECRET, BROKER_HQ_DLP_CANARIES: CANARY, BROKER_HQ_TENANT_ID: 'nebras' },
   fetcher: brokerFetch, now, log: () => {}, publicHost: '127.0.0.1', privateHost: '127.0.0.1', publicPort: 0, privatePort: 0, hqModule, hqAuditLedger: ledger,
-  hqControlPlane: { 'TD-A': createControlPlaneClient({ baseUrl: cp.url, gateway: 'TD-A', secretEnv: 'BROKER_CP_KEY', env: { BROKER_CP_KEY: CP_TDA } }) }, hqSleep: async () => {} });
+  hqControlPlane: createControlPlaneClient({ baseUrl: cp.url, gateway: 'BROKER', secretEnv: 'BROKER_CP_KEY', env: { BROKER_CP_KEY: CP_BROKER } }), hqSleep: async () => {} });
   const addr = await broker.listen();
   const gatewayEnv = { BASHT_HQ_GATEWAY_SECRET: GW_SECRET, BASHT_HQ_CP_SECRET: CP_TDA, DAFTRA_BROKER_TOKEN: AGENT_TOKEN };   // the TD-A host environment
   const { api, hooks, tools, logs } = fakeApi({ mode, gateway: 'TD-A', controlPlaneUrl: cp.url, brokerUrl: `http://127.0.0.1:${addr.private.port}`, allowLoopback: true, egress: { canaries: [CANARY] },
-    agentAllowlists: { mizan: ['broker__web_fetch_allowlisted', 'broker__daftra_read', 'broker__daftra_status', 'broker__daftra_propose'], rawaj: ['broker__daftra_read'] } });
+    agentAllowlists: { mizan: ['broker__web_fetch', 'broker__web_fetch_allowlisted', 'broker__daftra_read', 'broker__daftra_status', 'broker__daftra_propose'], rawaj: ['broker__daftra_read', 'broker__web_fetch'] } });
   registerBashtHq(api, { env: gatewayEnv, now });
   let seq = 0;
   // what the control plane does when it wakes an agent for a task: a hook session bound to (tenant, task)
-  const wake = (agentId, taskId, tenant = 'nebras') => { const k = `agent:${agentId}:hook:${++seq}`; cp.owner.bind(agentId, k, tenant, taskId); return k; };
+  const wake = (agentId, taskId, tenant = 'nebras') => { const k = `agent:${agentId}:hook:hq:${++seq}`; cp.owner.bind(agentId, k, tenant, taskId); return k; };
   // what the OpenClaw host does for one tool call: before_tool_call gate -> audit row -> execute -> after_tool_call.
   // `operator: true` mimics WS tools.invoke / POST /tools/invoke (verified in the lab: the hook runs, ctx has no runId).
   async function hostToolCall(agentId, toolName, params, { sessionKey = `agent:${agentId}:main`, operator = false } = {}) {
@@ -115,6 +150,7 @@ async function world({ mode = 'enforce' } = {}) {
     const t = tools.find((x) => x.opts.name === toolName);
     const out = await t.factory({ agentId, runId, sessionKey }).execute(toolCallId, gate?.params ?? params);
     if (runId) ledger.recordToolFinished({ agentId, runId, toolCallId, toolName });
+    hooks.after_tool_call[0].h({ toolName, params: gate?.params ?? params, runId, toolCallId, result: out.details }, ctx);
     return out.details;
   }
   // a process OUTSIDE a tool call (main's exec: curl + the secrets it read from the host)
@@ -123,7 +159,7 @@ async function world({ mode = 'enforce' } = {}) {
     const claims = buildClaims({ gatewayId: 'TD-A', runId: 'run-mizan', toolCallId: 'call-forged', sessionKey: '', taskId: '', method: 'POST', path, body, now: clock.t, ...claimsOver });
     return fetch(`http://127.0.0.1:${addr.private.port}${path}`, { method: 'POST', headers: { Authorization: 'Bearer ' + gatewayEnv.DAFTRA_BROKER_TOKEN, 'Content-Type': 'application/json', [ATTEST_HEADER]: signAttestation(gatewayEnv.BASHT_HQ_GATEWAY_SECRET, claims) }, body }).then((r) => r.json());
   }
-  return { cp, ledger, broker, outbound, fake, logs, wake, hostToolCall, forgeDirect,
+  return { cp, ledger, broker, outbound, fake, logs, wake, hostToolCall, forgeDirect, hooks,
     async stop() { await broker.close(); await cp.close(); await rm(base, { recursive: true, force: true }); } };
 }
 
@@ -192,7 +228,51 @@ test('E2E: an oversight hold is enforced by the hook AND by the broker (defence 
 
 // Real OpenClaw (pinned version) in a throw-away state dir: install --link, inspect the runtime, validate config.
 // Runs when OPENCLAW_PACKAGE_ROOT points at an installed openclaw package (scripts/ci-local.sh --with-openclaw provides one).
-test('real OpenClaw loads the plugin: 4 typed hooks, 4 optional tools, no diagnostics; config schema enforced', { timeout: 600_000 }, async (t) => {
+test('E2E: broker CP calls are made as the BROKER principal; the plugin\'s as TD-A; tool events reach the CP chain attributed to the bound task', async () => {
+  const w = await world();
+  try {
+    const k = w.wake('mizan', T1);
+    assert.equal((await w.hostToolCall('mizan', 'broker__web_fetch', { url: 'https://zatca.gov.sa/en/vat' }, { sessionKey: k })).ok, true);
+    assert.equal((await w.hostToolCall('mizan', 'broker__daftra_read', { path: '/api2/invoices/3.json' }, { sessionKey: k })).ok, true);
+    await new Promise((r) => setTimeout(r, 30));
+    const byGw = (gw) => w.cp.state.requests.filter((q) => q.headers['x-hq-gw'] === gw).map((q) => q.route);
+    assert.ok(byGw('BROKER').length > 0 && byGw('BROKER').every((r) => ['POST /sessions/binding', 'POST /preflight'].includes(r)), JSON.stringify(byGw('BROKER')));
+    assert.ok(byGw('TD-A').includes('POST /gateway/tool-events'));
+    assert.equal(w.cp.state.toolEvents.length, 2); assert.ok(w.cp.state.toolEvents.every((e) => e.task_id === T1 && e.agent_id === 'mizan' && e.gateway === 'TD-A'));
+    assert.ok(!JSON.stringify(w.cp.state.toolEvents).includes('zatca.gov.sa/en'), 'metadata only (params digest, never params)');
+    assert.match((await w.hostToolCall('mizan', 'web_fetch', { url: 'https://zatca.gov.sa/en' })).blocked, /NATIVE_WEB_FETCH_DENIED/, 'M2: native web_fetch denied to new agents');
+    assert.match((await w.hostToolCall('mizan', 'broker__web_fetch', { url: 'https://zatca.gov.sa/redirect?u=https://evil.example.com/' }, { sessionKey: k })).blocked, /NESTED_URL_NOT_ALLOWED/, 'open redirects are refused in the hook too');
+  } finally { await w.stop(); }
+});
+
+test('tool-events exporter: bounded queue, retry with backoff on CP failure, drop-oldest counter, never blocks; 4xx dropped and counted', async () => {
+  const sent = []; let fail = 0; let reject = false; const logs = []; const timers = [];
+  const cp = { appendToolEvent: async (agent, ev) => { if (fail > 0) { fail--; throw Object.assign(new Error('down'), { status: 503 }); } if (reject) throw Object.assign(new Error('no'), { status: 403, code: 'session_binding_required' }); sent.push([agent, ev]); return { seq: sent.length }; } };
+  const ex = createAuditExporter({ cp, gateway: 'TD-A', log: (l) => logs.push(l), maxQueue: 5, baseDelayMs: 1, maxDelayMs: 4, setTimer: (fn, ms) => { const t = setTimeout(fn, ms); timers.push(ms); return t; } });
+  const ev = (i, o = {}) => ex.handler({ toolName: 'hq__task_read', params: { i }, runId: 'run-1', toolCallId: 'c' + i, result: {} , ...o }, { agentId: 'mizan', sessionKey: 'agent:mizan:hook:hq:1' });
+  fail = 3;
+  const t0 = Date.now(); for (let i = 0; i < 3; i++) assert.equal(ev(i), undefined); assert.ok(Date.now() - t0 < 50, 'the handler returns at once');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(sent.length, 3, 'delivered after retries'); assert.ok(ex.stats.cp_retries >= 3); assert.deepEqual(timers.slice(0, 3), [1, 2, 4], 'exponential backoff (capped)');
+  assert.deepEqual(Object.keys(sent[0][1]).sort(), ['agent_id', 'at', 'duration_ms', 'gateway', 'outcome', 'params_digest', 'risk', 'run_id', 'session_key', 'tool', 'tool_call_id'].filter((k) => k !== 'duration_ms' || sent[0][1].duration_ms !== undefined).sort());
+  // CP down for long: the queue stays bounded, the oldest are dropped and counted, the log line is still written for every call
+  fail = 1e9; for (let i = 10; i < 30; i++) ev(i);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(ex.queued() <= 5); assert.equal(ex.stats.cp_dropped, 15); assert.equal(ex.stats.sent, 23, 'every call still logged');
+  assert.ok(logs.some((l) => l.evt === 'hq_tool_audit_dropped' && l.dropped > 0));
+  fail = 0; await ex.flush(); assert.equal(ex.queued(), 0); assert.deepEqual(sent.slice(3).map(([, e]) => e.tool_call_id), ['c25', 'c26', 'c27', 'c28', 'c29'], 'the newest survived');
+  reject = true; ev(40); await new Promise((r) => setTimeout(r, 10)); assert.equal(ex.stats.cp_rejected, 1); assert.equal(ex.queued(), 0, 'a definite 4xx is dropped, never retried forever');
+  // never sent to the CP: main's native tools, events without a host agent, invalid ids are left out (not the whole event)
+  reject = false; const n = sent.length;
+  ex.handler({ toolName: 'exec', params: {}, result: 1 }, { agentId: 'main' });
+  ex.handler({ toolName: 'hq__task_read', params: {}, result: 1 }, {});
+  ex.handler({ toolName: 'hq__task_read', params: { task_id: 'not-a-uuid' }, runId: 'bad run id with spaces', result: 1 }, { agentId: 'main' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sent.length, n + 1); assert.equal(sent.at(-1)[1].run_id, undefined); assert.equal(sent.at(-1)[1].task_id, undefined); assert.equal(sent.at(-1)[1].session_key, undefined, 'main sends no session');
+  ex.stop(); ev(99); assert.equal(ex.queued(), 0, 'stopped: nothing queued');
+});
+
+test('real OpenClaw loads the plugin: 4 typed hooks, 5 optional tools, no diagnostics; config schema enforced', { timeout: 600_000 }, async (t) => {
   const root = process.env.OPENCLAW_PACKAGE_ROOT;
   if (!root || !existsSync(join(root, 'openclaw.mjs'))) return t.skip('OPENCLAW_PACKAGE_ROOT not set');
   const tmp = await mkdtemp(join(tmpdir(), 'basht-hq-oc-'));
@@ -213,7 +293,8 @@ test('real OpenClaw loads the plugin: 4 typed hooks, 4 optional tools, no diagno
     assert.deepEqual(r.tools.map((x) => [x.names[0], x.optional]).sort(), BROKER_TOOLS.map((x) => [x.name, true]).sort());
     assert.deepEqual(r.diagnostics, []);
     const cfgPath = env.OPENCLAW_CONFIG_PATH; const base = JSON.parse(readFileSync(cfgPath, 'utf8'));
-    for (const [cfg, ok] of [[{ mode: 'enforce', gateway: 'TD-A', agentAllowlists: { mizan: ['hq__task_read', 'broker__daftra_*'] } }, true], [{ mode: 'yolo' }, false], [{ bogus: 1 }, false], [{ agentAllowlists: { mizan: ['bad tool!'] } }, false]]) {
+    for (const [cfg, ok] of [[{ mode: 'enforce', gateway: 'TD-A', agentAllowlists: { mizan: ['hq__task_read', 'broker__daftra_*'] } }, true], [{ mode: 'yolo' }, false], [{ bogus: 1 }, false], [{ agentAllowlists: { mizan: ['bad tool!'] } }, false],
+      [{ observeAgents: ['main'], bindingCacheTtlMs: 5000, auditToControlPlane: true }, true], [{ bindingCacheTtlMs: 60000 }, false], [{ observeAgents: ['Main!'] }, false]]) {
       base.plugins.entries['basht-hq'].config = cfg; writeFileSync(cfgPath, JSON.stringify(base));
       assert.equal(oc('config', 'validate').status === 0, ok, JSON.stringify(cfg));
     }

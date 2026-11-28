@@ -215,7 +215,8 @@ export function createBrokerService(options = {}) {
   // ---- BASHT HQ extension (OFF unless BROKER_HQ_ENABLED=1: with the flag unset `hq` is null and nothing below changes) -----
   const hqModule = env.BROKER_HQ_ENABLED === '1' ? options.hqModule ?? null : null;
   const hq = hqModule
-    ? hqModule.createHqRouter({ env, fetcher, now, log: (o) => log(o), audit: (event, fields) => audit(event, fields), auditLedger: options.hqAuditLedger, controlPlane: options.hqControlPlane, sleep: options.hqSleep })
+    ? hqModule.createHqRouter({ env, fetcher, now, log: (o) => log(o), audit: (event, fields) => audit(event, fields), auditLedger: options.hqAuditLedger, controlPlane: options.hqControlPlane, sleep: options.hqSleep,
+      stateDir: stateIssue ? undefined : cfg.stateDir, stateKey: cfg.secret ? createHash('sha256').update('hq-state-key\n' + cfg.secret).digest() : undefined })
     : null;
   const HqRefused = hqModule?.HqRefused ?? class {};
   if (hq) fetcher = hq.wrapFetch(fetcher);               // the broker's own Daftra traffic goes through the egress module too
@@ -435,6 +436,10 @@ export function createBrokerService(options = {}) {
           const p = cmd === 'propose'
             ? await createProposal(msg.type, msg.input, { env: brokerEnv, fetcher, actor, now: now() })
             : await proposeDuplicate({ source: msg.source, id: msg.docId, overrides: msg.overrides }, { env: brokerEnv, fetcher, actor, now: now() });
+          if (hqGate?.context) {                                                    // HQ (flag-gated): the attested proposal's bound task
+            try { await hq.recordProposal(p.id, hqGate.context); }
+            catch { await removeProposal(p.id); return jsonReply(res, 503, { ok: false, error: 'HQ proposal context could not be stored', refused: 'HQ_NOT_READY' }); }
+          }
           const file = join(proposalsDir(), p.id + '.json'); const size = (await stat(file).catch(() => ({ size: 0 }))).size;
           if (size > MAX_PROPOSAL_BYTES || JSON.stringify(p.request).length > MAX_APPROVABLE_BODY) {
             await removeProposal(p.id);
@@ -617,6 +622,15 @@ export function createBrokerService(options = {}) {
   }
 
   const busy = new Set();
+  // HQ only (R4 H4): the other proposals that were sent but whose outcome is not recorded / not known (SUBMITTING, AMBIGUOUS)
+  async function unresolvedSiblings() {
+    const out = [];
+    for (const [id, e] of index) {
+      if (e.status !== 'SUBMITTING' && e.status !== 'AMBIGUOUS') continue;
+      try { const q = await loadProposal(id, brokerEnv); out.push({ id, type: q.type, status: q.status }); } catch { out.push({ id, type: null, status: e.status }); }
+    }
+    return out;
+  }
   let enrollShown = false;
   const ledgerOk = async () => { await readLedger(brokerEnv); };
 
@@ -657,8 +671,10 @@ export function createBrokerService(options = {}) {
       await audit('operator_' + action, { id, hash: p.request_hash.slice(0, 12), step, session: session.short });     // audit BEFORE acting: tamper/IO failure => nothing happens
       if (action === 'approve') {
         let result;
-        try { result = await executeProposal({ id, phrase: approvalPhrase(brokerEnv, p), actor }, { env: brokerEnv, fetcher, now: now() }); }
+        const run = () => executeProposal({ id, phrase: approvalPhrase(brokerEnv, p), actor }, { env: brokerEnv, fetcher, now: now() });
+        try { result = hq ? await hq.guardExecution({ proposal: p, execute: run, siblings: unresolvedSiblings }) : await run(); }   // HQ: effects guard (flag-gated)
         catch (e) {
+          if (e instanceof HqRefused) { await audit('approve_refused_hq', { id, code: e.code }).catch(() => {}); return htmlA(res, e.status, 'Refused', '<div class="bad">Refused (' + esc(e.code) + '): ' + esc(e.message) + '</div><a href="' + proposalLink(id) + '">← Back</a>'); }
           await audit('approve_refused', { id, code: e.code ?? 'error' }).catch(() => {});
           return htmlA(res, 409, 'Refused', '<div class="bad">Refused (' + esc(e.code ?? 'error') + '): ' + esc(scrub(e.message)) + '</div><a href="' + proposalLink(id) + '">← Back</a>');
         }
@@ -823,7 +839,7 @@ export function createBrokerService(options = {}) {
     const priv = await listenOn(privateServer, privPort, options.privateHost ?? env.BROKER_PRIVATE_HOST ?? '::');
     timer = setInterval(() => { flushAgg(); prune().catch(() => {}); }, 60_000); timer.unref?.();
     if (env.BROKER_HQ_ENABLED === '1' && !hq) log({ level: 'warn', msg: 'BROKER_HQ_ENABLED=1 but the HQ module is not installed: HQ is OFF' });
-    if (hq) { hq.start(); log({ level: hq.ready ? 'info' : 'warn', msg: hq.ready ? 'HQ extension enabled' : 'HQ extension enabled but NOT ready: HQ routes and attested requests are refused', issues: hq.issues }); }
+    if (hq) { hq.start(); log({ level: hq.ready && !hq.warnings?.length ? 'info' : 'warn', msg: hq.ready ? 'HQ extension enabled' : 'HQ extension enabled but NOT ready: HQ routes and attested requests are refused', issues: hq.issues, warnings: hq.warnings, legacy_holds: hq.cfg?.legacyHolds, role: hq.role }); }
     return { public: pub, private: priv };
   }
   let timer = null;
@@ -858,15 +874,18 @@ export async function readAudit({ stateDir, secret }) {
 }
 
 // The HQ extension lives OUTSIDE this skill bundle (so skill-sync never copies it to an agent workspace): /app/hq/ in the broker image
-// (Dockerfile.broker), broker/hq/lib/ in the repository. Loaded only when the flag is on.
-export async function loadHqModule(env = process.env) {
+// (Dockerfile.broker). Loaded only when the flag is on, and ONLY from that fixed in-image path (R4 L4): never relative to this file
+// (a synced copy of this script lives in main's writable workspace) and never through a symlink. Tests inject the module instead
+// (options.hqModule) or pass `dir` explicitly; there is no environment override.
+export const HQ_MODULE_DIR = '/app/hq';
+export async function loadHqModule(env = process.env, { dir = HQ_MODULE_DIR } = {}) {
   if (env.BROKER_HQ_ENABLED !== '1') return null;
-  for (const rel of ['../hq/hq-broker-router.mjs', '../../../broker/hq/lib/hq-broker-router.mjs']) {
-    const url = new URL(rel, import.meta.url);
-    try { lstatSync(url); } catch { continue; }
-    return import(url.href);
-  }
-  return null;
+  const file = join(dir, 'hq-broker-router.mjs');
+  try {
+    for (const p of [dir, file]) if (lstatSync(p).isSymbolicLink()) return null;
+    if (!lstatSync(file).isFile()) return null;
+  } catch { return null; }
+  return import(new URL('file://' + file).href);
 }
 
 if (process.argv[1] && import.meta.url === new URL('file://' + resolve(process.argv[1])).href) {

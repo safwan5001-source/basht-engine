@@ -10,7 +10,13 @@
 //      blocks the request. A canary hit is always a block and always audited as `egress_canary` (checked before the host, so an
 //      exfiltration attempt is recorded as one whatever host it targeted);
 //   3. the host must equal, or be a subdomain of, a domain on THAT AGENT's allowlist (deny by default: an agent without a list
-//      may not fetch anything).
+//      may not fetch anything). An allowlist of exactly ["*"] is OPEN-WITH-DLP mode (R2.2, M2: rawaj, mimar, ibdaa, haseen): any
+//      public host, still https / no IP literal / no private or internal names, still DLP on everything;
+//   4. (allowlist mode) a URL carried INSIDE the URL (query value, path segment or fragment, decoded) must itself point to an allowed
+//      host: `zatca.gov.sa/redirect?url=https://evil...` is refused (NESTED_URL_NOT_ALLOWED), so an open redirect on an
+//      allowlisted site is not a way out. Every redirect hop the broker follows is re-checked with the same rules.
+// DLP also scans the CONCATENATION of all query values (and of the path segments, headers and body for a full request), so an
+// identifier split across parameters is still seen (R4 M1). DLP is a tripwire; the allowlist is the control.
 // Media prompts (checkMediaPrompt) are REDACTED instead of blocked (the prompt is creative text that goes to a paid provider);
 // a canary in a media prompt still blocks, and a prompt that is still dirty after redaction blocks.
 // Every decision that is not a plain allow emits an audit event through the injected `audit` callback (no raw values).
@@ -19,8 +25,17 @@ import { createDlp } from './hq-dlp.mjs';
 export const OFFICIAL_SAUDI_DOMAINS = Object.freeze([
   'zatca.gov.sa', 'mc.gov.sa', 'sdaia.gov.sa', 'gosi.gov.sa', 'hrsd.gov.sa', 'sama.gov.sa', 'docs.daftra.com',
 ]);
-// Default per-agent lists (C5/C7): mizan and miyar only official sources. Other agents: nothing until configured.
-export const DEFAULT_AGENT_ALLOWLISTS = Object.freeze({ mizan: OFFICIAL_SAUDI_DOMAINS, miyar: OFFICIAL_SAUDI_DOMAINS });
+export const OPEN = '*';
+// Default per-agent lists (C5/C7, R2.2 M2): mizan and miyar only official sources; rawaj, mimar, ibdaa and haseen open-with-DLP
+// (marketing / design / research / assurance need the open web; they do not hold tenant ledgers). main is not governed here: main's
+// own native egress (web_fetch / web_search / message / exec) is outside this policy BY DESIGN ("main unchanged").
+export const DEFAULT_AGENT_ALLOWLISTS = Object.freeze({
+  mizan: OFFICIAL_SAUDI_DOMAINS, miyar: OFFICIAL_SAUDI_DOMAINS,
+  rawaj: Object.freeze([OPEN]), mimar: Object.freeze([OPEN]), ibdaa: Object.freeze([OPEN]), haseen: Object.freeze([OPEN]),
+});
+// never reachable, whatever the mode (private / internal names; IP literals are refused separately)
+const PRIVATE_SUFFIXES = ['localhost', 'local', 'internal', 'railway.internal', 'home.arpa', 'lan', 'intranet', 'corp', 'localdomain', 'invalid', 'test', 'example', 'onion'];
+const NESTED_URL = /(?:(?:https?|ftp|wss?):)?\/\/([A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63})(?=[:/?#]|$|[^A-Za-z0-9.-])/gi;
 
 const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const HOST = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -32,6 +47,7 @@ export class EgressRefused extends Error {
 function hostAllowed(host, domains) {
   return domains.some((d) => host === d || host.endsWith('.' + d));
 }
+const isPrivateName = (host) => PRIVATE_SUFFIXES.some((d) => host === d || host.endsWith('.' + d));
 const kindsOf = (findings) => [...new Set(findings.map((f) => f.kind))];
 
 /**
@@ -69,19 +85,53 @@ export function createEgressPolicy({ allowlists = DEFAULT_AGENT_ALLOWLISTS, chan
     return new EgressRefused(canary ? 'DLP_CANARY' : 'DLP_BLOCKED', 'Outbound content looks like protected data (' + kindsOf(findings).join(', ') + ')', findings);
   }
 
+  const modeOf = (agentId) => { const l = lists.get(agentId); if (!l || !l.length) return 'none'; return l.length === 1 && l[0] === OPEN ? 'open' : 'allowlist'; };
+  const exempt = (k, v) => typeof scanner.isExemptTimestamp === 'function' && scanner.isExemptTimestamp(k, v);
+  /** DLP entries for a URL: the whole URL, path + segments, each query pair, the fragment, and the concatenations. */
+  function urlEntries(u) {
+    const segments = u.pathname.split('/').filter(Boolean);
+    const entries = [['url', u.href], ['path', u.pathname], ...segments.map((s, i) => ['path[' + i + ']', s])];
+    const values = [];
+    for (const [k, v] of u.searchParams) { entries.push(['query:' + k.slice(0, 40), k + '=' + v]); if (!exempt(k, v)) values.push(v); }
+    if (u.hash) entries.push(['fragment', u.hash]);
+    if (values.length > 1) { entries.push(['query:concat', values.join('')]); entries.push(['query:concat_rev', [...values].reverse().join('')]); }
+    if (segments.length > 1) entries.push(['path:concat', segments.join('')]);
+    if (values.length && segments.length) entries.push(['url:concat', [...segments, ...values].join('')]);
+    return { entries, values, segments };
+  }
+  /** Hosts of URLs carried inside the URL (decoded query values, path segments, fragment). */
+  function nestedHosts(u, values, segments) {
+    const hosts = new Set();
+    for (const raw of [...values, ...segments, u.hash, u.search]) {
+      if (!raw) continue;
+      let cur = String(raw);
+      for (let i = 0; i < 3; i++) {
+        for (const m of cur.matchAll(NESTED_URL)) hosts.add(m[1].toLowerCase().replace(/\.$/, ''));
+        let next; try { next = decodeURIComponent(cur.replace(/\+/g, ' ')); } catch { break; }
+        if (next === cur) break; cur = next;
+      }
+      for (const m of cur.replace(/\\/g, '/').matchAll(NESTED_URL)) hosts.add(m[1].toLowerCase().replace(/\.$/, ''));
+    }
+    return [...hosts];
+  }
+
   /** Throws EgressRefused, or returns the parsed URL. */
   function assertUrl(agentId, raw) {
     let parsed;
     try { parsed = parse(raw); } catch (e) { emit('egress_url_refused', { agent: agentId, code: e.code }); throw e; }
     const { u, host } = parsed;
-    const segments = u.pathname.split('/').filter(Boolean);
-    const entries = [['url', u.href], ['path', u.pathname], ...segments.map((s, i) => ['path[' + i + ']', s])];
-    for (const [k, v] of u.searchParams) entries.push(['query:' + k.slice(0, 40), k + '=' + v]);
-    if (u.hash) entries.push(['fragment', u.hash]);
+    const { entries, values, segments } = urlEntries(u);
     const res = scanner.scanMany(entries);
     if (!res.clean) throw dlpBlock(agentId, host, res.findings, 'url');       // DLP first: an exfiltration attempt is audited as such
-    const domains = lists.get(agentId) ?? [];                                  // whatever host it was aimed at
+    const mode = modeOf(agentId);                                              // whatever host it was aimed at
+    if (mode === 'open') {
+      if (isPrivateName(host)) { emit('egress_host_refused', { agent: agentId, host, code: 'PRIVATE_HOST' }); throw new EgressRefused('PRIVATE_HOST', `Host ${host} is a private or internal name`); }
+      return u;
+    }
+    const domains = mode === 'allowlist' ? lists.get(agentId) : [];
     if (!hostAllowed(host, domains)) { emit('egress_host_refused', { agent: agentId, host }); throw new EgressRefused('HOST_NOT_ALLOWED', `Host ${host} is not on the allowlist for ${agentId}`); }
+    const nested = nestedHosts(u, values, segments).filter((h) => !hostAllowed(h, domains));
+    if (nested.length) { emit('egress_nested_url_refused', { agent: agentId, host, nested: nested.slice(0, 3) }); throw new EgressRefused('NESTED_URL_NOT_ALLOWED', 'The URL carries a link to a host that is not on the allowlist (open-redirect escape)'); }
     return u;
   }
 
@@ -92,9 +142,12 @@ export function createEgressPolicy({ allowlists = DEFAULT_AGENT_ALLOWLISTS, chan
   /** Full request: URL + every header value + body. */
   function assertRequest(agentId, { url, headers = {}, body } = {}) {
     const u = assertUrl(agentId, url);
-    const entries = [];
-    for (const [k, v] of Object.entries(headers ?? {})) entries.push(['header:' + String(k).toLowerCase().slice(0, 40), String(k) + ': ' + String(v)]);
-    if (body !== undefined && body !== null) entries.push(['body', body]);
+    const entries = []; const parts = [];
+    for (const [k, v] of Object.entries(headers ?? {})) { entries.push(['header:' + String(k).toLowerCase().slice(0, 40), String(k) + ': ' + String(v)]); parts.push(String(v)); }
+    if (body !== undefined && body !== null) { entries.push(['body', body]); parts.push(typeof body === 'string' ? body : JSON.stringify(body)); }
+    const { values } = urlEntries(u);
+    const all = [...values, ...parts].join('');
+    if (parts.length && all.length <= 256 * 1024) entries.push(['request:concat', all]);
     const res = scanner.scanMany(entries);
     if (!res.clean) throw dlpBlock(agentId, u.hostname, res.findings, 'request');
     return u;
@@ -142,5 +195,5 @@ export function createEgressPolicy({ allowlists = DEFAULT_AGENT_ALLOWLISTS, chan
     };
   }
 
-  return { checkUrl, assertUrl, checkRequest, assertRequest, checkText, checkMediaPrompt, wrapFetch, allowlistFor: (a) => [...(lists.get(a) ?? [])], dlp: scanner };
+  return { checkUrl, assertUrl, checkRequest, assertRequest, checkText, checkMediaPrompt, wrapFetch, modeOf, allowlistFor: (a) => [...(lists.get(a) ?? [])], dlp: scanner };
 }

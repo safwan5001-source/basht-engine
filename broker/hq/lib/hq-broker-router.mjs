@@ -1,55 +1,80 @@
-// BASHT HQ — broker extension (review points 2, 4, 7; point 3's executor lives in hq-effects.mjs).
+// BASHT HQ — broker extension (review points 2, 3, 4, 7).
 //
 // OFF BY DEFAULT and OUTSIDE the Daftra skill bundle: lives in broker/hq/lib (/app/hq in the broker image). The broker service
-// (skills/basht-daftra/scripts/daftra-broker-service.mjs) loads it ONLY when BROKER_HQ_ENABLED=1.
+// (skills/basht-daftra/scripts/daftra-broker-service.mjs) loads it ONLY when BROKER_HQ_ENABLED=1, and only from /app/hq.
 //
 // When enabled:
-//   * POST /v1/hq/web_fetch   `broker__web_fetch_allowlisted`: attested + audit-correlated identity, per-agent policy, kill switch,
-//                             unified egress policy + DLP on the URL, every redirect hop re-checked.
-//   * gate(...) for the existing Daftra routes: attested identity -> actor derived from the VERIFIED claims (never from body text),
-//     per-agent policy, and the control plane's POST /internal/v1/hq/preflight (kill switch, oversight hold, budget, readiness,
-//     tenant access, grant) — live for effectful requests (fail closed), cached for reads (only kill switch / paused blocks).
-//     Unattested legacy requests (today's skill path) get NO HQ control checks: their behaviour is unchanged.
+//   * POST /v1/hq/web_fetch   `broker__web_fetch` (alias `broker__web_fetch_allowlisted`): attested + audit-correlated identity,
+//                             per-agent policy, kill switch, unified egress policy + DLP on the URL (per-agent mode: official
+//                             allowlist or open-with-DLP), every redirect hop re-checked, response size capped while streaming.
+//   * gate(...) for the existing Daftra routes:
+//       - ATTESTED requests: actor derived from the VERIFIED claims (never from body text), per-agent policy, session binding (E-16),
+//         and the control plane's POST /internal/v1/hq/preflight (kill switch, oversight hold, budget, readiness, tenant access,
+//         grant) — live for effectful requests (fail closed), cached for reads (only kill switch / paused blocks).
+//       - UNATTESTED legacy requests (today's skill path, used by main) — R4 H1: with BROKER_HQ_LEGACY_HOLDS=enforce (the default
+//         once HQ is enabled) EFFECTFUL routes (propose / propose_duplicate, and the operator's execute) are still subject to the
+//         global kill switch and to oversight holds / kill switches at agent:main and tenant scope; a control-plane failure refuses
+//         them (fail closed: writes need the owner's TOTP approval anyway). Legacy READS are unchanged. Grants, budget and
+//         readiness are NOT applied to the legacy path (main unchanged). BROKER_HQ_LEGACY_HOLDS=off is an OWNER DECISION that
+//         restores the R2.1 behaviour (no HQ checks on the legacy path).
+//   * guardExecution(...) around the operator's approve (R4 H4, hq-execution.mjs): effect class rule, holds, and the control-plane
+//     effects ledger recorded by the BROKER principal.
 //   * wrapFetch(...) puts the broker's own Daftra traffic under the same egress module (`daftra` channel: host allowlist).
+//
+// Control-plane identity (R1.2, R4 M8): the broker is the BROKER principal (x-hq-gw BROKER, basht-hq-broker-v1) and holds NO gateway
+// key. It asserts only the agent it correlated from the attestation + Gateway audit ledger (TD-A agents; miyar/haseen are refused,
+// 403 agent_not_in_gateway_domain at the CP). A separate read-only TD-B broker (BROKER_HQ_ROLE=td-b-readonly) is the only holder of
+// the TD-B key and serves only miyar/haseen reads.
 //
 // Environment (all optional; never printed):
 //   BROKER_HQ_ENABLED=1                       turn the extension on (default off)
+//   BROKER_HQ_ROLE=executor|td-b-readonly     default executor (BROKER principal, TD-A agents, effects)
 //   BROKER_HQ_ATTESTATION=optional|required   Daftra routes: verify when present (default) / refuse unattested requests
+//   BROKER_HQ_LEGACY_HOLDS=enforce|off        R4 H1 (default enforce; OWNER DECISION to turn off). Invalid values => enforce.
 //   BROKER_HQ_GATEWAYS=TD-A[,TD-B]            attesting gateways; key in BROKER_HQ_GATEWAY_SECRET_<ID> (TD_A) (+ _PREVIOUS)
 //   BROKER_HQ_AUDIT_CORRELATION=activity|activity+inspect|off   (default activity; needs an injected audit ledger client)
 //   BROKER_HQ_TENANT_ID                       control-plane tenant id of this broker's Daftra account (^[a-z][a-z0-9-]{1,47}$)
-//   BROKER_HQ_CONTROL_PLANE_URL               safwan-api origin; requests signed basht-hq-gw-v1 with the key in
-//                                             BROKER_HQ_CP_SECRET_TD_A (= the control plane's HQ_GATEWAY_TDA_SECRET) and, for
-//                                             miyar/haseen, BROKER_HQ_CP_SECRET_TD_B. The broker asserts the VERIFIED agent only.
-//   BROKER_HQ_REQUIRE_SESSION_BINDING=0       opt out of the E-16 rule (default ON): an attested request of a NEW agent must come from a
-//                                             session the control plane bound to one task (POST /sessions/binding, PROPOSED), and may
-//                                             name only that task; the bound tenant must be this broker's tenant. Reads included.
-//   BROKER_HQ_EGRESS_ALLOWLISTS               JSON { agentId: [domain, ...] } (default: mizan/miyar official Saudi domains)
+//   BROKER_HQ_CONTROL_PLANE_URL               safwan-api origin
+//   BROKER_HQ_CP_SECRET                       executor: the control plane's HQ_BROKER_SECRET (BROKER principal). The R2.1 variables
+//                                             BROKER_HQ_CP_SECRET_TD_A / _TD_B are REFUSED on an executor (HQ stays not ready).
+//   BROKER_HQ_CP_SECRET_TD_B                  td-b-readonly only: the control plane's HQ_GATEWAY_TDB_SECRET
+//   BROKER_HQ_REQUIRE_SESSION_BINDING=0       opt out of the E-16 rule (default ON)
+//   BROKER_HQ_EGRESS_ALLOWLISTS               JSON { agentId: [domain, ...] | ["*"] } (default: hq-egress.mjs DEFAULT_AGENT_ALLOWLISTS)
+//   BROKER_HQ_WEB_FETCH_MAX_BYTES             response cap (default 2 MiB allowlist mode, 1 MiB open mode; at most 8 MiB)
 //   BROKER_HQ_DLP_CANARIES                    comma-separated canary tokens
 //   BROKER_HQ_DLP_CUSTOMER_NAMES_FILE         JSON array of customer names (file, so names never sit in the environment)
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, lstatSync } from 'node:fs';
+import { join } from 'node:path';
 import { createDlp } from './hq-dlp.mjs';
-import { createEgressPolicy, DEFAULT_AGENT_ALLOWLISTS, EgressRefused } from './hq-egress.mjs';
-import { ATTEST_HEADER, AttestationRefused, createAttestationVerifier, createAuditCorrelator } from './hq-attestation.mjs';
+import { createEgressPolicy, DEFAULT_AGENT_ALLOWLISTS, EgressRefused, OPEN } from './hq-egress.mjs';
+import { ATTEST_HEADER, AttestationRefused, createAttestationVerifier, createAuditCorrelator, createReplayCache, MAX_SKEW_MS } from './hq-attestation.mjs';
 import { createPreflightCache, createBindingCache } from './hq-preflight.mjs';
-import { createAgentPolicy, DAFTRA_CMD_TOOLS, EFFECTFUL_RISKS } from './hq-agent-policy.mjs';
-import { createControlPlaneClient, OVERSIGHT_AGENTS } from './hq-cp-client.mjs';
+import { createAgentPolicy, DAFTRA_CMD_TOOLS, EFFECTFUL_RISKS, WEB_FETCH_TOOLS } from './hq-agent-policy.mjs';
+import { createControlPlaneClient, OVERSIGHT_AGENTS, BROKER_PRINCIPAL } from './hq-cp-client.mjs';
+import { createExecutionGuard, createProposalContextStore, ExecutionRefused } from './hq-execution.mjs';
 
 export class HqRefused extends Error {
   constructor(status, code, message) { super(message); this.name = 'HqRefused'; this.status = status; this.code = code; }
 }
 
-const WEB_FETCH_TOOL = 'broker__web_fetch_allowlisted';
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
+const MAX_FETCH_BYTES_OPEN = 1024 * 1024;
+const MAX_FETCH_BYTES_CEILING = 8 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 const TEXT_TYPES = /^(text\/[a-z0-9.+-]+|application\/(json|xml|xhtml\+xml|rss\+xml|atom\+xml|ld\+json))(\s*;.*)?$/i;
 const TENANT_RE = /^[a-z][a-z0-9-]{1,47}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ROLES = ['executor', 'td-b-readonly'];
 
 export function hqConfigFromEnv(env = process.env) {
-  const issues = [];
+  const issues = []; const warnings = [];
   const enabled = env.BROKER_HQ_ENABLED === '1';
+  const role = env.BROKER_HQ_ROLE === undefined || env.BROKER_HQ_ROLE === '' ? 'executor' : env.BROKER_HQ_ROLE;
+  if (!ROLES.includes(role)) issues.push('BROKER_HQ_ROLE must be executor or td-b-readonly');
   const attestation = env.BROKER_HQ_ATTESTATION === 'required' ? 'required' : 'optional';
+  const rawLegacy = env.BROKER_HQ_LEGACY_HOLDS;
+  const legacyHolds = rawLegacy === 'off' ? 'off' : 'enforce';                        // anything else (incl. typos) => enforce
+  if (rawLegacy !== undefined && rawLegacy !== '' && !['enforce', 'off'].includes(rawLegacy)) warnings.push('BROKER_HQ_LEGACY_HOLDS is not enforce|off: using enforce');
   const correlation = env.BROKER_HQ_AUDIT_CORRELATION ?? 'activity';
   if (!['off', 'activity', 'activity+inspect'].includes(correlation)) issues.push('BROKER_HQ_AUDIT_CORRELATION must be off, activity or activity+inspect');
   const keys = {};
@@ -60,11 +85,16 @@ export function hqConfigFromEnv(env = process.env) {
     if (!list.length) issues.push(name + ' is missing or shorter than 32 characters'); else keys[gw] = list;
   }
   if (enabled && !Object.keys(keys).length) issues.push('no gateway secret is configured (BROKER_HQ_GATEWAYS + BROKER_HQ_GATEWAY_SECRET_<ID>)');
+  // R4 M8 / R1.2: the executor holds ONLY the broker key; the read-only TD-B broker holds ONLY the TD-B key
+  if (role === 'executor') for (const n of ['BROKER_HQ_CP_SECRET_TD_A', 'BROKER_HQ_CP_SECRET_TD_B']) if (env[n]) issues.push(n + ' must not be set: the broker is the BROKER principal and holds no gateway key (R4 M8); use BROKER_HQ_CP_SECRET');
+  if (role === 'td-b-readonly') for (const n of ['BROKER_HQ_CP_SECRET', 'BROKER_HQ_CP_SECRET_TD_A']) if (env[n]) issues.push(n + ' must not be set on a td-b-readonly broker');
   let allowlists = DEFAULT_AGENT_ALLOWLISTS;
   if (env.BROKER_HQ_EGRESS_ALLOWLISTS) {
     try { const j = JSON.parse(env.BROKER_HQ_EGRESS_ALLOWLISTS); if (!j || typeof j !== 'object' || Array.isArray(j) || !Object.values(j).every((v) => Array.isArray(v) && v.every((d) => typeof d === 'string'))) throw new Error(); allowlists = j; }
-    catch { issues.push('BROKER_HQ_EGRESS_ALLOWLISTS must be JSON {agent: [domains]}'); }
+    catch { issues.push('BROKER_HQ_EGRESS_ALLOWLISTS must be JSON {agent: [domains] | ["*"]}'); }
   }
+  const capRaw = Number(env.BROKER_HQ_WEB_FETCH_MAX_BYTES);
+  const fetchCap = Number.isSafeInteger(capRaw) && capRaw > 0 ? Math.min(capRaw, MAX_FETCH_BYTES_CEILING) : null;
   const canaries = String(env.BROKER_HQ_DLP_CANARIES ?? '').split(',').map((s) => s.trim()).filter(Boolean);
   let customerNames = [];
   if (env.BROKER_HQ_DLP_CUSTOMER_NAMES_FILE) {
@@ -73,25 +103,43 @@ export function hqConfigFromEnv(env = process.env) {
   }
   let tenantId = null;
   if (env.BROKER_HQ_TENANT_ID) { if (TENANT_RE.test(env.BROKER_HQ_TENANT_ID)) tenantId = env.BROKER_HQ_TENANT_ID; else issues.push('BROKER_HQ_TENANT_ID is not a control-plane tenant id'); }
-  return { enabled, attestation, correlation, keys, allowlists, canaries, customerNames, tenantId, issues };
+  return { enabled, role, attestation, legacyHolds, correlation, keys, allowlists, fetchCap, canaries, customerNames, tenantId, issues, warnings };
 }
 
 /**
- * createHqRouter({ env, fetcher, now, log, audit, auditLedger, controlPlane, sleep })
+ * createHqRouter({ env, fetcher, now, log, audit, auditLedger, controlPlane, sleep, stateDir, stateKey })
  *   auditLedger:  { listActivity, inspectRun } (hq-attestation.mjs createRpcAuditLedger over an operator.read Gateway client)
- *   controlPlane: { 'TD-A': client, 'TD-B'?: client } (hq-cp-client.mjs); else built from BROKER_HQ_CONTROL_PLANE_URL
+ *   controlPlane: a hq-cp-client.mjs client (BROKER principal; TD-B for td-b-readonly); else built from BROKER_HQ_CONTROL_PLANE_URL
+ *   stateDir:     the broker volume; <stateDir>/hq holds the persistent replay / consumed-call caches (R4 L3) and the HMAC'd
+ *                 proposal contexts (H4). stateKey: the HMAC key for those contexts (derived from the broker's approval secret).
  */
 export function createHqRouter(options = {}) {
   const env = options.env ?? process.env;
   const cfg = hqConfigFromEnv(env);
   const now = options.now ?? Date.now;
+  const startedAt = now();
   const log = options.log ?? (() => {});
   const audit = (event, fields) => { try { const r = options.audit?.(event, fields); if (r?.catch) r.catch(() => {}); } catch { /* never break a request */ } };
   const issues = [...cfg.issues];
+  const executor = cfg.role === 'executor';
   if (cfg.correlation !== 'off' && !options.auditLedger) issues.push('audit correlation is enabled but no Gateway audit ledger client is configured');
-  const verifier = createAttestationVerifier({ keys: cfg.keys, now });
+
+  // ---- persistent single-use caches (R4 L3) ----------------------------------------------------------------------------------
+  let hqDir = null; let replay; let consumed; let contexts = null;
+  if (options.stateDir) {
+    try {
+      hqDir = join(options.stateDir, 'hq'); mkdirSync(hqDir, { recursive: true, mode: 0o700 });
+      if (lstatSync(hqDir).isSymbolicLink()) throw new Error('symlink');
+      replay = createReplayCache({ ttlMs: 3 * MAX_SKEW_MS, now, persistFile: join(hqDir, 'attest-replay.tsv') });
+      consumed = createReplayCache({ ttlMs: 24 * 3600_000, max: 100_000, now, persistFile: join(hqDir, 'attest-consumed.tsv') });
+      contexts = options.stateKey ? createProposalContextStore({ dir: join(hqDir, 'proposals'), key: options.stateKey }) : null;
+    } catch (e) { issues.push('HQ state directory is unusable (' + (e?.code ?? e?.message ?? 'error') + ')'); hqDir = null; }
+  }
+  if (!replay) { replay = createReplayCache({ now }); consumed = undefined; }
+  // memory-only caches: refuse anything issued before this process started (a captured header cannot outlive a restart)
+  const verifier = createAttestationVerifier({ keys: cfg.keys, now, replay, notBefore: replay.persistent ? null : startedAt });
   const correlator = cfg.correlation === 'off' ? createAuditCorrelator({ mode: 'off' })
-    : (options.auditLedger ? createAuditCorrelator({ ledger: options.auditLedger, mode: cfg.correlation, now, sleep: options.sleep, onConflict: (f) => audit('hq_attest_call_reused', f) }) : null);
+    : (options.auditLedger ? createAuditCorrelator({ ledger: options.auditLedger, mode: cfg.correlation, now, sleep: options.sleep, consumed, onConflict: (f) => audit('hq_attest_call_reused', f) }) : null);
   const policy = options.agentPolicy ?? createAgentPolicy();
   const dlp = createDlp({ canaries: cfg.canaries, customerNames: cfg.customerNames, now });
   let tenantHost = null; try { tenantHost = new URL(env.DAFTRA_BASE_URL).hostname.toLowerCase(); } catch { /* not configured */ }
@@ -99,83 +147,122 @@ export function createHqRouter(options = {}) {
   const egress = createEgressPolicy({ allowlists: cfg.allowlists, dlp, audit, channels: { daftra: { hosts: [tenantHost, ...pdfHosts].filter(Boolean), domains: ['daftra.com'], dlp: false } } });
   const rawFetch = options.fetcher ?? fetch;
 
-  let cps = options.controlPlane ?? null;
-  if (!cps && env.BROKER_HQ_CONTROL_PLANE_URL) {
+  // ---- control plane: ONE principal (BROKER for the executor, TD-B for the read-only TD-B broker) --------------------------
+  let cp = options.controlPlane ?? null;
+  if (!cp && env.BROKER_HQ_CONTROL_PLANE_URL) {
     try {
-      cps = { 'TD-A': createControlPlaneClient({ baseUrl: env.BROKER_HQ_CONTROL_PLANE_URL, gateway: 'TD-A', secretEnv: 'BROKER_HQ_CP_SECRET_TD_A', env, fetcher: rawFetch, now }) };
-      if (env.BROKER_HQ_CP_SECRET_TD_B) cps['TD-B'] = createControlPlaneClient({ baseUrl: env.BROKER_HQ_CONTROL_PLANE_URL, gateway: 'TD-B', secretEnv: 'BROKER_HQ_CP_SECRET_TD_B', env, fetcher: rawFetch, now });
-    } catch { issues.push('BROKER_HQ_CONTROL_PLANE_URL is invalid'); cps = null; }
+      cp = executor
+        ? createControlPlaneClient({ baseUrl: env.BROKER_HQ_CONTROL_PLANE_URL, gateway: BROKER_PRINCIPAL, secretEnv: 'BROKER_HQ_CP_SECRET', env, fetcher: rawFetch, now })
+        : createControlPlaneClient({ baseUrl: env.BROKER_HQ_CONTROL_PLANE_URL, gateway: 'TD-B', secretEnv: 'BROKER_HQ_CP_SECRET_TD_B', env, fetcher: rawFetch, now });
+    } catch { issues.push('BROKER_HQ_CONTROL_PLANE_URL is invalid'); cp = null; }
   }
-  if (cps && !cfg.tenantId) issues.push('BROKER_HQ_TENANT_ID is required with a control plane');
-  // one routing client: miyar/haseen are asserted through TD-B, everyone else through TD-A (the control plane's binding rule)
-  const pick = (agent) => { const c = cps?.[OVERSIGHT_AGENTS.includes(agent) ? 'TD-B' : 'TD-A']; if (!c) { const e = new Error('no control-plane key for this gateway'); e.code = 'CP_NOT_CONFIGURED'; throw e; } return c; };
-  const routed = cps ? {
-    preflight: async (agent, body, o) => pick(agent).preflight(agent, body, o),
-    getSessionBinding: async (agent, body, o) => pick(agent).getSessionBinding(agent, body, o),
-  } : null;
-  const preflight = createPreflightCache({ cp: routed, now, log });
-  const bindings = createBindingCache({ cp: routed, now });
+  if (cp && executor && cp.principal !== BROKER_PRINCIPAL) issues.push('the executor broker must use the BROKER control-plane principal (R4 M8)');
+  if (cp && !cfg.tenantId) issues.push('BROKER_HQ_TENANT_ID is required with a control plane');
+  const inDomain = (agent) => (executor ? !OVERSIGHT_AGENTS.includes(agent) : OVERSIGHT_AGENTS.includes(agent));
+  const preflight = createPreflightCache({ cp, now, log, tenantFor: () => cfg.tenantId ?? undefined });
+  const bindings = createBindingCache({ cp, now });
   const requireBinding = env.BROKER_HQ_REQUIRE_SESSION_BINDING !== '0';
   const ready = issues.length === 0;
+  const guard = executor ? createExecutionGuard({ cp, tenantId: cfg.tenantId, contexts, preflight, legacyHolds: cfg.legacyHolds, audit }) : null;
 
-  async function verifyIdentity(req, path, rawBody, tool) {
+  async function verifyIdentity(req, path, rawBody, tools) {
     if (!ready || !correlator) throw new HqRefused(503, 'HQ_NOT_READY', 'HQ broker extension is not fully configured');
     let claims;
-    try { claims = verifier.verify({ header: req.headers[ATTEST_HEADER], method: req.method, path, body: rawBody, expectTool: tool }); await correlator.correlate(claims); }
-    catch (e) {
-      if (e instanceof AttestationRefused) { audit('hq_attest_refused', { code: e.code, tool, agent: claims?.agent ?? null }); throw new HqRefused(e.code === 'AUDIT_UNAVAILABLE' ? 503 : 401, e.code, e.message); }
+    try {
+      claims = verifier.verify({ header: req.headers[ATTEST_HEADER], method: req.method, path, body: rawBody });
+      if (!tools.includes(claims.tool)) throw new AttestationRefused('ATTEST_TOOL_MISMATCH', 'attestation is for another tool');
+      await correlator.correlate(claims);
+    } catch (e) {
+      if (e instanceof AttestationRefused) { audit('hq_attest_refused', { code: e.code, tool: tools[0], agent: claims?.agent ?? null }); throw new HqRefused(e.code === 'AUDIT_UNAVAILABLE' ? 503 : 401, e.code, e.message); }
       throw e;
     }
+    if (!inDomain(claims.agent)) { audit('hq_policy_refused', { agent: claims.agent, code: 'AGENT_NOT_IN_BROKER_DOMAIN' }); throw new HqRefused(403, 'AGENT_NOT_IN_BROKER_DOMAIN', executor ? `${claims.agent} is a TD-B agent: it is served by the read-only TD-B broker, never by the executor (R4 M8)` : `${claims.agent} is not served by the read-only TD-B broker`); }
     return claims;
   }
 
-  /** E-16: returns the task the request is bound to (claims.task may only repeat it). main is the coordinator and is not bound. */
-  async function boundTask(claims) {
-    if (!requireBinding || claims.agent === 'main') return claims.task;
+  /** E-16: returns { task, tenant, session } the request is bound to (claims.task may only repeat it). main is not bound. */
+  async function boundScope(claims) {
+    if (!requireBinding || claims.agent === 'main') return { task: claims.task || null, tenant: cfg.tenantId, session: claims.agent === 'main' ? undefined : claims.session };
     let b;
     try { b = await bindings.get(claims.agent, claims.session); }
     catch (e) { throw new HqRefused(503, e?.code === 'CP_NOT_CONFIGURED' ? 'CP_NOT_CONFIGURED' : 'CP_UNAVAILABLE', 'session binding could not be checked (fail closed)'); }
     if (!claims.session || !b) { audit('hq_session_not_bound', { agent: claims.agent }); throw new HqRefused(403, 'SESSION_NOT_BOUND', 'this session is not bound to a control-plane task'); }
     if (b.tenant_id !== cfg.tenantId) { audit('hq_tenant_not_bound', { agent: claims.agent }); throw new HqRefused(403, 'TENANT_NOT_BOUND', 'the bound task belongs to another tenant than this broker'); }
     if (claims.task && claims.task.toLowerCase() !== b.task_id) { audit('hq_task_not_bound', { agent: claims.agent }); throw new HqRefused(403, 'TASK_NOT_BOUND', 'task is not the task bound to this session'); }
-    return b.task_id;
+    return { task: b.task_id, tenant: b.tenant_id, session: claims.session };
   }
 
-  async function checkControls({ agentId, taskId, effectful, operation }) {
+  async function checkControls({ agentId, scope, effectful, operation }) {
+    const sessionKey = agentId === 'main' ? undefined : scope.session;
     if (!effectful) {
-      const st = preflight.agentState(agentId);
+      const st = preflight.agentState(agentId, sessionKey);
       if (st.blockReads) { audit('hq_kill_switch_block', { agent: agentId, code: st.blockReads.code }); throw new HqRefused(423, st.blockReads.code, st.blockReads.reason); }
       return;
     }
     let denial;
-    try { denial = await preflight.live({ agentId, tenantId: cfg.tenantId ?? undefined, taskId: taskId && UUID_RE.test(taskId) ? taskId.toLowerCase() : undefined, operation }); }
+    try { denial = await preflight.live({ agentId, sessionKey, tenantId: cfg.tenantId ?? undefined, taskId: scope.task && UUID_RE.test(scope.task) ? scope.task.toLowerCase() : undefined, operation }); }
     catch (e) { audit('hq_preflight_unavailable', { agent: agentId, code: e?.code ?? 'error' }); throw new HqRefused(503, e?.code === 'CP_NOT_CONFIGURED' ? 'CP_NOT_CONFIGURED' : 'CP_UNAVAILABLE', 'control plane preflight failed: effectful action refused (fail closed)'); }
     if (denial) { audit(denial.code === 'OVERSIGHT_HOLD' ? 'hq_oversight_hold_block' : 'hq_preflight_block', { agent: agentId, code: denial.code, reasons: denial.reasons }); throw new HqRefused(423, denial.code, denial.reason); }
   }
 
-  /** Gate for the existing Daftra routes. Returns { actor, claims } (claims null for an accepted unattested legacy request). */
+  /** R4 H1: legacy (unattested) EFFECTFUL request — kill switch + holds at agent:main and tenant scope, fail closed. */
+  async function legacyControls(tool) {
+    if (cfg.legacyHolds === 'off') return;
+    let denial;
+    try { denial = await preflight.legacyControls({ agentId: 'main', tenantId: cfg.tenantId ?? undefined }); }
+    catch (e) {
+      audit('hq_preflight_unavailable', { agent: 'main', legacy: true, code: e?.code ?? 'error' });
+      const refused = e?.status >= 400 && e?.status < 500;
+      throw new HqRefused(503, e?.code === 'CP_NOT_CONFIGURED' ? 'CP_NOT_CONFIGURED' : refused ? 'CP_REFUSED' : 'CP_UNAVAILABLE',
+        refused ? 'BASHT HQ: the control plane refused the kill-switch / oversight-hold check (' + e.code + '), so this Daftra proposal is refused (fail closed; BROKER_HQ_LEGACY_HOLDS=enforce). Reads still work.'
+          : 'BASHT HQ: the control plane could not be reached to check the kill switch and oversight holds, so this Daftra proposal is refused (fail closed; BROKER_HQ_LEGACY_HOLDS=enforce). Reads still work; retry later.');
+    }
+    if (denial) { audit(denial.code === 'OVERSIGHT_HOLD' ? 'hq_oversight_hold_block' : 'hq_kill_switch_block', { agent: 'main', legacy: true, tool, reasons: denial.reasons }); throw new HqRefused(423, denial.code, 'BASHT HQ: ' + denial.reason); }
+  }
+
+  /** Gate for the existing Daftra routes. Returns { actor, claims, context } (claims/context null for an accepted legacy request). */
   async function gate({ req, cmd, path, rawBody }) {
     const map = DAFTRA_CMD_TOOLS[cmd];
-    if (!map) return { actor: null, claims: null };
+    if (!map) return { actor: null, claims: null, context: null };
     const effectful = EFFECTFUL_RISKS.has(policy.riskOf(map.op));
     if (!req.headers[ATTEST_HEADER]) {
       if (cfg.attestation === 'required') { audit('hq_attest_refused', { code: 'ATTEST_MISSING', tool: map.tool }); throw new HqRefused(401, 'ATTEST_MISSING', 'this broker requires an attested agent identity'); }
-      return { actor: 'agent:unattested', claims: null };                       // NOT the free-text body actor; no HQ checks
+      if (effectful) await legacyControls(map.tool);                            // legacy READS are unchanged
+      return { actor: 'agent:unattested', claims: null, context: null };       // NOT the free-text body actor
     }
-    const claims = await verifyIdentity(req, path, rawBody, map.tool);
-    if (!policy.allows(claims.agent, map.op)) { audit('hq_policy_refused', { agent: claims.agent, op: map.op }); throw new HqRefused(403, 'AGENT_NOT_ALLOWED', `${claims.agent} may not use ${map.op}`); }
-    const task = await boundTask(claims);
+    const claims = await verifyIdentity(req, path, rawBody, [map.tool]);
+    if (!policy.allows(claims.agent, map.op) || (!executor && effectful)) { audit('hq_policy_refused', { agent: claims.agent, op: map.op }); throw new HqRefused(403, 'AGENT_NOT_ALLOWED', `${claims.agent} may not use ${map.op}`); }
+    const scope = await boundScope(claims);
     // grants are checked for the new agents; main keeps today's grant-free Daftra proposals (operator approval in the console)
-    await checkControls({ agentId: claims.agent, taskId: task, effectful, operation: effectful && claims.agent !== 'main' ? map.tool : undefined });
-    return { actor: policy.actorFor(claims), claims };
+    await checkControls({ agentId: claims.agent, scope, effectful, operation: effectful && claims.agent !== 'main' ? map.tool : undefined });
+    const context = effectful ? { agent: claims.agent, gw: claims.gw, session: claims.session || null, tenant: scope.tenant ?? cfg.tenantId, task: scope.task && UUID_RE.test(scope.task) ? scope.task.toLowerCase() : null, run: claims.run, call: claims.call } : null;
+    return { actor: policy.actorFor(claims), claims, context };
+  }
+
+  async function readCapped(res, cap) {
+    const declared = Number(res.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > cap * 4) { try { await res.body?.cancel(); } catch { /* ignore */ } return { buf: Buffer.alloc(0), truncated: true, refused: true }; }
+    const chunks = []; let size = 0; let truncated = false;
+    if (!res.body) return { buf: Buffer.from(await res.arrayBuffer()).subarray(0, cap), truncated: false };
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const room = cap - size;
+      if (value.length > room) { chunks.push(Buffer.from(value.subarray(0, Math.max(0, room)))); size = cap; truncated = true; try { await reader.cancel(); } catch { /* ignore */ } break; }
+      chunks.push(Buffer.from(value)); size += value.length;
+    }
+    return { buf: Buffer.concat(chunks), truncated };
   }
 
   async function webFetch(claims, body) {
     if (!body || typeof body !== 'object' || typeof body.url !== 'string' || Object.keys(body).some((k) => !['url', 'task_id'].includes(k))) throw new HqRefused(400, 'BAD_REQUEST', 'body must be {url, task_id?}');
     if (body.task_id !== undefined && body.task_id !== claims.task) throw new HqRefused(400, 'TASK_MISMATCH', 'task_id does not match the attested task');
     if (!policy.allows(claims.agent, 'web_fetch')) { audit('hq_policy_refused', { agent: claims.agent, op: 'web_fetch' }); throw new HqRefused(403, 'AGENT_NOT_ALLOWED', `${claims.agent} may not use web_fetch`); }
-    const task = await boundTask(claims);
-    await checkControls({ agentId: claims.agent, taskId: task, effectful: false });
+    const scope = await boundScope(claims);
+    await checkControls({ agentId: claims.agent, scope, effectful: false });
+    const mode = egress.modeOf(claims.agent);
+    const cap = Math.min(cfg.fetchCap ?? MAX_FETCH_BYTES, mode === 'open' ? (cfg.fetchCap ?? MAX_FETCH_BYTES_OPEN) : MAX_FETCH_BYTES_CEILING);
     let url;
     try { url = egress.assertUrl(claims.agent, body.url); } catch (e) { if (e instanceof EgressRefused) throw new HqRefused(403, e.code, e.message); throw e; }
     let res; let hops = 0;
@@ -185,27 +272,37 @@ export function createHqRouter(options = {}) {
       if (![301, 302, 303, 307, 308].includes(res.status)) break;
       if (++hops > MAX_REDIRECTS) throw new HqRefused(502, 'TOO_MANY_REDIRECTS', 'too many redirects');
       const loc = res.headers.get('location');
-      try { url = egress.assertUrl(claims.agent, new URL(loc ?? '', url).href); } catch (e) { if (e instanceof EgressRefused) throw new HqRefused(403, 'REDIRECT_' + e.code, 'redirect refused: ' + e.message); throw e; }
+      try { url = egress.assertUrl(claims.agent, new URL(loc ?? '', url).href); } catch (e) { if (e instanceof EgressRefused) { audit('hq_web_fetch_redirect_refused', { agent: claims.agent, code: e.code, hop: hops }); throw new HqRefused(403, 'REDIRECT_' + e.code, 'redirect refused: ' + e.message); } throw e; }
     }
     const type = res.headers.get('content-type') ?? '';
-    if (!TEXT_TYPES.test(type)) return { status: res.status, content_type: type.slice(0, 100), error: 'unsupported content type (text, HTML, JSON and XML only)' };
-    const buf = Buffer.from(await res.arrayBuffer());
-    const truncated = buf.length > MAX_FETCH_BYTES;
-    audit('hq_web_fetch', { agent: claims.agent, run: claims.run, call: claims.call, host: url.hostname, status: res.status, bytes: Math.min(buf.length, MAX_FETCH_BYTES) });
-    return { status: res.status, url: url.origin + url.pathname, content_type: type.slice(0, 100), truncated, text: buf.subarray(0, MAX_FETCH_BYTES).toString('utf8') };
+    if (!TEXT_TYPES.test(type)) { try { await res.body?.cancel(); } catch { /* ignore */ } return { status: res.status, content_type: type.slice(0, 100), error: 'unsupported content type (text, HTML, JSON and XML only)' }; }
+    const { buf, truncated, refused } = await readCapped(res, cap);
+    if (refused) return { status: 502, error: 'response too large (declared length over the cap)', content_type: type.slice(0, 100) };
+    audit('hq_web_fetch', { agent: claims.agent, run: claims.run, call: claims.call, host: url.hostname, status: res.status, bytes: buf.length, mode, truncated });
+    return { status: res.status, url: url.origin + url.pathname, content_type: type.slice(0, 100), truncated, max_bytes: cap, text: buf.toString('utf8') };
   }
 
   const ROUTES = new Set(['/v1/hq/web_fetch']);
   return {
-    enabled: cfg.enabled, ready, issues, egress, cfg, preflight, bindings,
+    enabled: cfg.enabled, ready, issues, warnings: cfg.warnings, egress, cfg, preflight, bindings, contexts, role: cfg.role,
     start: () => {}, stop: () => {},
     ownsPath: (p) => cfg.enabled && ROUTES.has(p),
     gate,
+    /** H4: after createProposal, the broker stores the HQ context of an attested proposal (never for legacy ones). */
+    async recordProposal(id, context) { if (!context) return; if (!contexts) throw new HqRefused(503, 'HQ_NOT_READY', 'HQ proposal context store is not configured'); await contexts.write(id, context); },
+    /** H4: wraps the operator's executeProposal(). Throws HqRefused (nothing sent) or returns its result. */
+    async guardExecution({ proposal, execute, siblings }) {
+      if (!guard) return execute();
+      if (!ready) throw new HqRefused(503, 'HQ_NOT_READY', 'BASHT HQ is enabled but not fully configured: financial writes are refused (fail closed).');
+      try { return await guard.guard({ proposal, execute, siblings }); }
+      catch (e) { if (e instanceof ExecutionRefused) throw new HqRefused(e.status, e.code, e.message); throw e; }
+    },
+    async contextOf(id) { try { return contexts ? await contexts.read(id) : null; } catch { return null; } },
     wrapFetch: (f) => egress.wrapFetch(f, 'daftra'),
     /** Returns { status, body } for an HQ route; the service writes the JSON reply. */
     async handle({ req, path, rawBody, body }) {
       try {
-        const claims = await verifyIdentity(req, path, rawBody, WEB_FETCH_TOOL);
+        const claims = await verifyIdentity(req, path, rawBody, WEB_FETCH_TOOLS);
         return { status: 200, body: { ok: true, result: await webFetch(claims, body) } };
       } catch (e) {
         if (e instanceof HqRefused) return { status: e.status, body: { ok: false, error: e.message, refused: e.code } };
@@ -215,3 +312,4 @@ export function createHqRouter(options = {}) {
     },
   };
 }
+export { OPEN };

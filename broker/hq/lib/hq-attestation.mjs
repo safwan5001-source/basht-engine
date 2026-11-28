@@ -20,6 +20,7 @@
 // bar and makes such forgery detectable (a later duplicate claim of a consumed toolCallId is audited as a conflict), but only the
 // Phase-2 move of `main`'s exec into an SSH sandbox without the state dir and secrets closes it.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { appendFileSync, readFileSync, renameSync, writeFileSync, lstatSync } from 'node:fs';
 
 export const ATTEST_SPEC = 'basht-attest-v1';
 export const ATTEST_HEADER = 'x-basht-attestation';
@@ -83,8 +84,33 @@ export function parseAttestation(header) {
   return { claims: validateClaims(claims), sig: m[2] };
 }
 
-export function createReplayCache({ ttlMs = 3 * MAX_SKEW_MS, max = 20_000, now = Date.now } = {}) {
+/**
+ * Single-use key cache with a TTL. R4 L3: with `persistFile` (the broker volume, e.g. /broker-data/hq/replay.jsonl) every accepted key
+ * is appended (`key\texpiry`) BEFORE it is reported as fresh, and the file is reloaded (expired lines dropped, then compacted) at
+ * start, so a restart does not reopen the replay window. A write failure refuses the key (fail closed). Keys never contain tabs or
+ * newlines (claims are validated first). Without a file the cache is memory-only (the plugin side, tests).
+ */
+export function createReplayCache({ ttlMs = 3 * MAX_SKEW_MS, max = 20_000, now = Date.now, persistFile = null, compactEvery = 5_000 } = {}) {
   const seen = new Map();
+  let appended = 0;
+  function compact() {
+    if (!persistFile) return;
+    const t = now(); const lines = [];
+    for (const [k, exp] of seen) if (exp > t) lines.push(k + '\t' + exp);
+    const tmp = persistFile + '.tmp-' + process.pid;
+    writeFileSync(tmp, lines.length ? lines.join('\n') + '\n' : '', { mode: 0o600 });
+    renameSync(tmp, persistFile); appended = 0;
+  }
+  if (persistFile) {
+    try { if (lstatSync(persistFile).isSymbolicLink()) throw Object.assign(new Error('replay cache file is a symlink'), { code: 'REPLAY_CACHE_SYMLINK' }); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    let raw = ''; try { raw = readFileSync(persistFile, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    const t = now();
+    for (const line of raw.split('\n')) {
+      const i = line.lastIndexOf('\t'); if (i <= 0) continue;
+      const exp = Number(line.slice(i + 1)); if (Number.isSafeInteger(exp) && exp > t) seen.set(line.slice(0, i), Math.max(exp, seen.get(line.slice(0, i)) ?? 0));
+    }
+    compact();
+  }
   return {
     /** true on first use; false if replayed. Bounded: expired entries are pruned when full; a cache full of live entries refuses
      *  (fail closed: only callers that already passed the HMAC check reach it, so filling it needs the secret). */
@@ -94,18 +120,25 @@ export function createReplayCache({ ttlMs = 3 * MAX_SKEW_MS, max = 20_000, now =
       const exp = seen.get(key);
       if (exp !== undefined && exp > t) return false;
       if (seen.size >= max) return false;
+      if (persistFile) {
+        try { appendFileSync(persistFile, key + '\t' + (t + ttlMs) + '\n', { mode: 0o600 }); } catch { return false; }
+        if (++appended >= compactEvery) { try { seen.set(key, t + ttlMs); compact(); } catch { /* the append above already persisted it */ } }
+      }
       seen.set(key, t + ttlMs); return true;
     },
     size: () => seen.size,
+    persistent: Boolean(persistFile),
   };
 }
 
 /**
- * createAttestationVerifier({ keys, now, replay, maxSkewMs })
+ * createAttestationVerifier({ keys, now, replay, maxSkewMs, notBefore })
  *   keys: Map|object gatewayId -> secret | secret[] (current first, previous second for rotation)
+ *   notBefore: refuse claims issued before this time (ms). R4 L3: with a memory-only replay cache the caller passes its own start
+ *              time, so a header captured before a restart cannot be replayed after it; with a persistent cache it is not needed.
  * verify({ header, method, path, body, expectTool }) -> claims (throws AttestationRefused)
  */
-export function createAttestationVerifier({ keys, now = Date.now, replay = createReplayCache({ now }), maxSkewMs = MAX_SKEW_MS } = {}) {
+export function createAttestationVerifier({ keys, now = Date.now, replay = createReplayCache({ now }), maxSkewMs = MAX_SKEW_MS, notBefore = null } = {}) {
   const table = new Map(Object.entries(keys instanceof Map ? Object.fromEntries(keys) : (keys ?? {}))
     .map(([gw, s]) => [gw, (Array.isArray(s) ? s : [s]).filter((x) => typeof x === 'string' && x.length >= 32)]));
   return {
@@ -121,6 +154,7 @@ export function createAttestationVerifier({ keys, now = Date.now, replay = creat
       if (claims.body !== sha256Hex(body)) throw new AttestationRefused('ATTEST_BODY_MISMATCH', 'attestation does not match the body');
       if (expectTool && claims.tool !== expectTool) throw new AttestationRefused('ATTEST_TOOL_MISMATCH', 'attestation is for another tool');
       if (Math.abs(now() - claims.ts) > maxSkewMs) throw new AttestationRefused('ATTEST_STALE', 'attestation timestamp is outside the window');
+      if (notBefore !== null && claims.ts < notBefore) throw new AttestationRefused('ATTEST_STALE', 'attestation was issued before this broker started');
       if (!replay.use(claims.gw + '|' + claims.nonce)) throw new AttestationRefused('ATTEST_REPLAY', 'attestation nonce was already used');
       return claims;
     },
@@ -142,8 +176,16 @@ export function createRpcAuditLedger({ rpc }) {
   };
 }
 
-/** In-memory ledger shaped like the documented V1 activity events (tests and the lab). */
-export function createMockAuditLedger({ now = Date.now } = {}) {
+/**
+ * The Gateway's ledger stores the host toolCallId PSEUDONYMISED: `"sha256:" + sha256hex(rawToolCallId)` (observed on the pinned
+ * OpenClaw 2026.11.10, lab R2.2 M6: evidence/R2_2_M6/audit_tool_action_mizan.json). A raw value is accepted too (older builds).
+ */
+export const ledgerCallIdOf = (rawCallId) => 'sha256:' + sha256Hex(String(rawCallId));
+export const sameCall = (ledgerId, rawCallId) => typeof ledgerId === 'string' && (ledgerId === rawCallId || ledgerId === ledgerCallIdOf(rawCallId));
+
+/** In-memory ledger shaped like the documented V1 activity events (tests and the lab); toolCallId hashed like the real Gateway. */
+export function createMockAuditLedger({ now = Date.now, hashToolCallIds = true } = {}) {
+  const idOf = (c) => (hashToolCallIds && c !== undefined ? ledgerCallIdOf(c) : c);
   const events = []; let seq = 0; let failing = null; let delayVisible = 0;
   const inspect = new Map();
   return {
@@ -152,11 +194,11 @@ export function createMockAuditLedger({ now = Date.now } = {}) {
     setVisibilityDelay(n) { delayVisible = n; },                     // the first n reads miss the newest event (async audit queue)
     recordToolStarted({ agentId, runId, toolCallId, toolName, sessionKey }) {
       seq++; events.push({ eventType: 'tool_action', schemaVersion: 1, eventId: 'ev' + seq, sequence: seq, sourceSequence: seq, occurredAt: now(), kind: 'tool_action',
-        action: 'tool.action.started', status: 'started', actor: { type: 'agent', id: agentId }, redaction: 'metadata_only', agentId, runId, toolCallId, toolName, ...(sessionKey ? { sessionKey } : {}) });
+        action: 'tool.action.started', status: 'started', actor: { type: 'agent', id: agentId }, redaction: 'metadata_only', agentId, runId, toolCallId: idOf(toolCallId), toolName, ...(sessionKey ? { sessionKey } : {}) });
     },
     recordToolFinished({ agentId, runId, toolCallId, toolName, status = 'succeeded' }) {
       seq++; events.push({ eventType: 'tool_action', schemaVersion: 1, eventId: 'ev' + seq, sequence: seq, sourceSequence: seq, occurredAt: now(), kind: 'tool_action',
-        action: 'tool.action.finished', status, actor: { type: 'agent', id: agentId }, redaction: 'metadata_only', agentId, runId, toolCallId, toolName });
+        action: 'tool.action.finished', status, actor: { type: 'agent', id: agentId }, redaction: 'metadata_only', agentId, runId, toolCallId: idOf(toolCallId), toolName });
     },
     setInspect(runId, result) { inspect.set(runId, result); },
     async listActivity(p = {}) {
@@ -180,17 +222,17 @@ export function createMockAuditLedger({ now = Date.now } = {}) {
  * correlate(claims) -> { ok: true, evidence } | throws AttestationRefused
  */
 export function createAuditCorrelator({ ledger, mode = 'activity', attempts = 6, delayMs = 150, windowMs = 120_000, consumedTtlMs = 24 * 3600_000,
-  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), onConflict = () => {}, now = Date.now } = {}) {
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), onConflict = () => {}, now = Date.now, consumed: consumedCache = null } = {}) {
   if (!['off', 'activity', 'activity+inspect'].includes(mode)) throw new Error('bad correlation mode');
   if (mode !== 'off' && !ledger) throw new Error('correlation needs an audit ledger');
-  const consumed = createReplayCache({ ttlMs: consumedTtlMs, max: 100_000, now });
+  const consumed = consumedCache ?? createReplayCache({ ttlMs: consumedTtlMs, max: 100_000, now });
 
   async function findStarted(c) {
     for (let i = 0; i < attempts; i++) {
       let page;
       try { page = await ledger.listActivity({ agentId: c.agent, runId: c.run, kind: 'tool_action', after: c.ts - windowMs, limit: 200 }); }
       catch { throw new AttestationRefused('AUDIT_UNAVAILABLE', 'the gateway audit ledger could not be read (fail closed)'); }
-      const rows = (page?.events ?? []).filter((e) => e && e.eventType === 'tool_action' && e.agentId === c.agent && e.runId === c.run && e.toolCallId === c.call);
+      const rows = (page?.events ?? []).filter((e) => e && e.eventType === 'tool_action' && e.agentId === c.agent && e.runId === c.run && sameCall(e.toolCallId, c.call));
       if (rows.some((e) => e.status !== 'started')) throw new AttestationRefused('AUDIT_CALL_FINISHED', 'that tool call has already finished');
       const hit = rows.find((e) => e.status === 'started' && e.toolName === c.tool);
       if (hit) return hit;
@@ -205,8 +247,10 @@ export function createAuditCorrelator({ ledger, mode = 'activity', attempts = 6,
     async correlate(c) {
       if (mode === 'off') return { ok: true, evidence: 'none' };
       const ev = await findStarted(c);
-      if (ev.sessionKey && c.session && ev.sessionKey !== c.session) throw new AttestationRefused('AUDIT_SESSION_MISMATCH', 'session does not match the recorded tool call');
-      if (ev.sessionKey && !ev.sessionKey.startsWith('agent:' + c.agent + ':')) throw new AttestationRefused('AUDIT_SESSION_MISMATCH', 'recorded session does not belong to the agent');
+      // R4 L2: the ledger row MUST carry the session and it MUST equal the attested one (the broker's binding lookup uses it)
+      if (typeof ev.sessionKey !== 'string' || !ev.sessionKey) throw new AttestationRefused('AUDIT_SESSION_MISSING', 'the recorded tool call carries no session (fail closed)');
+      if (ev.sessionKey !== c.session) throw new AttestationRefused('AUDIT_SESSION_MISMATCH', 'session does not match the recorded tool call');
+      if (!ev.sessionKey.startsWith('agent:' + c.agent + ':')) throw new AttestationRefused('AUDIT_SESSION_MISMATCH', 'recorded session does not belong to the agent');
       if (mode === 'activity+inspect') {
         let r; try { r = await ledger.inspectRun({ runId: c.run }); } catch { throw new AttestationRefused('AUDIT_UNAVAILABLE', 'run inspection failed (fail closed)'); }
         const ctx = r?.identity?.state === 'present' ? r.identity.context : null;

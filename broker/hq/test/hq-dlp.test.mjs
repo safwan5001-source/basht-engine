@@ -78,12 +78,15 @@ test('limits and validators', () => {
 test('context-aware timestamp rule: a recent 10-digit epoch in a timestamp-named field is not an ID; everything else still is', () => {
   const NOW = Date.UTC(2026, 10, 28);
   const d = createDlp({ now: () => NOW });
-  const TS = '1764355200';                                               // 2025-11-28, Luhn-valid (looks like a national ID)
+  const TS = '1795737608';                                               // 2026-11-27, Luhn-valid (looks like a national ID)
   for (const clean of [`https://zatca.gov.sa/x?ts=${TS}`, `?timestamp=${TS}&page=2`, `{"created_at": ${TS}}`, `{"iat":${TS},"exp":1764358800}`, `?_=${TS}`, `since=${TS}`])
     assert.equal(d.scan(clean).clean, true, clean);
-  for (const dirty of [`?id=${TS}`, `?national_id=${TS}`, `my iqama is ${TS}`, `https://zatca.gov.sa/check/${TS}`, `?ts=${NID}`, `?ts=1100000007`])
+  for (const dirty of [`?id=${TS}`, `?national_id=${TS}`, `my iqama is ${TS}`, `https://zatca.gov.sa/check/${TS}`, `?ts=${NID}`, `?ts=1100000007`,
+    '?ts=1764355200', '?ts=1792368001', '?ts=1700000001'])                // R2.2: 1 year / 40 days / 3 years old: outside [now - 30 d, now + 1 d]
     assert.deepEqual(kinds(d.scan(dirty)), ['national_id_sa'], dirty);
   assert.equal(d.redact(`event at ts=${TS} for ${NID}`).text, `event at ts=${TS} for [REDACTED:national_id_sa]`);
-  // a value far outside [now - 5y, now + 2y] is never excused, whatever the field is called
+  // a value outside the window is never excused, whatever the field is called; the window is configurable
   assert.deepEqual(kinds(createDlp({ now: () => Date.UTC(2040, 0, 1) }).scan(`?ts=${TS}`)), ['national_id_sa']);
+  assert.equal(createDlp({ now: () => NOW, timestampWindowS: { before: 400 * 86400, after: 86400 } }).scan('?ts=1764355200').clean, true);
+  assert.equal(d.isExemptTimestamp('ts', TS), true); assert.equal(d.isExemptTimestamp('id', TS), false); assert.equal(d.isExemptTimestamp('ts', '1700000001'), false);
 });

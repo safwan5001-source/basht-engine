@@ -19,6 +19,10 @@ const NEW_ONLY = ['main'];
 export const RISK_TABLE = Object.freeze({
   // ---- native tools available to the new agents (C7 §1.2 alsoAllow) ----
   read: R('read'), memory_search: R('read'), memory_get: R('read'), pdf: R('read'), view_image: R('read'), session_status: R('read'),
+  // Tool Search controls (OpenClaw tools.toolSearch; lab M6: deferred hq__ tools are reached through them). The catalog is
+  // policy-filtered; `dispatch_action` is decided in policy.mjs on its INNER tool (and the host runs this hook again for the final call)
+  tool_search: R('read', { control: true }), tool_describe: R('read', { control: true }), dispatch_action: R('read', { control: true }),
+  // native web_fetch: DENIED to new agents in policy.mjs (R4 M2: redirects not re-checkable) — kept classified for the decision log
   web_fetch: R('egress', { egress: 'url' }), web_search: R('egress', { egress: 'query' }),
 
   // ---- control-plane tools ----
@@ -35,7 +39,7 @@ export const RISK_TABLE = Object.freeze({
   hq__oversight_alert: R('internal-write', { allow: ['miyar', 'haseen'] }),
 
   // ---- broker tools (executed by this plugin, identity attested to the broker) ----
-  broker__web_fetch_allowlisted: R('read', { egress: 'url' }),
+  broker__web_fetch: R('read', { egress: 'url' }), broker__web_fetch_allowlisted: R('read', { egress: 'url' }),
   'broker__daftra_read*': R('read'), 'broker__daftra_report*': R('read'), broker__daftra_invoice_pdf: R('read'), broker__daftra_status: R('read'),
   'broker__daftra_propose*': R('financial', { task: 'required', grant: true }),
   broker__github_branch_create: R('internal-write', { task: 'required', grant: true, deny: NEW_ONLY }),

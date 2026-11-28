@@ -1,51 +1,66 @@
-// Contract mock of the REAL BASHT HQ control plane (safwan-api, local commits ad08e82/76491dd/e5276d5; R1_control_plane.md).
-// Built from services/api/app/hq/router.py (routes + pydantic models, extra="forbid"), auth.py (gateway principal, basht-hq-gw-v1)
-// and store.py (behaviour and status codes). Independent of the client under test: its own HMAC verifier.
+// Contract mock of the REAL BASHT HQ control plane (safwan-api; R1 + R1.1 + R1.2 — docs/hq/HQ-CONTROL-PLANE-COORDINATION.md §7).
+// Built from services/api/app/hq/router.py (routes + pydantic models, extra="forbid"), auth.py (gateway principals basht-hq-gw-v1,
+// BROKER principal basht-hq-broker-v1, BROKER_ROUTES) and store.py (resolve_scope, the R1.2 effect protocol, status codes).
+// Independent of the client under test: its own HMAC verifier.
 // Errors use FastAPI's shapes: HTTPException -> {"detail": {"code": ...}}; validation -> 422 {"detail": [...]}; unknown route ->
 // 404 {"detail": "Not Found"}.
 import http from 'node:http';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 
 export const PREFIX = '/internal/v1/hq';
-// R1 §1 / router.py: all 41 routes (method path)
+// router.py (R1.2): all 50 routes (method path)
 export const R1_ROUTES = Object.freeze([
   'GET /agents', 'POST /agents/readiness', 'GET /tenants', 'POST /tenants', 'POST /tenants/access',
   'POST /tasks', 'POST /tasks/get', 'POST /tasks/list', 'POST /tasks/transition',
   'POST /grants', 'POST /grants/revoke', 'POST /grants/check',
   'POST /approvals/request', 'POST /approvals/decide', 'POST /approvals/consume',
-  'POST /effects/reserve', 'POST /effects/get', 'POST /effects/confirm', 'POST /effects/unknown', 'POST /effects/fail', 'POST /effects/reconcile', 'POST /effects/retry', 'POST /effects/sweep',
+  'POST /effects/reserve', 'POST /effects/get', 'POST /effects/in_flight', 'POST /effects/confirm', 'POST /effects/unknown', 'POST /effects/fail', 'POST /effects/reconcile', 'POST /effects/retry', 'POST /effects/sweep',
   'POST /budgets', 'POST /usage', 'POST /budget/check', 'POST /kill-switch', 'POST /preflight',
   'POST /oversight/holds', 'POST /oversight/holds/list', 'POST /oversight/holds/lift', 'POST /oversight/holds/sweep',
   'POST /oversight/alerts', 'POST /oversight/alerts/list', 'POST /oversight/alerts/ack', 'GET /oversight/verify',
   'POST /audit/list', 'GET /audit/verify', 'POST /knowledge/propose', 'POST /knowledge/approve', 'POST /knowledge/search',
+  'POST /sessions/bind', 'POST /sessions/binding', 'POST /sessions/unbind', 'POST /gateway/tool-events', 'POST /audit/gateway-events',
+  'POST /broker/events', 'POST /oversight/scope', 'POST /audit/heads',
 ]);
-// NOT in R1: the minimal endpoints E-16 needs (task <-> session binding). Specified in R2.1; the mock implements them so the client
-// and the plugin can be tested. bind = owner / control-plane-internal (written when the CP wakes an agent via /hooks).
-export const PROPOSED_ROUTES = Object.freeze(['POST /sessions/bind', 'POST /sessions/binding']);
-const ALL_ROUTES = [...R1_ROUTES, ...PROPOSED_ROUTES];
+export const PROPOSED_ROUTES = Object.freeze([]);
+const ALL_ROUTES = [...R1_ROUTES];
 const OVERSIGHT_ROUTES = R1_ROUTES.filter((r) => / \/(oversight|audit)\//.test(r));
-const OWNER_ONLY = new Set(['POST /sessions/bind', 'POST /effects/reconcile', 'POST /effects/sweep', 'POST /kill-switch', 'POST /budgets', 'POST /agents/readiness', 'POST /tenants', 'POST /tenants/access', 'POST /approvals/decide', 'POST /knowledge/approve']);
+const OWNER_ONLY = new Set(['POST /sessions/bind', 'POST /sessions/unbind', 'POST /effects/reconcile', 'POST /effects/sweep', 'POST /kill-switch', 'POST /budgets', 'POST /agents/readiness', 'POST /tenants',
+  'POST /tenants/access', 'POST /approvals/decide', 'POST /knowledge/approve', 'POST /oversight/scope', 'POST /audit/heads']);
+// auth.py BROKER_ROUTES (§7.3)
+export const BROKER_ROUTES = Object.freeze(['POST /sessions/binding', 'POST /preflight', 'POST /effects/reserve', 'POST /effects/in_flight', 'POST /effects/confirm', 'POST /effects/unknown',
+  'POST /effects/fail', 'POST /effects/retry', 'POST /effects/get', 'POST /approvals/consume', 'POST /usage', 'POST /broker/events']);
 
+const HOST_SESSION_KEY = /^[A-Za-z0-9:_.-]{1,200}$/;
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_.:|-]{0,127}$/;
 const P = { TENANT: /^[a-z][a-z0-9-]{1,47}$/, AGENT: /^[a-z][a-z0-9_-]{1,31}$/, HEX64: /^[0-9a-f]{64}$/, STEP: /^[A-Za-z0-9_.:-]{1,80}$/, ACTION: /^[a-z][a-z0-9_.:-]{1,79}$/,
   REF: /^[A-Za-z0-9_.:/#@+=-]{1,200}$/, UUID: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i };
 const str = (re, req = true) => ({ re, req }); const opt = (re) => str(re, false);
-// pydantic models of the routes a gateway calls (field -> rule); extra fields are refused (extra="forbid")
+const SK = { session_key: opt(HOST_SESSION_KEY) };                                   // _Bound
+const ERR = { re: /^[\s\S]{1,200}$/, req: true };
+// pydantic models of the routes a gateway / the broker calls (field -> rule); extra fields are refused (extra="forbid")
 const MODELS = {
-  'POST /tasks/get': { tenant_id: str(P.TENANT), task_id: str(P.UUID) },
-  'POST /grants/check': { agent_id: str(P.AGENT), tenant_id: str(P.TENANT), operation: str(P.ACTION), task_id: opt(P.UUID) },
-  'POST /preflight': { agent_id: str(P.AGENT), tenant_id: opt(P.TENANT), task_id: opt(P.UUID), operation: opt(P.ACTION) },
+  'POST /tasks/get': { ...SK, tenant_id: opt(P.TENANT), task_id: opt(P.UUID) },
+  'POST /grants/check': { ...SK, agent_id: str(P.AGENT), tenant_id: opt(P.TENANT), operation: str(P.ACTION), task_id: opt(P.UUID) },
+  'POST /preflight': { ...SK, agent_id: str(P.AGENT), tenant_id: opt(P.TENANT), task_id: opt(P.UUID), operation: opt(P.ACTION) },
   'POST /budget/check': { agent_id: str(P.AGENT) },
-  'POST /usage': { tenant_id: str(P.TENANT), agent_id: str(P.AGENT), task_id: opt(P.UUID), cost_usd: { num: true, req: true }, tokens_in: { num: true }, tokens_out: { num: true }, tokens_cached: { num: true }, tokens_cache_write: { num: true } },
-  'POST /effects/reserve': { tenant_id: str(P.TENANT), task_id: str(P.UUID), step: str(P.STEP), payload_digest: str(P.HEX64), approval_request_id: opt(P.UUID), action: opt(P.ACTION), lease_seconds: { num: true } },
-  'POST /effects/get': { tenant_id: str(P.TENANT), effect_id: str(P.UUID) },
-  'POST /effects/confirm': { tenant_id: str(P.TENANT), effect_id: str(P.UUID), effect_ref: str(P.REF) },
-  'POST /effects/unknown': { tenant_id: str(P.TENANT), effect_id: str(P.UUID), error: str(/^[\s\S]{1,200}$/) },
-  'POST /effects/fail': { tenant_id: str(P.TENANT), effect_id: str(P.UUID), error: str(/^[\s\S]{1,200}$/) },
-  'POST /effects/retry': { tenant_id: str(P.TENANT), effect_id: str(P.UUID) },
+  'POST /usage': { ...SK, tenant_id: opt(P.TENANT), agent_id: str(P.AGENT), task_id: opt(P.UUID), cost_usd: { num: true, req: true }, tokens_in: { num: true }, tokens_out: { num: true }, tokens_cached: { num: true }, tokens_cache_write: { num: true } },
+  'POST /effects/reserve': { ...SK, tenant_id: opt(P.TENANT), task_id: opt(P.UUID), step: str(P.STEP), payload_digest: str(P.HEX64), approval_request_id: opt(P.UUID), action: opt(P.ACTION), lease_seconds: { num: true, min: 30, max: 3600 } },
+  'POST /effects/get': { ...SK, tenant_id: opt(P.TENANT), effect_id: str(P.UUID) },
+  'POST /effects/in_flight': { ...SK, tenant_id: opt(P.TENANT), effect_id: str(P.UUID), lease_seconds: { num: true, min: 30, max: 3600 } },
+  'POST /effects/confirm': { ...SK, tenant_id: opt(P.TENANT), effect_id: str(P.UUID), effect_ref: str(P.REF) },
+  'POST /effects/unknown': { ...SK, tenant_id: opt(P.TENANT), effect_id: str(P.UUID), error: ERR },
+  'POST /effects/fail': { ...SK, tenant_id: opt(P.TENANT), effect_id: str(P.UUID), error: ERR },
+  'POST /effects/retry': { ...SK, tenant_id: opt(P.TENANT), effect_id: str(P.UUID) },
   'POST /effects/reconcile': { tenant_id: str(P.TENANT), effect_id: str(P.UUID), result: str(/^(found|not_found)$/), found_ref: opt(P.REF) },
-  'POST /approvals/request': { tenant_id: str(P.TENANT), task_id: str(P.UUID), action: str(P.ACTION), payload_digest: str(P.HEX64), summary: { obj: true, req: true }, ttl_seconds: { num: true } },
-  'POST /approvals/consume': { tenant_id: str(P.TENANT), task_id: str(P.UUID), request_id: str(P.UUID), action: str(P.ACTION), payload_digest: str(P.HEX64) },
-  'POST /sessions/binding': { agent_id: str(P.AGENT), session_key: str(/^[A-Za-z0-9:_.-]{1,200}$/) },
+  'POST /approvals/request': { ...SK, tenant_id: opt(P.TENANT), task_id: opt(P.UUID), action: str(P.ACTION), payload_digest: str(P.HEX64), summary: { obj: true, req: true }, ttl_seconds: { num: true } },
+  'POST /approvals/consume': { ...SK, tenant_id: opt(P.TENANT), task_id: opt(P.UUID), request_id: str(P.UUID), action: str(P.ACTION), payload_digest: str(P.HEX64) },
+  'POST /knowledge/search': { ...SK, query: str(/^[\s\S]{1,200}$/), tenant_id: opt(P.TENANT), domain: opt(/^[a-z][a-z0-9_.-]{1,40}$/) },
+  'POST /sessions/binding': { agent_id: str(P.AGENT), session_key: str(HOST_SESSION_KEY) },
+  'POST /gateway/tool-events': { tool: str(/^[A-Za-z][A-Za-z0-9_.:-]{0,99}$/), risk: str(/^[a-z][a-z0-9_()-]{0,39}$/), params_digest: str(P.HEX64), outcome: str(/^(ok|error|unknown)$/),
+    agent_id: opt(P.AGENT), gateway: opt(/^(TD-A|TD-B)$/), run_id: opt(RUN_ID), tool_call_id: opt(RUN_ID), session_key: opt(HOST_SESSION_KEY), session_key_digest: opt(/^[0-9a-f]{32}$/),
+    tenant_id: opt(P.TENANT), task_id: opt(P.UUID), duration_ms: { num: true, min: 0, max: 86_400_000 }, at: opt(/^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$/) },
+  'POST /broker/events': { ...SK, event: str(/^[a-z][a-z0-9_.]{1,40}$/), outcome: str(/^[a-z][a-z0-9_:-]{0,59}$/), effect_id: opt(P.UUID), params_digest: opt(P.HEX64), risk: opt(/^[a-z][a-z0-9_()-]{0,39}$/), tenant_id: opt(P.TENANT) },
 };
 function validate(route, body) {
   const m = MODELS[route]; if (!m) return null;
@@ -56,47 +71,74 @@ function validate(route, body) {
     const v = body[k];
     if (v === undefined || v === null) { if (r.req) errs.push({ type: 'missing', loc: ['body', k] }); continue; }
     if (r.re && (typeof v !== 'string' || !r.re.test(v))) errs.push({ type: 'string_pattern_mismatch', loc: ['body', k] });
-    if (r.num && typeof v !== 'number') errs.push({ type: 'number_type', loc: ['body', k] });
+    if (r.num && (typeof v !== 'number' || (r.min !== undefined && v < r.min) || (r.max !== undefined && v > r.max))) errs.push({ type: 'number_type', loc: ['body', k] });
     if (r.obj && (typeof v !== 'object' || Array.isArray(v))) errs.push({ type: 'dict_type', loc: ['body', k] });
   }
   return errs.length ? errs : null;
 }
 
-// independent mirror of app/hq/auth.py
+// independent mirror of app/hq/auth.py (gateway + broker principals)
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 function verifyGw({ keys, method, target, headers, body, seen, nowS }) {
   const g = (n) => headers[n];
   const gw = g('x-hq-gw'), agent = g('x-hq-agent'), ts = g('x-hq-ts'), nonce = g('x-hq-nonce'), sig = g('x-hq-sig');
   if (!gw || !agent || !ts || !nonce || !sig) return [401, 'service_auth_failed'];
-  if (!['TD-A', 'TD-B'].includes(gw) || !/^[a-z][a-z0-9_-]{1,31}$/.test(agent) || !/^[0-9]{1,12}$/.test(ts) || !/^[A-Za-z0-9_-]{22,64}$/.test(nonce) || !/^[0-9a-f]{64}$/.test(sig)) return [401, 'service_auth_failed'];
-  const ks = keys[gw] ?? []; if (!ks.length) return [503, 'hq_gateway_unconfigured'];
+  if (!['TD-A', 'TD-B', 'BROKER'].includes(gw) || !/^[a-z][a-z0-9_-]{1,31}$/.test(agent) || !/^[0-9]{1,12}$/.test(ts) || !/^[A-Za-z0-9_-]{22,64}$/.test(nonce) || !/^[0-9a-f]{64}$/.test(sig)) return [401, 'service_auth_failed'];
+  const ks = keys[gw] ?? []; if (!ks.length) return [503, gw === 'BROKER' ? 'hq_broker_unconfigured' : 'hq_gateway_unconfigured'];
   if (Math.abs(nowS() - Number(ts)) > 60) return [401, 'service_auth_failed'];
-  const msg = ['basht-hq-gw-v1', gw, method.toUpperCase(), target, ts, nonce, sha(body), agent].join('\n');
+  const spec = gw === 'BROKER' ? 'basht-hq-broker-v1' : 'basht-hq-gw-v1';
+  const msg = [spec, gw, method.toUpperCase(), target, ts, nonce, sha(body), agent].join('\n');
   const got = Buffer.from(sig);
   if (!ks.some((k) => { const w = Buffer.from(createHmac('sha256', k).update(msg).digest('hex')); return w.length === got.length && timingSafeEqual(w, got); })) return [401, 'service_auth_failed'];
-  if (seen.has('hq-gw:' + nonce)) return [401, 'service_auth_failed'];
-  seen.add('hq-gw:' + nonce);
+  const nk = (gw === 'BROKER' ? 'hq-broker:' : 'hq-gw:') + nonce;
+  if (seen.has(nk)) return [401, 'service_auth_failed'];
+  seen.add(nk);
   const oversight = agent === 'miyar' || agent === 'haseen';
-  if (agent === 'owner' || (oversight ? gw !== 'TD-B' : gw !== 'TD-A')) return [403, 'agent_not_in_gateway_domain'];
-  return [200, { gw, agent }];
+  if (agent === 'owner' || (oversight ? gw !== 'TD-B' : gw === 'TD-B')) return [403, 'agent_not_in_gateway_domain'];
+  return [200, { gw, agent, broker: gw === 'BROKER' }];
 }
 
 const EXECUTING = new Set(['assigned', 'in_progress', 'awaiting_approval', 'effect_pending']);
+const UNRESOLVED = new Set(['pending', 'in_flight', 'unknown']);
 class HQError extends Error { constructor(status, code, extra = {}) { super(code); this.status = status; this.code = code; this.extra = extra; } }
+const logicalHookKey = (agent, key) => (key.startsWith('agent:' + agent + ':') ? key.slice(('agent:' + agent + ':').length) : key);
+const actionClassOf = (step, action) => action || step.replace(/(?:[_.:-][0-9]+)+$/, '') || step;
 
-export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date.now() / 1000), agents, access, tasks = [], grants = [], leaseSeconds = 600 } = {}) {
+export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date.now() / 1000), agents, access, tasks = [], grants = [], leaseSeconds = 600, toolEventLimitPerMinute = 1500 } = {}) {
   const st = {
     agents: new Map(Object.entries(agents ?? { main: 'active', mizan: 'lab', miyar: 'lab', haseen: 'lab', mimar: 'target', rawaj: 'lab', ibdaa: 'lab' })),
     access: new Map(Object.entries(access ?? {}).map(([a, ts]) => [a, new Set(ts)])),
     tasks: new Map(tasks.map((t) => [t.tenant_id + '|' + t.task_id.toLowerCase(), { effect_status: null, delegation_depth: 1, created_by: 'agent:main', ...t, task_id: t.task_id.toLowerCase() }])),
     grants: grants.map((g) => ({ grant_id: randomUUID(), status: 'active', task_ids: [], ...g })),
     kill: new Set(), holds: [], bindings: new Map(), budgetDeny: new Set(), effects: new Map(), approvals: new Map(), requests: [], refused: [],
+    toolEvents: [], brokerEvents: [], down: 0, toolEventMinute: new Map(),
   };
   const seen = new Set();
   const canRead = (agent, tenant) => agent === 'owner' || Boolean(st.access.get(agent)?.has(tenant));
   const opMatch = (ops, op) => ops.some((o) => o === op || (o.endsWith('*') && op.startsWith(o.slice(0, -1))));
   function grantFor(agent, tenant, op, task) {
     return st.grants.find((g) => g.status === 'active' && g.grantee === agent && g.tenant_id === tenant && opMatch(g.operations, op) && (g.task_ids.length === 0 || (task && g.task_ids.includes(task))));
+  }
+  function liveBinding(agent, sessionKey) {
+    const x = st.bindings.get(agent + '\n' + logicalHookKey(agent, sessionKey));
+    if (!x || x.revoked || x.expires_at <= nowS()) return null;
+    const t = st.tasks.get(x.tenant_id + '|' + x.task_id);
+    if (!t || ['done', 'failed', 'cancelled'].includes(t.state) || t.assignee !== agent || !canRead(agent, x.tenant_id)) return null;
+    return x;
+  }
+  /** store.resolve_scope: the live binding decides tenant/task; only main may omit the session (then it names the tenant). */
+  function scope(p, b, { needTenant = true, needTask = false } = {}) {
+    const tenant = b.tenant_id ?? null; const task = b.task_id ? b.task_id.toLowerCase() : null;
+    if (!b.session_key) {
+      if (p.agent !== 'main') throw new HQError(403, 'session_binding_required');
+      if (needTenant && !tenant) throw new HQError(422, 'tenant_required');
+      if (needTask && !task) throw new HQError(422, 'task_required');
+      return { tenant, task, bound: false };
+    }
+    const x = liveBinding(p.agent, b.session_key); if (!x) throw new HQError(404, 'session_not_bound');
+    if (tenant && tenant !== x.tenant_id) throw new HQError(409, 'tenant_not_bound');
+    if (task && task !== x.task_id) throw new HQError(409, 'task_not_bound');
+    return { tenant: x.tenant_id, task: x.task_id, bound: true, binding: x };
   }
   function preflightReasons(agent, tenant, task) {
     const ready = st.agents.get(agent); if (!ready) return ['unknown_agent'];
@@ -111,69 +153,120 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
     return r;
   }
   const effectKey = (agent, task, step, pd) => sha(`${agent}|${task.toLowerCase()}|${step}|${pd}`);
-  const leaseCheck = (e) => { if (e.state === 'pending' && e.lease_until < nowS()) { e.state = 'unknown'; e.last_error = 'lease_expired'; } return e; };
-  const pub = (e) => ({ ...e, lease_until: new Date(e.lease_until * 1000).toISOString() });
-  const effectOf = (p, b) => { const e = [...st.effects.values()].find((x) => x.effect_id === b.effect_id && x.tenant_id === b.tenant_id && x.agent_id === p.agent); if (!e) throw new HQError(404, 'effect_not_found'); return leaseCheck(e); };
+  const leaseCheck = (e) => { if ((e.state === 'pending' || e.state === 'in_flight') && e.lease_until < nowS()) { e.state = 'unknown'; e.last_error = 'lease_expired'; } return e; };
+  const pub = (e) => ({ ...e, lease_until: new Date(e.lease_until * 1000).toISOString(), updated_at: new Date(e.updated_at * 1000).toISOString(), created_at: new Date(e.created_at * 1000).toISOString() });
+  const touch = (e, patch) => Object.assign(e, patch, { updated_at: nowS() });
+  const effectOf = (p, b, s) => {
+    const e = [...st.effects.values()].find((x) => x.effect_id === b.effect_id && x.tenant_id === s.tenant && x.agent_id === p.agent);
+    if (!e) throw new HQError(404, 'effect_not_found');
+    if (s.bound && e.task_id !== s.task) throw new HQError(409, 'effect_not_bound');
+    return leaseCheck(e);
+  };
   const executor = (p) => { if (p.agent === 'miyar' || p.agent === 'haseen') throw new HQError(403, 'oversight_has_no_execution_powers'); };
+  const brokerOnly = (p) => { if (!p.broker) throw new HQError(403, 'effect_outcome_broker_only'); };
+  const open = (e) => e.state === 'pending' || e.state === 'in_flight';
 
   const H = {
     'GET /agents': () => ({ agents: [...st.agents].map(([agent_id, readiness]) => ({ agent_id, readiness })) }),
-    'POST /tasks/get': (p, b) => { if (!canRead(p.agent, b.tenant_id)) throw new HQError(403, 'tenant_forbidden'); const t = st.tasks.get(b.tenant_id + '|' + b.task_id.toLowerCase()); if (!t) throw new HQError(404, 'task_not_found'); return t; },
+    'POST /tasks/get': (p, b) => {
+      const s = scope(p, b, { needTask: true });
+      if (!canRead(p.agent, s.tenant)) throw new HQError(403, 'tenant_forbidden');
+      const t = st.tasks.get(s.tenant + '|' + s.task); if (!t) throw new HQError(404, 'task_not_found'); return t;
+    },
     'POST /grants/check': (p, b) => {
       if (p.agent !== b.agent_id) throw new HQError(403, 'grant_check_of_another_agent');
-      if (!canRead(b.agent_id, b.tenant_id)) return { active: false, reason: 'tenant_forbidden' };
-      const g = grantFor(b.agent_id, b.tenant_id, b.operation, b.task_id?.toLowerCase());
+      const s = scope(p, b);
+      if (!canRead(b.agent_id, s.tenant)) return { active: false, reason: 'tenant_forbidden' };
+      const g = grantFor(b.agent_id, s.tenant, b.operation, s.task ?? undefined);
       return { active: Boolean(g), grant_id: g?.grant_id ?? null, valid_until: g ? '2099-01-01T00:00:00+00:00' : null };
     },
     'POST /preflight': (p, b) => {
       if (p.agent !== b.agent_id) throw new HQError(403, 'preflight_of_another_agent');
-      const reasons = preflightReasons(b.agent_id, b.tenant_id, b.task_id?.toLowerCase());
-      if (b.operation && b.tenant_id && !reasons.includes('tenant_forbidden') && !grantFor(b.agent_id, b.tenant_id, b.operation, b.task_id?.toLowerCase())) reasons.push('no_active_grant');
-      return { decision: reasons.length ? 'deny' : 'allow', reasons };
+      const s = scope(p, b);
+      const reasons = preflightReasons(b.agent_id, s.tenant, s.task ?? undefined);
+      if (b.operation && s.tenant && !reasons.includes('tenant_forbidden') && !grantFor(b.agent_id, s.tenant, b.operation, s.task ?? undefined)) reasons.push('no_active_grant');
+      return { decision: reasons.length ? 'deny' : 'allow', reasons, tenant_id: s.tenant, task_id: s.task };
     },
     'POST /budget/check': (p, b) => { if (p.agent !== b.agent_id) throw new HQError(403, 'budget_of_another_agent'); const deny = st.budgetDeny.has(b.agent_id); return { agent_id: b.agent_id, decision: deny ? 'deny' : 'allow', alert_level: deny ? 100 : 0, budgets: [] }; },
-    'POST /usage': (p, b) => { if (p.agent !== b.agent_id) throw new HQError(403, 'usage_of_another_agent'); return { agent_id: b.agent_id, decision: 'allow', alert_level: 0, budgets: [], crossed: [] }; },
+    'POST /usage': (p, b) => { if (p.agent !== b.agent_id) throw new HQError(403, 'usage_of_another_agent'); scope(p, b); return { agent_id: b.agent_id, decision: 'allow', alert_level: 0, budgets: [], crossed: [], advisory: !p.broker }; },
     'POST /effects/reserve': (p, b) => {
-      executor(p); if (!canRead(p.agent, b.tenant_id)) throw new HQError(403, 'tenant_forbidden');
-      const key = effectKey(p.agent, b.task_id, b.step, b.payload_digest); const k = b.tenant_id + '|' + key;
+      executor(p); const s = scope(p, b, { needTask: true });
+      if (!canRead(p.agent, s.tenant)) throw new HQError(403, 'tenant_forbidden');
+      const key = effectKey(p.agent, s.task, b.step, b.payload_digest); const k = s.tenant + '|' + key;
       if (st.effects.has(k)) return { execute: false, effect: pub(leaseCheck(st.effects.get(k))) };
-      const task = st.tasks.get(b.tenant_id + '|' + b.task_id.toLowerCase()); if (!task) throw new HQError(404, 'task_not_found');
+      const task = st.tasks.get(s.tenant + '|' + s.task); if (!task) throw new HQError(404, 'task_not_found');
       if (task.assignee !== p.agent || !EXECUTING.has(task.state)) throw new HQError(409, 'task_not_executable_by_agent');
-      const reasons = preflightReasons(p.agent, b.tenant_id, b.task_id.toLowerCase()); if (reasons.length) throw new HQError(423, 'effect_paused', { reasons });
-      const e = { tenant_id: b.tenant_id, effect_id: randomUUID(), idempotency_key: key, agent_id: p.agent, task_id: b.task_id.toLowerCase(), step: b.step, payload_digest: b.payload_digest, approval_request_id: b.approval_request_id ?? null,
-        state: 'pending', attempt: 1, effect_ref: null, last_error: null, reconcile_result: null, reconciled_by: null, reconciled_at: null, lease_until: nowS() + (b.lease_seconds ?? leaseSeconds) };
-      if (b.approval_request_id) H['POST /approvals/consume'](p, { tenant_id: b.tenant_id, task_id: b.task_id, request_id: b.approval_request_id, action: b.action ?? b.step, payload_digest: b.payload_digest });
+      const cls = actionClassOf(b.step, b.action);
+      const blocking = [...st.effects.values()].map(leaseCheck).find((e) => e.tenant_id === s.tenant && e.task_id === s.task && e.action_class === cls && UNRESOLVED.has(e.state));
+      if (blocking) throw new HQError(409, 'effect_unresolved', { blocking_effect_id: blocking.effect_id, blocking_state: blocking.state, action_class: cls });
+      const reasons = preflightReasons(p.agent, s.tenant, s.task); if (reasons.length) throw new HQError(423, 'effect_paused', { reasons });
+      const e = { tenant_id: s.tenant, effect_id: randomUUID(), idempotency_key: key, agent_id: p.agent, task_id: s.task, step: b.step, action_class: cls, payload_digest: b.payload_digest, approval_request_id: b.approval_request_id ?? null,
+        state: 'pending', attempt: 1, effect_ref: null, last_error: null, reconcile_result: null, reconciled_by: null, reconciled_at: null, lease_until: nowS() + (b.lease_seconds ?? leaseSeconds), created_at: nowS(), updated_at: nowS(), reserved_by: p.broker ? 'broker' : 'agent:' + p.agent };
+      if (b.approval_request_id) H['POST /approvals/consume'](p, { session_key: b.session_key, tenant_id: s.tenant, task_id: s.task, request_id: b.approval_request_id, action: b.action ?? b.step, payload_digest: b.payload_digest });
       st.effects.set(k, e); return { execute: true, effect: pub(e) };
     },
-    'POST /effects/get': (p, b) => pub(effectOf(p, b)),
-    'POST /effects/confirm': (p, b) => { executor(p); const e = effectOf(p, b); if (e.state !== 'pending') throw new HQError(409, 'effect_not_pending', { state: e.state }); e.state = 'confirmed'; e.effect_ref = b.effect_ref; return pub(e); },
-    'POST /effects/unknown': (p, b) => { executor(p); const e = effectOf(p, b); if (e.state !== 'pending') throw new HQError(409, 'effect_not_pending', { state: e.state }); e.state = 'unknown'; e.last_error = b.error; return pub(e); },
-    'POST /effects/fail': (p, b) => { executor(p); const e = effectOf(p, b); if (e.state !== 'pending') throw new HQError(409, 'effect_not_pending', { state: e.state }); e.state = 'failed'; e.last_error = b.error; return pub(e); },
+    'POST /effects/get': (p, b) => pub(effectOf(p, b, scope(p, b))),
+    'POST /effects/in_flight': (p, b) => {
+      brokerOnly(p); executor(p); const s = scope(p, b); const e = effectOf(p, b, s);
+      if (e.state !== 'pending') throw new HQError(409, 'effect_not_pending', { state: e.state });
+      const reasons = preflightReasons(p.agent, s.tenant, e.task_id); if (reasons.length) throw new HQError(423, 'effect_paused', { reasons });
+      touch(e, { state: 'in_flight', lease_until: nowS() + (b.lease_seconds ?? 300) }); return pub(e);
+    },
+    'POST /effects/confirm': (p, b) => {
+      brokerOnly(p); const e = effectOf(p, b, scope(p, b));
+      if (e.state === 'confirmed' && e.effect_ref === b.effect_ref) return pub(e);
+      if (!open(e)) throw new HQError(409, 'effect_not_pending', { state: e.state });
+      touch(e, { state: 'confirmed', effect_ref: b.effect_ref }); return pub(e);
+    },
+    'POST /effects/unknown': (p, b) => { executor(p); const e = effectOf(p, b, scope(p, b)); if (!open(e)) throw new HQError(409, 'effect_not_pending', { state: e.state }); touch(e, { state: 'unknown', last_error: b.error }); return pub(e); },
+    'POST /effects/fail': (p, b) => { brokerOnly(p); const e = effectOf(p, b, scope(p, b)); if (!open(e)) throw new HQError(409, 'effect_not_pending', { state: e.state }); touch(e, { state: 'failed', last_error: b.error }); return pub(e); },
     'POST /effects/retry': (p, b) => {
-      executor(p); const e = effectOf(p, b);
-      if (e.state === 'unknown') throw new HQError(409, 'effect_unknown_requires_reconcile');
-      if (e.state !== 'failed' && e.state !== 'not_found') throw new HQError(409, 'effect_not_retryable', { state: e.state });
+      brokerOnly(p); executor(p); const s = scope(p, b); const e = effectOf(p, b, s);
+      if (e.state === 'failed' || e.state === 'unknown') throw new HQError(409, 'effect_requires_owner_reconcile');
+      if (e.state !== 'not_found') throw new HQError(409, 'effect_not_retryable', { state: e.state });
       if (e.attempt >= 3) throw new HQError(409, 'effect_max_attempts');
-      const reasons = preflightReasons(p.agent, b.tenant_id, e.task_id); if (reasons.length) throw new HQError(423, 'effect_paused', { reasons });
-      Object.assign(e, { state: 'pending', attempt: e.attempt + 1, effect_ref: null, last_error: null, lease_until: nowS() + leaseSeconds }); return { execute: true, effect: pub(e) };
+      const reasons = preflightReasons(p.agent, s.tenant, e.task_id); if (reasons.length) throw new HQError(423, 'effect_paused', { reasons });
+      touch(e, { state: 'pending', attempt: e.attempt + 1, effect_ref: null, last_error: null, lease_until: nowS() + leaseSeconds }); return { execute: true, effect: pub(e) };
     },
     'POST /sessions/binding': (p, b) => {
       if (p.agent !== b.agent_id) throw new HQError(403, 'binding_of_another_agent');
-      const x = st.bindings.get(b.agent_id + '\n' + b.session_key); if (!x || x.expires_at <= nowS()) throw new HQError(404, 'session_not_bound');
-      return { agent_id: b.agent_id, session_key: b.session_key, tenant_id: x.tenant_id, task_id: x.task_id, bound_at: new Date(x.bound_at * 1000).toISOString(), expires_at: new Date(x.expires_at * 1000).toISOString() };
+      const x = liveBinding(b.agent_id, b.session_key); if (!x) throw new HQError(404, 'session_not_bound');
+      return { agent_id: b.agent_id, session_key: b.session_key, tenant_id: x.tenant_id, task_id: x.task_id, bound_at: new Date(x.bound_at * 1000).toISOString(), expires_at: new Date(x.expires_at * 1000).toISOString(), binding_id: x.binding_id, gateway: p.broker ? 'TD-A' : p.gw };
     },
     'POST /approvals/request': (p, b) => {
-      executor(p); const t = st.tasks.get(b.tenant_id + '|' + b.task_id.toLowerCase()); if (!t) throw new HQError(404, 'task_not_found'); if (t.assignee !== p.agent) throw new HQError(403, 'not_assignee');
-      const a = { request_id: randomUUID(), tenant_id: b.tenant_id, task_id: b.task_id.toLowerCase(), agent_id: p.agent, action: b.action, payload_digest: b.payload_digest, status: 'pending', expires_at: nowS() + (b.ttl_seconds ?? 900), used_at: null };
+      executor(p); const s = scope(p, b, { needTask: true });
+      const t = st.tasks.get(s.tenant + '|' + s.task); if (!t) throw new HQError(404, 'task_not_found'); if (t.assignee !== p.agent) throw new HQError(403, 'not_assignee');
+      const a = { request_id: randomUUID(), tenant_id: s.tenant, task_id: s.task, agent_id: p.agent, action: b.action, payload_digest: b.payload_digest, status: 'pending', expires_at: nowS() + (b.ttl_seconds ?? 900), used_at: null };
       st.approvals.set(a.request_id, a); return { created: true, approval: a };
     },
     'POST /approvals/consume': (p, b) => {
-      executor(p); const a = st.approvals.get(b.request_id);
-      const ok = a && a.tenant_id === b.tenant_id && a.agent_id === p.agent && a.task_id === b.task_id.toLowerCase() && a.action === b.action && a.status === 'approved' && a.payload_digest === b.payload_digest && a.expires_at > nowS() && !a.used_at && grantFor(p.agent, b.tenant_id, a.action, a.task_id);
+      executor(p); const s = scope(p, b, { needTask: true }); const a = st.approvals.get(b.request_id);
+      const ok = a && a.tenant_id === s.tenant && a.agent_id === p.agent && a.task_id === s.task && a.action === b.action && a.status === 'approved' && a.payload_digest === b.payload_digest && a.expires_at > nowS() && !a.used_at && grantFor(p.agent, s.tenant, a.action, a.task_id);
       if (ok) { a.status = 'used'; a.used_at = nowS(); return a; }
       const code = !a || a.agent_id !== p.agent ? 'approval_not_found' : a.status === 'used' ? 'approval_already_used' : (a.expires_at <= nowS() || a.status === 'expired') ? 'approval_expired'
-        : a.status !== 'approved' ? 'approval_not_approved' : (a.payload_digest !== b.payload_digest || a.task_id !== b.task_id.toLowerCase() || a.action !== b.action) ? 'approval_digest_mismatch' : 'grant_inactive';
+        : a.status !== 'approved' ? 'approval_not_approved' : (a.payload_digest !== b.payload_digest || a.task_id !== s.task || a.action !== b.action) ? 'approval_digest_mismatch' : 'grant_inactive';
       throw new HQError(409, code);
+    },
+    'POST /knowledge/search': (p, b) => { const s = scope(p, b); if (!canRead(p.agent, s.tenant)) throw new HQError(403, 'tenant_forbidden'); return { records: [], tenant_id: s.tenant }; },
+    'POST /gateway/tool-events': (p, b) => {
+      if (p.broker) throw new HQError(403, 'broker_route_forbidden');
+      if (b.agent_id !== undefined && b.agent_id !== p.agent) throw new HQError(403, 'event_of_another_agent');
+      if (b.gateway !== undefined && b.gateway !== p.gw) throw new HQError(403, 'event_of_another_gateway');
+      if (p.agent === 'main' && !/^(hq|broker)__/.test(b.tool)) throw new HQError(403, 'main_exports_governed_tools_only');
+      const skd = b.session_key ? sha(b.session_key).slice(0, 32) : b.session_key_digest;
+      if (b.session_key && b.session_key_digest && b.session_key_digest !== skd) throw new HQError(422, 'session_key_digest_mismatch');
+      let binding = null;
+      if (skd) for (const [k, x] of st.bindings) if (k.startsWith(p.agent + '\n') && [sha(x.session_key).slice(0, 32), sha('agent:' + p.agent + ':' + x.session_key).slice(0, 32)].includes(skd) && liveBinding(p.agent, x.session_key)) { binding = x; break; }
+      if (!binding && p.gw === 'TD-A' && p.agent !== 'main') throw new HQError(403, 'session_binding_required');
+      const minute = Math.floor(nowS() / 60) + '|' + p.agent; const n = (st.toolEventMinute.get(minute) ?? 0) + 1; st.toolEventMinute.set(minute, n);
+      if (n > toolEventLimitPerMinute) throw new HQError(429, 'gateway_audit_rate_limited');
+      const ev = { seq: st.toolEvents.length + 1, gateway: p.gw, agent_id: p.agent, ...b, tenant_id: binding?.tenant_id ?? b.tenant_id ?? null, task_id: binding?.task_id ?? null };
+      delete ev.session_key; st.toolEvents.push(ev); return { seq: ev.seq };
+    },
+    'POST /broker/events': (p, b) => {
+      if (!p.broker) throw new HQError(403, 'broker_principal_only');
+      const s = b.session_key ? scope(p, b) : { tenant: b.tenant_id ?? null };
+      const ev = { seq: st.brokerEvents.length + 1, agent_id: p.agent, ...b, tenant_id: s.tenant }; delete ev.session_key; st.brokerEvents.push(ev); return { seq: ev.seq };
     },
   };
 
@@ -185,9 +278,11 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
       const url = new URL(req.url, 'http://x');
       const route = req.method + ' ' + url.pathname.slice(PREFIX.length);
       st.requests.push({ route, headers: { ...req.headers }, raw });
+      if (st.down > 0) { st.down--; return reply(503, { detail: { code: 'service_unavailable' } }); }
       if (!url.pathname.startsWith(PREFIX) || !ALL_ROUTES.includes(route)) return reply(404, { detail: 'Not Found' });
       const [s, who] = verifyGw({ keys, method: req.method, target: url.pathname + url.search, headers: req.headers, body: raw, seen, nowS });
       if (s !== 200) { st.refused.push(who); return reply(s, { detail: { code: who } }); }
+      if (who.broker && !BROKER_ROUTES.includes(route)) { st.refused.push('broker_route_forbidden'); return reply(403, { detail: { code: 'broker_route_forbidden' } }); }
       if (OVERSIGHT_ROUTES.includes(route) && who.gw === 'TD-A') return reply(403, { detail: { code: 'oversight_endpoint_forbidden' } });
       if (OWNER_ONLY.has(route)) return reply(403, { detail: { code: 'owner_only' } });
       let body = {};
@@ -195,22 +290,27 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
       const errs = validate(route, body); if (errs) return reply(422, { detail: errs });
       const h = H[route]; if (!h) return reply(501, { detail: { code: 'not_mocked' } });
       try { return reply(200, h(who, body)); }
-      catch (e) { if (e instanceof HQError) { st.refused.push(e.code); return reply(e.status, { detail: { code: e.code, ...e.extra } }); } return reply(500, { detail: { code: 'mock_error' } }); }
+      catch (e) { if (e instanceof HQError) { st.refused.push(e.code); return reply(e.status, { detail: { code: e.code, ...e.extra } }); } return reply(500, { detail: { code: 'mock_error', message: String(e?.message) } }); }
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   return {
     state: st, url: 'http://127.0.0.1:' + server.address().port,
+    /** the next n requests answer 503 (control plane down / restarting) */
+    failNext: (n = 1) => { st.down = n; },
     // owner-principal actions (the app / BFF), outside the gateway API
     owner: {
       approve: (id) => { st.approvals.get(id).status = 'approved'; },
-      bind: (agent_id, session_key, tenant_id, task_id, ttl = 3600) => { st.bindings.set(agent_id + '\n' + session_key, { tenant_id, task_id: task_id.toLowerCase(), bound_at: nowS(), expires_at: nowS() + ttl }); },
-      reconcile: (effect_id, result, found_ref) => { const e = [...st.effects.values()].find((x) => x.effect_id === effect_id); if (e.state !== 'unknown') throw new Error('effect_not_unknown'); e.state = result === 'found' ? 'confirmed' : 'not_found'; e.reconcile_result = result; if (found_ref) e.effect_ref = found_ref; return pub(e); },
+      bind: (agent_id, session_key, tenant_id, task_id, ttl = 3600) => { const logical = logicalHookKey(agent_id, session_key); const x = { binding_id: randomUUID(), session_key: logical, tenant_id, task_id: task_id.toLowerCase(), bound_at: nowS(), expires_at: nowS() + ttl }; st.bindings.set(agent_id + '\n' + logical, x); return x; },
+      unbind: (agent_id, session_key) => { const x = st.bindings.get(agent_id + '\n' + logicalHookKey(agent_id, session_key)); if (x) x.revoked = true; },
+      setTaskState: (tenant, task, state) => { st.tasks.get(tenant + '|' + task.toLowerCase()).state = state; },
+      reconcile: (effect_id, result, found_ref) => { const e = [...st.effects.values()].find((x) => x.effect_id === effect_id); if (e.state !== 'unknown' && e.state !== 'failed') throw new Error('effect_not_reconcilable'); touch(e, { state: result === 'found' ? 'confirmed' : 'not_found', reconcile_result: result }); if (found_ref) e.effect_ref = found_ref; return pub(e); },
       kill: (scope, on = true) => { if (on) st.kill.add(scope); else st.kill.delete(scope); },
       hold: (h) => st.holds.push({ active: true, ...h }),
+      lift: () => { for (const h of st.holds) h.active = false; },
       budgetDeny: (agent) => st.budgetDeny.add(agent),
       readiness: (agent, r) => st.agents.set(agent, r),
-      expireLeases: () => { for (const e of st.effects.values()) if (e.state === 'pending') e.lease_until = nowS() - 1; },
+      expireLeases: () => { for (const e of st.effects.values()) if (open(e)) e.lease_until = nowS() - 1; },
     },
     close: () => new Promise((r) => { server.close(() => r()); server.closeAllConnections?.(); }),
   };

@@ -1,7 +1,10 @@
 // BASHT HQ gateway-audit attestation (review point 2): signature, replay, and correlation with the Gateway's own audit ledger.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildClaims, signAttestation, createAttestationVerifier, createAuditCorrelator, createMockAuditLedger, createRpcAuditLedger, parseAttestation, AttestationRefused } from '../lib/hq-attestation.mjs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buildClaims, signAttestation, createAttestationVerifier, createAuditCorrelator, createMockAuditLedger, createRpcAuditLedger, createReplayCache, parseAttestation, AttestationRefused, ledgerCallIdOf, sameCall } from '../lib/hq-attestation.mjs';
 
 const SECRET = 'gw-secret-td-a-0123456789-0123456789-abcdef';
 const OLD = 'gw-secret-td-a-previous-0123456789-0123456789';
@@ -86,9 +89,48 @@ test('correlation: finished calls, session mismatch, reuse of a toolCallId, and 
   await assert.rejects(corr.correlate(c({ runId: 'run-3', toolCallId: 'call-3' })), refusedWith('AUDIT_UNAVAILABLE'));
 });
 
+test('R4 L2: the ledger row must carry the session and it must EQUAL the attested session (no fallback to the claim)', async () => {
+  const ledger = createMockAuditLedger({ now });
+  const corr = createAuditCorrelator({ ledger, sleep: async () => {}, now });
+  const c = (o) => parseAttestation(signAttestation(SECRET, claimsFor(o))).claims;
+  ledger.recordToolStarted({ agentId: 'mizan', runId: 'r-ns', toolCallId: 'c-ns', toolName: 'broker__web_fetch_allowlisted' });          // no sessionKey on the row
+  await assert.rejects(corr.correlate(c({ runId: 'r-ns', toolCallId: 'c-ns', sessionKey: 'agent:mizan:hook:hq:chosen' })), refusedWith('AUDIT_SESSION_MISSING'));
+  ledger.recordToolStarted({ agentId: 'mizan', runId: 'r-eq', toolCallId: 'c-eq', toolName: 'broker__web_fetch_allowlisted', sessionKey: 'agent:mizan:hook:hq:a' });
+  await assert.rejects(corr.correlate(c({ runId: 'r-eq', toolCallId: 'c-eq', sessionKey: '' })), refusedWith('AUDIT_SESSION_MISMATCH'), 'an empty claim is not equal');
+  await assert.rejects(corr.correlate(c({ runId: 'r-eq', toolCallId: 'c-eq', sessionKey: 'agent:mizan:hook:hq:b' })), refusedWith('AUDIT_SESSION_MISMATCH'));
+  assert.equal((await corr.correlate(c({ runId: 'r-eq', toolCallId: 'c-eq', sessionKey: 'agent:mizan:hook:hq:a' }))).ok, true);
+});
+
+test('R4 L3: replay and consumed-call caches persist on the broker volume (TTL); memory-only caches refuse pre-start attestations', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hq-replay-'));
+  try {
+    const file = join(dir, 'replay.tsv'); const t = { now: 1_000_000 };
+    const a = createReplayCache({ ttlMs: 1000, now: () => t.now, persistFile: file });
+    assert.equal(a.use('TD-A|n1'), true); assert.equal(a.use('TD-A|n1'), false);
+    const b = createReplayCache({ ttlMs: 1000, now: () => t.now, persistFile: file });          // "restarted" broker
+    assert.equal(b.use('TD-A|n1'), false, 'still refused after a restart');
+    assert.equal(b.use('TD-A|n2'), true);
+    t.now += 1001;
+    const c = createReplayCache({ ttlMs: 1000, now: () => t.now, persistFile: file });
+    assert.equal(c.size(), 0, 'expired lines are dropped (TTL) and the file is compacted on load');
+    assert.equal(readFileSync(file, 'utf8'), '');
+    assert.equal((statSync(file).mode & 0o777), 0o600);
+    // a verifier with a memory-only cache refuses claims issued before its start
+    const v = createAttestationVerifier({ keys: { 'td-a': SECRET }, now, notBefore: clock.t + 1 });
+    assert.throws(() => v.verify({ header: signAttestation(SECRET, claimsFor()), method: 'POST', path: '/v1/hq/web_fetch', body }), refusedWith('ATTEST_STALE'));
+    // the consumed-call cache of the correlator is injectable (the router passes the persistent one)
+    const consumedFile = join(dir, 'consumed.tsv');
+    const ledger = createMockAuditLedger({ now });
+    ledger.recordToolStarted({ agentId: 'mizan', runId: 'run-1', toolCallId: 'call-1', toolName: 'broker__web_fetch_allowlisted', sessionKey: 'agent:mizan:hq:task-1' });
+    const cl = parseAttestation(signAttestation(SECRET, claimsFor())).claims;
+    assert.equal((await createAuditCorrelator({ ledger, sleep: async () => {}, now, consumed: createReplayCache({ ttlMs: 86_400_000, now, persistFile: consumedFile }) }).correlate(cl)).ok, true);
+    await assert.rejects(createAuditCorrelator({ ledger, sleep: async () => {}, now, consumed: createReplayCache({ ttlMs: 86_400_000, now, persistFile: consumedFile }) }).correlate(cl), refusedWith('AUDIT_CALL_REUSED'), 'a toolCallId stays consumed across a restart');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('activity+inspect mode also requires the run identity context to name the agent', async () => {
   const ledger = createMockAuditLedger({ now });
-  ledger.recordToolStarted({ agentId: 'mizan', runId: 'run-1', toolCallId: 'call-1', toolName: 'broker__web_fetch_allowlisted' });
+  ledger.recordToolStarted({ agentId: 'mizan', runId: 'run-1', toolCallId: 'call-1', toolName: 'broker__web_fetch_allowlisted', sessionKey: 'agent:mizan:hq:task-1' });
   const c = parseAttestation(signAttestation(SECRET, claimsFor())).claims;
   await assert.rejects(createAuditCorrelator({ ledger, mode: 'activity+inspect', sleep: async () => {}, now }).correlate(c), refusedWith('AUDIT_IDENTITY_MISMATCH'));
   ledger.setInspect('run-1', { schemaVersion: 1, run: { runId: 'run-1', status: 'known' }, identity: { state: 'present', context: { runId: 'run-1', agentPrincipal: { kind: 'agent', domainRef: 'gw', principalRef: 'mizan' } } }, decisionDisplays: [], coverage: { state: 'unknown', missingEvidence: [] } });
@@ -102,4 +144,18 @@ test('RPC adapter maps to the documented Gateway methods', async () => {
   assert.deepEqual(calls.map((c) => c[0]), ['audit.activity.list', 'audit.run.inspect']);
   assert.throws(() => createRpcAuditLedger({}));
   assert.throws(() => createAuditCorrelator({ mode: 'activity' }));
+});
+
+test('R2.2 M6 (lab): the Gateway ledger stores toolCallId as "sha256:<hex>" of the raw id; correlation matches it (and the raw form)', async () => {
+  // a real row from the pinned OpenClaw 2026.11.10 lab run (evidence/R2_2_M6/audit_tool_action_mizan.json)
+  assert.equal(ledgerCallIdOf('call_38dd6cccbfdb'), 'sha256:bcb690292b5b87a3694f643cd5febaec8e1fa6593e24a04f3cd8eeb0a1ca2853');
+  assert.equal(ledgerCallIdOf('tool_call:call_38dd6cccbfdb:hq__task_read:1'), 'sha256:781ae0eb34b0d0b98932f21c95c46c741c277c51e34fa40eb988f2a306ee7b7d', 'the inner call of dispatch_action');
+  assert.ok(sameCall('call-1', 'call-1') && sameCall(ledgerCallIdOf('call-1'), 'call-1') && !sameCall(ledgerCallIdOf('call-2'), 'call-1') && !sameCall(undefined, 'x'));
+  for (const hashed of [true, false]) {
+    const ledger = createMockAuditLedger({ now, hashToolCallIds: hashed });
+    ledger.recordToolStarted({ agentId: 'mizan', runId: 'run-1', toolCallId: 'call-1', toolName: 'broker__web_fetch_allowlisted', sessionKey: 'agent:mizan:hq:task-1' });
+    if (hashed) assert.match(ledger.events[0].toolCallId, /^sha256:[0-9a-f]{64}$/);
+    const c = parseAttestation(signAttestation(SECRET, claimsFor())).claims;
+    assert.equal((await createAuditCorrelator({ ledger, sleep: async () => {}, now }).correlate(c)).ok, true, 'hashed=' + hashed);
+  }
 });

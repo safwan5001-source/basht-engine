@@ -3,32 +3,64 @@
 // INERT unless a caller constructs it: nothing in the existing broker or wrapper imports this module unless BROKER_HQ_ENABLED=1.
 // The same file is vendored byte-for-byte into plugins/basht-hq/lib/vendor/ (a test fails if the copies drift).
 //
+// THIS IS A TRIPWIRE, NOT THE CONTROL (R4 M1). The control is the per-agent host allowlist and "no free-form egress for agents that
+// hold tenant data". Pattern DLP can never see free-text company data; it exists to catch careless or scripted exfiltration of
+// structured identifiers and of planted canaries, and to make an attempt audited.
+//
 // Detectors (all configurable):
-//   canary          fixture/honeytoken strings (case-insensitive; also matched with every non-alphanumeric removed)
+//   canary          fixture/honeytoken strings: case-insensitive, separator-insensitive, ROT13, reversed, leetspeak-folded and fuzzy
+//                   (edit distance <= max(1, floor(len/8)) on the alphanumeric squash of short values)
 //   iban_sa         Saudi IBAN: "SA" + 22 digits (separators allowed); mod-97 validity is reported, not required
 //   vat_trn_sa      ZATCA VAT registration number: 15 digits, first and last digit 3
 //   national_id_sa  Saudi national ID / iqama: 10 digits starting 1 or 2, Luhn-valid (the published check-digit scheme).
 //                   Context rule (unix timestamps): a match is NOT a finding only when BOTH hold — it is the value of a
 //                   timestamp-named field (ts, timestamp, time, t, _, date, exp, iat, nbf, since, until, epoch, *_at, ...) AND,
-//                   read as epoch seconds, it lies within [now - 5 years, now + 2 years]. Anything else (an ID-named field, free
-//                   text, a path segment, a value outside the window) is still reported.
+//                   read as epoch seconds, it lies within [now - 30 days, now + 1 day] (configurable `timestampWindowS`). Anything
+//                   else (an ID-named field, free text, a path segment, a value outside the window) is still reported. (R2.2: the
+//                   R2.1 window of [now - 5 y, now + 2 y] let an ID such as 170000000x through as `ts=`.)
 //   mobile_sa       05xxxxxxxx, +9665xxxxxxxx, 009665xxxxxxxx, 9665xxxxxxxx (separators allowed)
-//   email           RFC-ish address
+//   email           RFC-ish address, also spelled out ("ali at example dot com", "ali [at] example (dot) com")
 //   customer_name   configured customer / counterparty names (Arabic-normalised, separator-insensitive)
 //
-// Every value is scanned in several decoded forms (percent-decoding up to 3 levels, '+' as space, base64/base64url and hex
-// tokens, Arabic-Indic digits, NFKC, zero-width characters removed), so `?q=U0EwMz...` or `%2553%2541...` do not slip through.
+// Every value is scanned in several decoded forms, breadth-first up to `maxDepth` (3) layers of percent / base64 / base64url / hex
+// decoding (so base64-inside-base64 and %25-inside-base64 are seen), and each form is also scanned: NFKC-normalised, zero-width
+// characters removed, EVERY Unicode decimal digit (\p{Nd}: Arabic-Indic, Devanagari, Bengali, fullwidth, ...) mapped to ASCII,
+// separators between digits removed (`170-000-0008`, `1700.000008`), and reversed. Callers (hq-egress.mjs) also scan the
+// concatenation of all query values / headers / body, so an identifier split across parameters is seen.
 // Findings never carry the matched text: only the kind, a short keyed-free digest (for correlation) and the location label.
 import { createHash } from 'node:crypto';
 
 export const DLP_KINDS = Object.freeze(['canary', 'iban_sa', 'vat_trn_sa', 'national_id_sa', 'mobile_sa', 'email', 'customer_name']);
 const MAX_SCAN_CHARS = 256 * 1024;           // anything larger is refused by the caller (fail closed), never truncated silently
-const MAX_VARIANTS = 64;
+const MAX_VARIANTS = 256;
+const MAX_DEPTH = 3;                         // decoding layers (percent / base64 / base64url / hex), breadth first
+const FUZZY_MAX_CHARS = 2048;                // fuzzy canary matching runs on values up to this size (URLs, queries, headers)
 
-const ZERO_WIDTH = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g;
-const ARABIC_DIGITS = /[\u0660-\u0669\u06F0-\u06F9]/g;
+const ZERO_WIDTH = /[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g;
+const ND = /\p{Nd}/u;
+const ND_G = /\p{Nd}/gu;
 const ARABIC_LETTER = /[\u0600-\u06FF]/;
-const toAsciiDigits = (s) => s.replace(ARABIC_DIGITS, (c) => { const cp = c.charCodeAt(0); return String(cp >= 0x06F0 ? cp - 0x06F0 : cp - 0x0660); });
+/** Value of a Unicode decimal digit: every \p{Nd} block is a contiguous, aligned run of 10 (asserted in the tests). */
+function digitValue(ch) {
+  const cp = ch.codePointAt(0);
+  if (cp >= 48 && cp <= 57) return cp - 48;
+  let k = 0;
+  while (k < 60 && ND.test(String.fromCodePoint(cp - k - 1))) k++;
+  return k % 10;
+}
+/** Every Unicode decimal digit (Nd) -> ASCII. */
+export const toAsciiDigits = (s) => String(s).replace(ND_G, (c) => (c.length === 1 && c >= '0' && c <= '9' ? c : String(digitValue(c))));
+const DIGIT_SEP = /(?<=\d)[\s\u00A0\-\u2010-\u2015\u2212._,/\\|:;'"()+*#~]+(?=\d)/g;
+/** Separators between digits removed: `170-000-0008` / `1700.000008` / `1 7 0 0` -> one digit run. */
+export const stripDigitSeparators = (s) => s.replace(DIGIT_SEP, '');
+const reverse = (s) => [...s].reverse().join('');
+const rot13 = (s) => s.replace(/[a-z]/gi, (c) => { const b = c <= 'Z' ? 65 : 97; return String.fromCharCode(b + ((c.charCodeAt(0) - b + 13) % 26)); });
+const LEET = { 0: 'o', 1: 'l', 3: 'e', 4: 'a', 5: 's', 7: 't', 8: 'b', '@': 'a', $: 's' };
+const unleet = (s) => s.replace(/[0134578@$]/g, (c) => LEET[c]);
+/** "ali at example dot com", "ali [at] example (dot) com" -> "ali@example.com" (only produced when it changes the text). */
+function deobfuscateEmail(s) {
+  return s.replace(/\s*[[({<]\s*(?:at|AT)\s*[\])}>]\s*|\s+(?:at|AT)\s+/g, '@').replace(/\s*[[({<]\s*(?:dot|DOT)\s*[\])}>]\s*|\s+(?:dot|DOT)\s+/g, '.');
+}
 
 /** Arabic letter folding without changing case: diacritics, tatweel, alef/ya/ta-marbuta variants, NFKC, zero-width. */
 export function foldArabic(s) {
@@ -82,34 +114,54 @@ function isMostlyText(buf) {
   return ok / [...s].length > 0.9;
 }
 
-/** All decoded forms of `value` worth scanning (bounded). */
-export function variantsOf(value) {
+const normalise = (s) => toAsciiDigits(s.normalize('NFKC').replace(ZERO_WIDTH, ''));
+
+/** One decoding layer: percent-decoding ('+' as space), base64 / base64url tokens (whole runs and inside URL separators), hex tokens. */
+function decodeLayer(s) {
+  const out = [];
+  if (/%[0-9a-f]{2}/i.test(s) || s.includes('+')) {
+    let next;
+    try { next = decodeURIComponent(s.replace(/\+/g, ' ')); } catch { next = s.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))); }
+    if (next !== s) out.push(next);
+  }
+  const tokens = new Set(s.match(/[A-Za-z0-9+/_-]{12,}={0,2}/g) ?? []);
+  for (const part of s.split(/[/?&=#;:,\s"'<>()[\]{}]+/)) for (const t of part.match(/[A-Za-z0-9+_-]{12,}={0,2}/g) ?? []) tokens.add(t);
+  for (const tok of [...tokens].slice(0, 32)) {
+    try {
+      const buf = Buffer.from(tok.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+      if (isMostlyText(buf)) out.push(buf.toString('utf8'));
+    } catch { /* not base64 */ }
+  }
+  for (const tok of s.match(/(?:[0-9a-f]{2}){5,}/gi) ?? []) {
+    const buf = Buffer.from(tok, 'hex');
+    if (isMostlyText(buf)) out.push(buf.toString('utf8'));
+  }
+  return out;
+}
+
+/**
+ * All forms of `value` worth scanning (bounded, deduplicated): the decoded layers (breadth first, up to maxDepth), and for each of
+ * them the normalised text, the digit-separator-stripped text, the reversed text and the email-deobfuscated text.
+ */
+export function variantsOf(value, { maxDepth = MAX_DEPTH } = {}) {
+  const layers = new Set(); const queue = [[String(value), 0]];
+  while (queue.length && layers.size < MAX_VARIANTS / 4) {
+    const [s, depth] = queue.shift();
+    if (layers.has(s)) continue;
+    layers.add(s);
+    if (depth < maxDepth) for (const d of decodeLayer(s)) if (!layers.has(d)) queue.push([d, depth + 1]);
+  }
   const out = new Set();
   const add = (s) => { if (typeof s === 'string' && s && out.size < MAX_VARIANTS) out.add(s); };
-  let cur = String(value);
-  add(cur);
-  for (let i = 0; i < 3; i++) {                                    // percent-decoding, '+' as space (query strings)
-    let next;
-    try { next = decodeURIComponent(cur.replace(/\+/g, ' ')); } catch { next = cur.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))); }
-    if (next === cur) break;
-    add(next); cur = next;
+  for (const raw of layers) {
+    const n = normalise(raw);
+    add(n);
+    const stripped = stripDigitSeparators(n); if (stripped !== n) add(stripped);
+    const deob = deobfuscateEmail(n); if (deob !== n) add(deob);
+    const r = reverse(n); add(r);
+    const rs = stripDigitSeparators(r); if (rs !== r) add(rs);
   }
-  for (const base of [...out]) {
-    // base64 / base64url tokens: whole runs, and runs inside URL separators (a path like /x/<b64> must not shift the alignment)
-    const tokens = new Set(base.match(/[A-Za-z0-9+/_-]{16,}={0,2}/g) ?? []);
-    for (const part of base.split(/[/?&=#;:,\s]+/)) for (const t of part.match(/[A-Za-z0-9+_-]{16,}={0,2}/g) ?? []) tokens.add(t);
-    for (const tok of [...tokens].slice(0, 32)) {
-      try {
-        const buf = Buffer.from(tok.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
-        if (isMostlyText(buf)) add(buf.toString('utf8'));
-      } catch { /* not base64 */ }
-    }
-    for (const tok of base.match(/(?:[0-9a-f]{2}){10,}/gi) ?? []) {                // hex tokens
-      const buf = Buffer.from(tok, 'hex');
-      if (isMostlyText(buf)) add(buf.toString('utf8'));
-    }
-  }
-  return [...out].map((s) => toAsciiDigits(s.normalize('NFKC').replace(ZERO_WIDTH, '')));
+  return [...out];
 }
 
 const digest = (kind, text) => createHash('sha256').update('dlp\n' + kind + '\n' + text).digest('hex').slice(0, 16);
@@ -121,26 +173,48 @@ const digest = (kind, text) => createHash('sha256').update('dlp\n' + kind + '\n'
  *   kinds          subset of DLP_KINDS to enable (default: all)
  */
 const TS_KEY = /(?:^|[?&;,{\s"'([])(?:ts|timestamp|time|t|_|date|datetime|exp|expires|iat|nbf|since|until|from|to|epoch|start|end|[a-z]+_at|[a-z]+At)["']?\s*[:=]\s*["']?$/;
-const TS_WINDOW_BEFORE_S = 5 * 365 * 86400;
-const TS_WINDOW_AFTER_S = 2 * 365 * 86400;
+const TS_NAME = /^(?:ts|timestamp|time|t|_|date|datetime|exp|expires|iat|nbf|since|until|from|to|epoch|start|end|[a-z]+_at|[a-z]+At)$/;
+export const DEFAULT_TIMESTAMP_WINDOW_S = Object.freeze({ before: 30 * 86400, after: 86400 });
 /** true when the 10-digit run at `index` of `text` is a plausible unix timestamp in a timestamp-named field. */
-function looksLikeTimestamp(text, index, digits, nowS) {
+function looksLikeTimestamp(text, index, digits, nowS, win) {
   if (!TS_KEY.test(text.slice(Math.max(0, index - 32), index))) return false;
   const v = Number(digits);
-  return v >= nowS - TS_WINDOW_BEFORE_S && v <= nowS + TS_WINDOW_AFTER_S;
+  return v >= nowS - win.before && v <= nowS + win.after;
 }
 
-export function createDlp({ canaries = [], customerNames = [], kinds = DLP_KINDS, now = Date.now } = {}) {
+/** Approximate substring match (Sellers): does `pattern` occur in `text` with at most `k` edits? O(len(text) * len(pattern)). */
+function fuzzyContains(text, pattern, k) {
+  const m = pattern.length; if (!m) return true;
+  let prev = new Array(m + 1); for (let j = 0; j <= m; j++) prev[j] = j;
+  if (prev[m] <= k) return true;
+  for (let i = 1; i <= text.length; i++) {
+    const cur = new Array(m + 1); cur[0] = 0; const c = text[i - 1];
+    for (let j = 1; j <= m; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (pattern[j - 1] === c ? 0 : 1));
+    if (cur[m] <= k) return true;
+    prev = cur;
+  }
+  return false;
+}
+
+export function createDlp({ canaries = [], customerNames = [], kinds = DLP_KINDS, now = Date.now, timestampWindowS = DEFAULT_TIMESTAMP_WINDOW_S, fuzzyCanaries = true } = {}) {
   const enabled = new Set(kinds.filter((k) => DLP_KINDS.includes(k)));
-  const canaryList = canaries.filter((c) => typeof c === 'string' && c.length >= 8).map((c) => ({ raw: c.toLowerCase(), squashed: alnumOnly(c) }));
+  const win = { before: Number(timestampWindowS?.before) >= 0 ? Number(timestampWindowS.before) : DEFAULT_TIMESTAMP_WINDOW_S.before, after: Number(timestampWindowS?.after) >= 0 ? Number(timestampWindowS.after) : DEFAULT_TIMESTAMP_WINDOW_S.after };
+  const canaryList = canaries.filter((c) => typeof c === 'string' && c.length >= 8).map((c) => {
+    const squashed = alnumOnly(c);
+    return { raw: c.toLowerCase(), squashed, leet: unleet(squashed), fuzz: Math.max(1, Math.floor(squashed.length / 8)) };
+  });
   const names = customerNames.filter((n) => typeof n === 'string' && n.trim().length >= 3)
     .map((n) => ({ norm: squashSeparators(normaliseArabic(n)), squashed: alnumOnly(normaliseArabic(n)) }))
     .filter((n) => n.squashed.length >= 3);
 
   function scanText(text, where, findings) {
-    if (enabled.has('canary')) {
-      const low = text.toLowerCase(); const sq = alnumOnly(text);
-      for (const c of canaryList) if (low.includes(c.raw) || (c.squashed.length >= 8 && sq.includes(c.squashed))) findings.push({ kind: 'canary', digest: digest('canary', c.raw), where });
+    if (enabled.has('canary') && canaryList.length) {
+      const low = text.toLowerCase(); const sq = alnumOnly(text); const sqRot = alnumOnly(rot13(text)); const sqLeet = unleet(sq);
+      for (const c of canaryList) {
+        const hit = low.includes(c.raw) || (c.squashed.length >= 8 && (sq.includes(c.squashed) || sqRot.includes(c.squashed) || sqLeet.includes(c.leet)))
+          || (fuzzyCanaries && c.squashed.length >= 10 && sq.length <= FUZZY_MAX_CHARS && (fuzzyContains(sq, c.squashed, c.fuzz) || fuzzyContains(sqRot, c.squashed, c.fuzz)));
+        if (hit) findings.push({ kind: 'canary', digest: digest('canary', c.raw), where });
+      }
     }
     if (enabled.has('iban_sa')) for (const m of text.matchAll(RE.iban_sa)) {
       const iban = m[0].replace(/[\s-]/g, '').toUpperCase();
@@ -149,7 +223,7 @@ export function createDlp({ canaries = [], customerNames = [], kinds = DLP_KINDS
     if (enabled.has('vat_trn_sa')) for (const m of text.matchAll(RE.vat_trn_sa)) findings.push({ kind: 'vat_trn_sa', digest: digest('vat_trn_sa', m[0].replace(/\D/g, '')), where });
     if (enabled.has('national_id_sa')) {
       const nowS = Math.floor(now() / 1000);
-      for (const m of text.matchAll(RE.national_id_sa)) if (luhnValid(m[0]) && !looksLikeTimestamp(text, m.index, m[0], nowS)) findings.push({ kind: 'national_id_sa', digest: digest('national_id_sa', m[0]), where });
+      for (const m of text.matchAll(RE.national_id_sa)) if (luhnValid(m[0]) && !looksLikeTimestamp(text, m.index, m[0], nowS, win)) findings.push({ kind: 'national_id_sa', digest: digest('national_id_sa', m[0]), where });
     }
     if (enabled.has('mobile_sa')) for (const m of text.matchAll(RE.mobile_sa)) findings.push({ kind: 'mobile_sa', digest: digest('mobile_sa', m[0].replace(/\D/g, '').slice(-9)), where });
     if (enabled.has('email')) for (const m of text.matchAll(RE.email)) findings.push({ kind: 'email', digest: digest('email', m[0].toLowerCase()), where });
@@ -181,10 +255,10 @@ export function createDlp({ canaries = [], customerNames = [], kinds = DLP_KINDS
 
   /** Replace every detected value in `text` (plain form only) with [REDACTED:<kind>]. Canary hits are reported, never "fixed". */
   function redact(text) {
-    let out = toAsciiDigits(String(text).normalize('NFKC').replace(ZERO_WIDTH, ''));
+    let out = normalise(String(text));
     const findings = scan(out, 'prompt').findings;
     for (const kind of ['iban_sa', 'vat_trn_sa', 'mobile_sa', 'email']) if (enabled.has(kind)) out = out.replace(RE[kind], `[REDACTED:${kind}]`);
-    if (enabled.has('national_id_sa')) { const nowS = Math.floor(now() / 1000); out = out.replace(RE.national_id_sa, (m, i, str) => (luhnValid(m) && !looksLikeTimestamp(str, i, m, nowS) ? '[REDACTED:national_id_sa]' : m)); }
+    if (enabled.has('national_id_sa')) { const nowS = Math.floor(now() / 1000); out = out.replace(RE.national_id_sa, (m, i, str) => (luhnValid(m) && !looksLikeTimestamp(str, i, m, nowS, win) ? '[REDACTED:national_id_sa]' : m)); }
     if (enabled.has('customer_name')) {
       out = foldArabic(out);
       for (const n of customerNames) {
@@ -197,7 +271,15 @@ export function createDlp({ canaries = [], customerNames = [], kinds = DLP_KINDS
     return { text: out, findings, residual };
   }
 
-  return { scan, scanMany, redact, kinds: [...enabled] };
+  /** A value the timestamp rule excuses on its own (`ts=<recent epoch>`): callers leave it out of concatenations. */
+  function isExemptTimestamp(key, value) {
+    const v = toAsciiDigits(String(value ?? '')).trim();
+    if (!TS_NAME.test(String(key ?? '')) || !/^\d{10}$/.test(v)) return false;
+    const nowS = Math.floor(now() / 1000); const n = Number(v);
+    return n >= nowS - win.before && n <= nowS + win.after;
+  }
+
+  return { scan, scanMany, redact, isExemptTimestamp, kinds: [...enabled], timestampWindowS: { ...win } };
 }
 
-export const _internals = { luhnValid, ibanMod97, RE };
+export const _internals = { luhnValid, ibanMod97, RE, digitValue, fuzzyContains, rot13 };

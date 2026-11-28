@@ -10,14 +10,16 @@ function policy(extra = {}) {
   return { p, events };
 }
 
-test('mizan/miyar may reach only the official Saudi domains (and their subdomains); everyone else nothing by default', () => {
+test('mizan/miyar may reach only the official Saudi domains (and their subdomains); rawaj/mimar/ibdaa/haseen open-with-DLP; anyone else nothing', () => {
   const { p } = policy();
   for (const d of OFFICIAL_SAUDI_DOMAINS) assert.equal(p.checkUrl('mizan', `https://${d}/ar/page`).ok, true, d);
   assert.equal(p.checkUrl('miyar', 'https://www.zatca.gov.sa/en/E-Invoicing/Pages/default.aspx').ok, true);
   for (const bad of ['https://zatca.gov.sa.evil.com/', 'https://evilzatca.gov.sa/', 'https://example.com/', 'https://pastebin.com/raw/x', 'https://webhook.site/abc'])
     assert.equal(p.checkUrl('mizan', bad).code, 'HOST_NOT_ALLOWED', bad);
-  assert.equal(p.checkUrl('rawaj', 'https://zatca.gov.sa/').code, 'HOST_NOT_ALLOWED', 'no list => deny');
-  assert.equal(p.checkUrl('main', 'https://zatca.gov.sa/').code, 'HOST_NOT_ALLOWED');
+  for (const a of ['rawaj', 'mimar', 'ibdaa', 'haseen']) { assert.equal(p.modeOf(a), 'open'); assert.equal(p.checkUrl(a, 'https://www.example.org/news').ok, true, a); }
+  assert.equal(p.modeOf('mizan'), 'allowlist');
+  assert.equal(p.checkUrl('basht-test', 'https://zatca.gov.sa/').code, 'HOST_NOT_ALLOWED', 'no list => deny');
+  assert.equal(p.checkUrl('main', 'https://zatca.gov.sa/').code, 'HOST_NOT_ALLOWED', 'main is not governed by this policy (its native egress is outside it by design)');
 });
 
 test('transport rules: https only, no credentials, no IP literals, default port, bounded length', () => {

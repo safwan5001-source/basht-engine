@@ -3,6 +3,10 @@
 // The broker decides what an agent may do from the VERIFIED identity (attestation claims), never from free text in the body.
 // Unknown agents are denied everything. `main` keeps exactly the Daftra capabilities it has today through the skill (reads and
 // operator-approved proposals) and gets nothing new: no web fetch, no GitHub, no media (C10 #3).
+// R2.2 (M2): native `web_fetch` is denied to the new agents by the plugin (it cannot re-check redirects); they fetch through
+// broker__web_fetch, whose egress mode is per agent (hq-egress.mjs): official allowlist for mizan/miyar, open-with-DLP for
+// rawaj/mimar/ibdaa/haseen. miyar/haseen are TD-B agents: the TD-A executor broker refuses them (R4 M8) and only a TD-B
+// read-only broker (BROKER_HQ_ROLE=td-b-readonly) serves them.
 export const BROKER_OPS = Object.freeze({
   web_fetch: 'read',
   daftra_get: 'read', daftra_invoice_pdf: 'read', daftra_show: 'read', daftra_status: 'read',
@@ -15,8 +19,9 @@ export const DEFAULT_AGENT_POLICY = Object.freeze({
   main: [...DAFTRA_READ, 'daftra_propose', 'daftra_propose_duplicate'],
   mizan: ['web_fetch', ...DAFTRA_READ, 'daftra_propose', 'daftra_propose_duplicate'],
   miyar: ['web_fetch', ...DAFTRA_READ],
-  haseen: [], mimar: [], rawaj: [], ibdaa: [],
+  haseen: ['web_fetch'], mimar: ['web_fetch'], rawaj: ['web_fetch'], ibdaa: ['web_fetch'],
 });
+export const WEB_FETCH_TOOLS = Object.freeze(['broker__web_fetch', 'broker__web_fetch_allowlisted']);
 
 // broker command -> (attested tool name, op)
 export const DAFTRA_CMD_TOOLS = Object.freeze({
