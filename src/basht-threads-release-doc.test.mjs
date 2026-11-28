@@ -72,9 +72,17 @@ test("NEW-3: the enable script treats the CLI's exact 'valid but unset' answer a
     return { status: r.status, out: r.stdout + r.stderr, calls };
   };
   void execFileSync;
-  const unset = runWith(`echo '${UNSET}' >&2; exit 1`);
+  // the REAL shape (integration ev4/s10-config-get-unset.txt): exit 1, the JSON error on STDOUT, nothing on stderr
+  const UNSET_JSON = JSON.stringify({ ok: false, error: { type: "cli_error", message: UNSET } }, null, 2);
+  const unset = runWith(`cat <<'JSON'\n${UNSET_JSON}\nJSON\nexit 1`);
   assert.equal(unset.status, 0, unset.out);
   assert.match(unset.calls, /config set plugins\.load\.paths \["\/app\/src\/plugins\/basht-resume-guard\.mjs"\] --strict-json/);
+  // the same message on stderr (another CLI build) also counts
+  const unsetErr = runWith(`echo '${UNSET}' >&2; exit 1`);
+  assert.equal(unsetErr.status, 0, unsetErr.out);
+  // any OTHER JSON error on stdout aborts
+  const otherJson = runWith(`echo '${JSON.stringify({ ok: false, error: { type: "cli_error", message: "Gateway config could not be read" } })}'; exit 1`);
+  assert.equal(otherJson.status, 1); assert.ok(!/config set/.test(otherJson.calls), "nothing written");
   const failing = runWith(`echo 'Error: gateway config could not be read' >&2; exit 1`);
   assert.equal(failing.status, 1); assert.match(failing.out, /config get failed: stop, nothing written/);
   assert.ok(!/config set/.test(failing.calls), "nothing written on a real failure");

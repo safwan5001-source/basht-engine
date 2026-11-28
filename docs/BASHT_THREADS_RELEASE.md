@@ -123,11 +123,16 @@ Lab evidence: P2-B4-1-LAB §3.2 candidate 3 (fresh approval prevented every dupl
 stops the script, and it refuses to guess when the current value is not a JSON array or null; check `openclaw config get --help` for the output flag of your version first):
 
 ```bash
-# `config get` of an UNSET path exits 1 with "Config path is valid but unset: plugins.load.paths. …" (OpenClaw 2026.11.10):
-# that, and only that, means "no paths yet". Any other failure stops here (never read as "no paths", which would overwrite).
+# `config get --json` of an UNSET path exits 1 and prints on STDOUT {"ok":false,"error":{"type":"cli_error","message":"Config path
+# is valid but unset: plugins.load.paths. …"}} (OpenClaw 2026.11.10): that, and only that, means "no paths yet". Any other failure
+# stops here (never read as "no paths", which would overwrite).
 err=$(mktemp)
 if cur=$(openclaw config get plugins.load.paths --json 2>"$err"); then :
-elif grep -q "Config path is valid but unset: plugins.load.paths\." "$err"; then cur=null
+elif printf '%s' "$cur" | node -e '
+let s = ""; process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+  let j; try { j = JSON.parse(s); } catch { process.exit(1); }
+  process.exit(j?.ok === false && j?.error?.type === "cli_error" && String(j.error.message ?? "").startsWith("Config path is valid but unset: plugins.load.paths.") ? 0 : 1);
+});' || grep -q "Config path is valid but unset: plugins.load.paths\." "$err"; then cur=null
 else echo "config get failed: stop, nothing written"; cat "$err"; rm -f "$err"; exit 1; fi
 rm -f "$err"
 new=$(node -e '
