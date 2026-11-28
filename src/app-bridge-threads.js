@@ -643,7 +643,11 @@ export function registerThreadRoutes(router, ctx) {
     let seg = null;
     let o;
     const liveView = live ? { status: live.status, text: live.text, finalText: live.finalText === true, startedAt: live.startedAt } : null;
-    if (!read && live && live.lastOutcome && !settled) {
+    if (settled && live.lastOutcome && TERMINAL.has(live.lastOutcome.status)) {
+      // a record settled by recovering its reply from the engine keeps the FULL decided view (truncated, incomplete,
+      // interrupted, resumed, located), not only status + text (Codex 5170072)
+      o = { ...live.lastOutcome, status: live.status, text: live.text, textPending: false };
+    } else if (!read && live && live.lastOutcome && !settled) {
       // NEW-4: between engine reads (the 1.5 s throttle) the LAST DECIDED outcome stands (interrupted, resumed, unknown…); only a
       // still-running answer follows the live stream. It never regresses to the raw live fields.
       o = live.lastOutcome.status === "running" ? { ...live.lastOutcome, text: live.text } : live.lastOutcome;

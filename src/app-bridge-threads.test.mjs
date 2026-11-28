@@ -1495,3 +1495,26 @@ test("NEW-5: POST /approvals/:id answers a thread approval as session 'app' with
     assert.equal(r0.json.approval.session, "other", "flag off: unchanged"); assert.ok(!("thread" in r0.json.approval));
   } finally { await b.close(); await off.close(); }
 });
+
+
+test("Codex 5170072: a record settled from history keeps its full view on every later poll (truncated; interrupted + resumed)", async () => {
+  const key = `agent:main:app:owner:${A}`;
+  const view = (r) => ({ status: r.json.status, text: r.json.text, truncated: r.json.truncated ?? false, interrupted: r.json.interrupted, resumed: r.json.resumed, textPending: r.json.textPending ?? false });
+  for (const [name, rows, want] of [
+    ["length", [userRow(K1, "row0001"), replyRow(K1, "row0002", "cut short", T0 + 2, { stopReason: "length" })],
+      { status: "done", text: "cut short", truncated: true, interrupted: false, resumed: null, textPending: false }],
+    ["continuation", [userRow(K1, "row0001"), replyRow(K1, "row0002", "K reply"),
+      { role: "assistant", content: [{ type: "text", text: "RESUMED" }], stopReason: "stop", timestamp: T0 + 5, __openclaw: { id: "row0005", runId: "run-c9", continuation: { source: "restart" } } }],
+      { status: "done", text: "K reply", truncated: false, interrupted: true, resumed: { runId: "run-c9", text: "RESUMED", textPending: false }, textPending: false }],
+  ]) {
+    const link = fakeLink();
+    const b = await bridge({ link });
+    try {
+      assert.equal((await send(b, A, K1)).status, 202);
+      link.history[key] = { messages: rows };
+      const seen = [];
+      for (let i = 0; i < 4; i++) seen.push(view(await b.call("GET", `/threads/${A}/runs/${K1}`))); // recovery, then 3 polls
+      assert.deepEqual(seen, Array(4).fill(want), name);
+    } finally { await b.close(); }
+  }
+});
