@@ -86,3 +86,14 @@ test("NEW-3: the enable script treats the CLI's exact 'valid but unset' answer a
 test("item 11: the release doc no longer offers injectIdempotencyKey as an option", () => {
   assert.ok(!/Optional `injectIdempotencyKey`/.test(doc));
 });
+
+test("item 11: the bridge doc's API contract: a retry after a definite refusal goes through resend or a NEW id (/send same id = 409 already_sent)", () => {
+  const bridge = fs.readFileSync(new URL("../docs/BASHT_APP_BRIDGE.md", import.meta.url), "utf8");
+  const i = bridge.indexOf("**Retrying after a definite refusal (API contract).**");
+  assert.ok(i > 0, "the contract paragraph");
+  const para = bridge.slice(i, bridge.indexOf("\n\n", i));
+  assert.match(para, /`\/send` with the same id answers `409 already_sent`/);
+  assert.match(para, /POST \/threads\/:tid\/sends\/:clientMsgId\/resend` with the same id/);
+  assert.match(para, /a NEW id/);
+  for (const c of ["not_written", "too_large", "cold", "conflict", "archived", "engine_starting"]) assert.ok(para.includes(`\`${c}\``), c);
+});
