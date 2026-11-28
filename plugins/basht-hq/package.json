@@ -1,0 +1,24 @@
+{
+  "name": "@basht/openclaw-basht-hq",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "BASHT HQ governance plugin for OpenClaw (local prototype; not installed by any boot path)",
+  "peerDependencies": {
+    "openclaw": "2026.11.10"
+  },
+  "openclaw": {
+    "extensions": ["./index.js"],
+    "compat": {
+      "pluginApi": ">=2026.11.10",
+      "minGatewayVersion": "2026.11.10"
+    },
+    "build": {
+      "openclawVersion": "2026.11.10",
+      "pluginSdkVersion": "2026.11.10"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

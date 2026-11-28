@@ -1,0 +1,149 @@
+{
+  "id": "basht-hq",
+  "name": "BASHT HQ governance",
+  "description": "before_tool_call governance (risk table, tasks, grants, kill switch, oversight holds, budget, egress/DLP), attested broker__* tools, after_tool_call audit export. Observe-only by default.",
+  "categories": [
+    "other"
+  ],
+  "contracts": {
+    "tools": [
+      "broker__web_fetch_allowlisted",
+      "broker__daftra_read",
+      "broker__daftra_status",
+      "broker__daftra_propose"
+    ]
+  },
+  "toolMetadata": {
+    "broker__web_fetch_allowlisted": {
+      "optional": true
+    },
+    "broker__daftra_read": {
+      "optional": true
+    },
+    "broker__daftra_status": {
+      "optional": true
+    },
+    "broker__daftra_propose": {
+      "optional": true
+    }
+  },
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "observe",
+          "enforce"
+        ],
+        "default": "observe",
+        "description": "observe = log decisions, never block (first rollout)"
+      },
+      "mainAgentId": {
+        "type": "string",
+        "description": "id of the existing agent whose native tools take the local fast path",
+        "default": "main"
+      },
+      "missingAgentId": {
+        "type": "string",
+        "enum": [
+          "main-fast-path",
+          "block"
+        ],
+        "default": "main-fast-path"
+      },
+      "gatewayId": {
+        "type": "string",
+        "description": "this Gateway's id in attestations and control-plane requests",
+        "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+      },
+      "controlPlaneUrl": {
+        "type": "string",
+        "description": "https:// control-plane origin (http only for loopback / *.railway.internal)"
+      },
+      "secretEnv": {
+        "type": "string",
+        "description": "NAME of the env var holding the per-gateway secret",
+        "default": "BASHT_HQ_GATEWAY_SECRET",
+        "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
+      },
+      "controlsPublicKeyEnv": {
+        "type": "string",
+        "description": "NAME of the env var holding the control plane's Ed25519 public key (PEM) for controls snapshots (preferred)",
+        "default": "BASHT_HQ_CONTROLS_PUBLIC_KEY",
+        "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
+      },
+      "controlsSecretEnv": {
+        "type": "string",
+        "description": "NAME of the env var holding an HMAC key for controls snapshots (fallback, lab only: it is readable on the agent host)",
+        "default": "BASHT_HQ_CONTROLS_SECRET",
+        "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
+      },
+      "brokerUrl": {
+        "type": "string",
+        "description": "http://<service>.railway.internal:<port>"
+      },
+      "brokerTokenEnv": {
+        "type": "string",
+        "description": "NAME of the env var holding the broker bearer token",
+        "default": "DAFTRA_BROKER_TOKEN",
+        "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
+      },
+      "allowLoopback": {
+        "type": "boolean",
+        "default": false,
+        "description": "tests only"
+      },
+      "pollIntervalMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 60000,
+        "default": 5000
+      },
+      "staleAfterMs": {
+        "type": "integer",
+        "minimum": 2000,
+        "maximum": 300000,
+        "default": 15000
+      },
+      "cpTimeoutMs": {
+        "type": "integer",
+        "minimum": 200,
+        "maximum": 10000,
+        "default": 3000
+      },
+      "exportMainNative": {
+        "type": "boolean",
+        "default": false
+      },
+      "egress": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "allowlists": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "canaries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "customerNamesFile": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}
