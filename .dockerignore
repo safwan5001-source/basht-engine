@@ -12,6 +12,8 @@ npm-debug.log*
 # tests/fixtures never ship in either image (the skill is copied from skills/basht-daftra/scripts)
 skills/**/*.test.mjs
 skills/**/*.test-helper.mjs
+# BASHT HQ broker extension: only broker/hq/lib ships (in the broker image); its tests never ship
+broker/hq/test
 # memory-flush patch: tests and the E2E rig never ship (only the patch and the read-only doctor are copied)
 patches/**/*.test.mjs
 patches/e2e

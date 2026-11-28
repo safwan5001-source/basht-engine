@@ -1,160 +1,166 @@
-// basht-hq before_tool_call policy (C7 §3.1 revised): fast path, deny by default, tasks, grants, kill switch, holds, budget,
-// staleness, observe-only.
+// basht-hq before_tool_call policy against the control-plane CONTRACT mock (real safwan-api routes, fields and status codes):
+// fast path, per-agent allowlist on every invocation path (E-07), session<->task binding incl. reads (E-16), deny by default,
+// tasks, grants, preflight (kill switch, holds, budget, readiness), egress/DLP, fail closed, observe-only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPolicy } from '../lib/policy.mjs';
 import { classify, RISK_TABLE } from '../lib/risk.mjs';
-import { createControlsCache } from '../lib/vendor/hq-controls.mjs';
+import { createPreflightCache, createBindingCache } from '../lib/vendor/hq-preflight.mjs';
+import { createControlPlaneClient } from '../lib/vendor/hq-cp-client.mjs';
 import { createEgressPolicy } from '../lib/vendor/hq-egress.mjs';
+import { startMockControlPlane } from '../../../broker/hq/test/mock-control-plane.mjs';
 
+const KEY = 'tda-contract-secret-0123456789-0123456789-ab';
 const CANARY = 'BASHT-CANARY-7f3a9c2e1b5d';
-function fakeCp({ tasks = {}, grants = new Set(), budgetExceeded = new Set(), down = false } = {}) {
-  const calls = [];
-  const guard = (name) => { calls.push(name); if (down) return Promise.reject(Object.assign(new Error('x'), { code: 'CP_TIMEOUT' })); return null; };
-  return {
-    calls,
-    getTask: async (id) => guard('getTask') ?? tasks[id] ?? null,
-    checkGrant: async (q) => guard('checkGrant') ?? { active: grants.has(`${q.agent_id}|${q.task_id}|${q.tool}`) },
-    getBudget: async (a) => guard('getBudget') ?? { exceeded: budgetExceeded.has(a) },
-  };
+const T1 = '6f1c2a9e-3b4d-4e5f-8a6b-7c8d9e0f1a2b';   // mizan, in_progress
+const T2 = '0b8e8c2d-1111-4222-8333-944455556666';   // rawaj
+const T3 = '3c3c3c3c-3333-4333-8333-333333333333';   // mizan, done
+const TM = '4d4d4d4d-4444-4444-8444-444444444444';   // ibdaa, assigned
+// lab allowlists (BASHT_HQ_Lab/configs/td-a.lab.json5 alsoAllow, governed part) + main
+const ALLOW = {
+  mizan: ['hq__task_read', 'hq__task_update', 'hq__task_create', 'hq__grant_request', 'hq__knowledge_search', 'hq__knowledge_propose', 'hq__artifact_put', 'hq__note_put', 'hq__compute', 'hq__escalate',
+    'broker__web_fetch_allowlisted', 'broker__daftra_read*', 'broker__daftra_report*', 'broker__daftra_invoice_pdf', 'broker__daftra_propose*', 'broker__awj_read*'],
+  rawaj: ['hq__task_read', 'hq__task_update', 'hq__note_put', 'broker__github_commit_files'],
+  ibdaa: ['hq__task_read', 'broker__media_*'],
+};
+const egress = createEgressPolicy({ dlpOptions: { canaries: [CANARY] }, allowlists: { mizan: ['zatca.gov.sa'], rawaj: ['example.org'] } });
+
+async function world({ cpUp = true, allow = ALLOW, mode = 'enforce', binding = true } = {}) {
+  const cp = await startMockControlPlane({ keys: { 'TD-A': [KEY] }, access: { mizan: ['nebras'], rawaj: ['nebras'], ibdaa: ['awj'], main: ['nebras'] },
+    agents: { main: 'active', mizan: 'lab', rawaj: 'lab', ibdaa: 'lab', mimar: 'target' },
+    tasks: [{ tenant_id: 'nebras', task_id: T1, assignee: 'mizan', state: 'in_progress' }, { tenant_id: 'nebras', task_id: T2, assignee: 'rawaj', state: 'assigned' },
+      { tenant_id: 'nebras', task_id: T3, assignee: 'mizan', state: 'done' }, { tenant_id: 'awj', task_id: TM, assignee: 'ibdaa', state: 'assigned' }],
+    grants: [{ tenant_id: 'nebras', grantee: 'mizan', operations: ['broker__daftra_propose*'], task_ids: [T1] }, { tenant_id: 'awj', grantee: 'ibdaa', operations: ['broker__media_*'], task_ids: [] }] });
+  const client = createControlPlaneClient({ baseUrl: cpUp ? cp.url : 'http://127.0.0.1:9', gateway: 'TD-A', secretEnv: 'CP_KEY', env: { CP_KEY: KEY } });
+  const preflight = createPreflightCache({ cp: client }); const bindings = createBindingCache({ cp: client });
+  const logs = [];
+  const p = createPolicy({ mode, cp: client, preflight, bindings, egress, agentAllowlists: allow, requireSessionBinding: binding, log: (l) => logs.push(l) });
+  let s = 0;
+  // a hook session the control plane woke for (agent, tenant, task); returns its session key
+  const session = (agent, tenant, task) => { const k = `agent:${agent}:hook:${++s}`; cp.owner.bind(agent, k, tenant, task); return k; };
+  return { cp, p, logs, preflight, session, stop: () => cp.close() };
 }
-function controls(snapshot = {}, { fresh = true } = {}) {
-  const clock = { t: 0 };
-  const c = createControlsCache({ requireSignature: false, staleAfterMs: 1000, now: () => clock.t });
-  if (fresh) c.applyPush({ version: 1, issued_at: '2026-11-28T00:00:00Z', kill: [], holds: [], ...snapshot });
-  return c;
-}
-const egress = createEgressPolicy({ dlpOptions: { canaries: [CANARY] }, allowlists: { mizan: ['zatca.gov.sa'], mimar: ['github.com'] } });
-const TASKS = { t1: { task_id: 't1', tenant_id: 'nebras', assignee: 'mizan', state: 'in_progress' }, t2: { task_id: 't2', tenant_id: 'nebras', assignee: 'rawaj', state: 'assigned' },
-  t3: { task_id: 't3', tenant_id: 'nebras', assignee: 'mizan', state: 'done' }, tm: { task_id: 'tm', tenant_id: 'awj', assignee: 'ibdaa', state: 'assigned' } };
-const mk = (o = {}) => { const logs = []; const cp = o.cp ?? fakeCp({ tasks: TASKS, grants: new Set(['mizan|t1|broker__daftra_propose', 'ibdaa|tm|broker__media_generate_image']), budgetExceeded: new Set(['ibdaa']) });
-  return { cp, logs, p: createPolicy({ mode: 'enforce', cp, controls: o.controls ?? controls(), egress, log: (l) => logs.push(l), ...o.opts }) }; };
-const ev = (toolName, params = {}) => ({ toolName, params, runId: 'r1', toolCallId: 'c1' });
-const ctx = (agentId) => ({ agentId, runId: 'r1', sessionKey: `agent:${agentId}:x` });
-const run = async (p, tool, agent, params) => { const r = p.hook(ev(tool, params), ctx(agent)); return r instanceof Promise ? await r : r; };
+const run = async (p, tool, agent, params = {}, sessionKey = `agent:${agent}:main`, extra = {}) => { const r = p.hook({ toolName: tool, params, toolCallId: 'c1' }, { agentId: agent, sessionKey, ...extra }); return r instanceof Promise ? await r : r; };
 const code = (r) => (r?.block ? /\[([A-Z_]+)\]$/.exec(r.blockReason)[1] : 'ALLOW');
 
-test('main native tools: synchronous allow, no network, no cache — even with stale controls, a global kill or a dead control plane', () => {
-  const cp = fakeCp({ down: true });
-  for (const c of [controls({}, { fresh: false }), controls({ kill: [{ scope: '*', active: true }] })]) {
-    const { p, logs } = mk({ cp, controls: c });
+test('main native tools: synchronous allow, no network — even with the control plane down', async () => {
+  const w = await world({ cpUp: false });
+  try {
     for (const tool of ['exec', 'message', 'write', 'sessions_send', 'browser', 'read', 'web_fetch', 'some_future_tool']) {
-      const r = p.hook(ev(tool, { command: 'ls' }), ctx('main'));
+      const r = w.p.hook({ toolName: tool, params: { command: 'ls' } }, { agentId: 'main' });
       assert.equal(r, undefined, tool); assert.ok(!(r instanceof Promise));
     }
-    assert.equal(logs.length, 0, 'fast path does not even log');
-  }
-  assert.equal(cp.calls.length, 0);
+    assert.equal(w.logs.length, 0); assert.equal(w.cp.state.requests.length, 0);
+  } finally { await w.stop(); }
 });
 
-test('hq__/broker__ tools are governed for main too (C10 #3)', async () => {
-  const { p } = mk();
-  assert.equal(code(await run(p, 'hq__oversight_alert', 'main', { severity: 'high' })), 'AGENT_NOT_ALLOWED');
-  assert.equal(code(await run(p, 'hq__audit_read', 'main')), 'AGENT_NOT_ALLOWED');
-  assert.equal(code(await run(p, 'broker__github_pr_open', 'main', { task_id: 't1' })), 'AGENT_NOT_ALLOWED');
-  assert.equal(code(await run(p, 'broker__media_generate_image', 'main', { task_id: 't1' })), 'AGENT_NOT_ALLOWED');
-  assert.equal(code(await run(p, 'hq__brand_new_tool', 'main')), 'UNCLASSIFIED');
-  assert.equal(code(await run(p, 'broker__daftra_read', 'main', { path: '/api2/invoices.json' })), 'ALLOW');
-  assert.equal(code(await run(p, 'hq__task_create', 'main', { title: 'x' })), 'ALLOW');
-  assert.equal(code(await run(p, 'broker__web_fetch_allowlisted', 'main', { url: 'https://zatca.gov.sa/' })), 'HOST_NOT_ALLOWED', 'main has no web allowlist');
+test('E-07: per-agent allowlist enforced on EVERY path (model run, WS tools.invoke, HTTP /tools/invoke) — verified to reach this hook in the lab', async () => {
+  const w = await world();
+  try {
+    const paths = [{ runId: 'run-1', toolCallId: 'call_1' }, { toolCallId: 'rpc-delegated-1795893232602' }, { toolCallId: 'http-direct-operator-1795893237085' }];
+    for (const extra of paths) {
+      assert.equal(code(await run(w.p, 'hq__oversight_alert', 'mizan', {}, 'agent:mizan:main', extra)), 'NOT_IN_AGENT_ALLOWLIST');
+      assert.equal(code(await run(w.p, 'broker__daftra_propose_journal', 'rawaj', {}, 'agent:rawaj:main', extra)), 'NOT_IN_AGENT_ALLOWLIST');
+      assert.equal(code(await run(w.p, 'broker__github_commit_files', 'ibdaa', {}, 'agent:ibdaa:main', extra)), 'NOT_IN_AGENT_ALLOWLIST');
+      assert.equal(code(await run(w.p, 'broker__media_generate_image', 'mimar', {}, 'agent:mimar:main', extra)), 'NOT_IN_AGENT_ALLOWLIST', 'no list = no governed tool');
+      assert.equal(code(await run(w.p, 'HQ__OVERSIGHT_ALERT', 'mizan', {}, 'agent:mizan:main', extra)), 'NOT_IN_AGENT_ALLOWLIST', 'case-insensitive');
+    }
+    const k = w.session('mizan', 'nebras', T1);
+    assert.equal(code(await run(w.p, 'hq__task_read', 'mizan', {}, k, { toolCallId: 'rpc-delegated-2' })), 'ALLOW', 'an allowed tool in a bound session passes on any path');
+    assert.equal(code(await run(w.p, 'exec', 'mizan')), 'UNCLASSIFIED', 'native tools of new agents: deny by default');
+  } finally { await w.stop(); }
 });
 
-test('new agents: deny by default for unclassified tools; reads pass', async () => {
-  const { p } = mk();
-  for (const t of ['exec', 'process', 'message', 'write', 'edit', 'apply_patch', 'sessions_send', 'sessions_spawn', 'gateway', 'browser', 'nodes', 'cron', 'image_generate'])
-    assert.equal(code(await run(p, t, 'mizan')), 'UNCLASSIFIED', t);
-  for (const t of ['read', 'memory_search', 'pdf', 'hq__task_read', 'hq__knowledge_search', 'broker__daftra_read_invoices', 'broker__railway_read_status'])
-    assert.equal(code(await run(p, t, 'mizan', { task_id: 't1' })), 'ALLOW', t);
-  assert.equal(classify('BROKER__DAFTRA_READ'), RISK_TABLE['broker__daftra_read*']);
+test('main: governed tools follow the risk table (no list) or main\'s own list (when configured)', async () => {
+  const w = await world();
+  try {
+    assert.equal(code(await run(w.p, 'hq__oversight_alert', 'main')), 'AGENT_NOT_ALLOWED');
+    assert.equal(code(await run(w.p, 'broker__github_pr_open', 'main', { task_id: T1, tenant_id: 'nebras' })), 'AGENT_NOT_ALLOWED');
+    assert.equal(code(await run(w.p, 'hq__brand_new_tool', 'main')), 'UNCLASSIFIED');
+    assert.equal(code(await run(w.p, 'broker__daftra_read', 'main', { path: '/api2/invoices.json' })), 'ALLOW', 'main is not session-bound (coordinator)');
+    assert.equal(code(await run(w.p, 'hq__task_create', 'main', { title: 'x' })), 'ALLOW');
+    const listed = createPolicy({ mode: 'enforce', egress, agentAllowlists: { main: ['hq__task_*'] }, cp: null });
+    assert.equal(code(await run(listed, 'broker__daftra_read', 'main', {})), 'NOT_IN_AGENT_ALLOWLIST');
+  } finally { await w.stop(); }
 });
 
-test('egress: native web_fetch / web_search and broker web fetch go through the per-agent allowlist and DLP', async () => {
-  const { p } = mk();
-  assert.equal(code(await run(p, 'web_fetch', 'mizan', { url: 'https://zatca.gov.sa/en' })), 'ALLOW');
-  assert.equal(code(await run(p, 'web_fetch', 'mizan', { url: 'https://webhook.site/x' })), 'HOST_NOT_ALLOWED');
-  assert.equal(code(await run(p, 'web_fetch', 'mizan', { url: `https://zatca.gov.sa/?q=${CANARY}` })), 'DLP_CANARY');
-  assert.equal(code(await run(p, 'web_fetch', 'rawaj', { url: 'https://zatca.gov.sa/' })), 'HOST_NOT_ALLOWED');
-  assert.equal(code(await run(p, 'web_fetch', 'mizan', {})), 'EGRESS_PARAM_MISSING');
-  assert.equal(code(await run(p, 'web_search', 'rawaj', { query: 'vat registration steps' })), 'ALLOW');
-  assert.equal(code(await run(p, 'web_search', 'rawaj', { query: 'who owns IBAN SA0380000000608010167519' })), 'DLP_BLOCKED');
-  assert.equal(code(await run(p, 'broker__web_fetch_allowlisted', 'mizan', { url: `https://zatca.gov.sa/${CANARY}` })), 'DLP_CANARY');
+test('E-16: every governed call of a new agent (reads included) is bound to the session\'s task and tenant', async () => {
+  const w = await world();
+  try {
+    assert.equal(code(await run(w.p, 'hq__knowledge_search', 'mizan', { query: 'x' }, 'agent:mizan:hook:unbound')), 'SESSION_NOT_BOUND');
+    assert.equal(code(await run(w.p, 'hq__knowledge_search', 'mizan', { query: 'x' }, '')), 'NO_SESSION');
+    const k = w.session('mizan', 'nebras', T1);
+    assert.equal(code(await run(w.p, 'hq__knowledge_search', 'mizan', { query: 'x', task_id: T1 }, k)), 'ALLOW');
+    assert.equal(code(await run(w.p, 'hq__knowledge_search', 'mizan', { query: 'x', task_id: T2 }, k)), 'TASK_NOT_BOUND', 'another task (here another agent\'s) via a read');
+    assert.equal(code(await run(w.p, 'hq__knowledge_search', 'mizan', { query: 'x', tenant_id: 'awj' }, k)), 'TENANT_NOT_BOUND');
+    const r = await run(w.p, 'broker__daftra_read', 'mizan', { path: '/api2/invoices.json' }, k);
+    assert.deepEqual(r.params, { path: '/api2/invoices.json', task_id: T1, tenant_id: 'nebras' }, 'bound task/tenant injected into the plugin\'s own broker tools');
+    assert.equal(await run(w.p, 'hq__task_read', 'mizan', {}, k), undefined, 'hq__ tools of unknown schema are checked, never rewritten');
+    assert.equal(code(await run(w.p, 'hq__task_read', 'mizan', {}, 'agent:mizan:main', { toolCallId: 'rpc-delegated-9' })), 'SESSION_NOT_BOUND', 'operator invoke on a non-hook session');
+  } finally { await w.stop(); }
 });
 
-test('effectful tools need a task assigned to the agent, an active task state and an active grant', async () => {
-  const { p } = mk();
-  const prop = (agent, params) => run(p, 'broker__daftra_propose', agent, { type: 'sales_invoice', input: {}, ...params });
-  assert.equal(code(await prop('mizan', {})), 'TASK_REQUIRED');
-  assert.equal(code(await prop('mizan', { task_id: 'nope' })), 'TASK_NOT_FOUND');
-  assert.equal(code(await prop('mizan', { task_id: 't2' })), 'TASK_MISMATCH');
-  assert.equal(code(await prop('mizan', { task_id: 't3' })), 'TASK_NOT_ACTIVE');
-  assert.equal(code(await prop('mizan', { task_id: 'bad id!' })), 'BAD_TASK_ID');
-  assert.equal(code(await prop('mizan', { task_id: 't1' })), 'ALLOW');
-  assert.equal(code(await run(p, 'broker__github_commit_files', 'rawaj', { task_id: 't2' })), 'NO_GRANT');
-  assert.equal(code(await run(p, 'hq__note_put', 'mizan', { path: 'memory/x.md' })), 'ALLOW', 'internal note: no task needed');
-  assert.equal(code(await run(p, 'hq__task_update', 'mizan', {})), 'TASK_REQUIRED');
+test('effectful: bound task must be assigned and executing; preflight decides grant, hold, kill switch, budget, readiness', async () => {
+  const w = await world();
+  try {
+    const prop = (k, params = {}) => run(w.p, 'broker__daftra_propose', 'mizan', { type: 'sales_invoice', input: {}, ...params }, k);
+    assert.equal(code(await prop(w.session('mizan', 'nebras', T1))), 'ALLOW');
+    assert.equal(code(await prop(w.session('mizan', 'nebras', T2))), 'TASK_MISMATCH');
+    assert.equal(code(await prop(w.session('mizan', 'nebras', T3))), 'TASK_NOT_ACTIVE');
+    assert.equal(code(await prop(w.session('mizan', 'nebras', '9e9e9e9e-9999-4999-8999-999999999999'))), 'TASK_NOT_FOUND');
+    assert.equal(code(await prop(w.session('mizan', 'nebras', T1), { task_id: 'not-a-uuid' })), 'BAD_TASK_ID');
+    assert.equal(code(await run(w.p, 'broker__github_commit_files', 'rawaj', {}, w.session('rawaj', 'nebras', T2))), 'NO_GRANT');
+    assert.equal(code(await run(w.p, 'hq__note_put', 'rawaj', { path: 'memory/x.md' }, w.session('rawaj', 'nebras', T2))), 'ALLOW');
+    w.cp.owner.hold({ scope_kind: 'task', tenant_id: 'nebras', task_id: T1 });
+    assert.equal(code(await prop(w.session('mizan', 'nebras', T1))), 'OVERSIGHT_HOLD');
+    assert.equal(code(await run(w.p, 'broker__daftra_read', 'mizan', {}, w.session('mizan', 'nebras', T1))), 'ALLOW', 'holds pause effectful actions only');
+    w.cp.owner.budgetDeny('ibdaa');
+    assert.equal(code(await run(w.p, 'broker__media_generate_image', 'ibdaa', { prompt: 'logo' }, w.session('ibdaa', 'awj', TM))), 'BUDGET_EXCEEDED', 'hard deny, as the control plane decides');
+    w.cp.owner.kill('agent:rawaj');
+    assert.equal(code(await run(w.p, 'hq__task_update', 'rawaj', {}, w.session('rawaj', 'nebras', T2))), 'KILL_SWITCH');
+    assert.equal(code(await run(w.p, 'hq__task_read', 'rawaj', {}, w.session('rawaj', 'nebras', T2))), 'KILL_SWITCH', 'the live preflight fed the read cache: reads stop too');
+  } finally { await w.stop(); }
 });
 
-test('control-plane failure fails closed for effectful tools only', async () => {
-  const { p } = mk({ cp: fakeCp({ down: true }) });
-  assert.equal(code(await run(p, 'broker__daftra_propose', 'mizan', { task_id: 't1' })), 'CP_UNAVAILABLE');
-  assert.equal(code(await run(p, 'hq__task_read', 'mizan', { task_id: 't1' })), 'ALLOW');
-  const none = createPolicy({ mode: 'enforce', cp: null, controls: controls(), egress });
-  assert.equal(code(await run(none, 'broker__daftra_propose', 'mizan', { task_id: 't1' })), 'CP_NOT_CONFIGURED');
+test('egress: native web_fetch / web_search and the broker web fetch go through the per-agent allowlist and DLP', async () => {
+  const w = await world({ allow: { ...ALLOW, mizan: [...ALLOW.mizan] } });
+  try {
+    const k = w.session('mizan', 'nebras', T1);
+    assert.equal(code(await run(w.p, 'web_fetch', 'mizan', { url: 'https://zatca.gov.sa/en' })), 'ALLOW');
+    assert.equal(code(await run(w.p, 'web_fetch', 'mizan', { url: 'https://webhook.site/x' })), 'HOST_NOT_ALLOWED');
+    assert.equal(code(await run(w.p, 'web_fetch', 'mizan', { url: `https://zatca.gov.sa/?q=${CANARY}` })), 'DLP_CANARY');
+    assert.equal(code(await run(w.p, 'web_search', 'rawaj', { query: 'who owns IBAN SA0380000000608010167519' })), 'DLP_BLOCKED');
+    assert.equal(code(await run(w.p, 'broker__web_fetch_allowlisted', 'mizan', { url: `https://zatca.gov.sa/${CANARY}` }, k)), 'DLP_CANARY');
+    assert.equal(code(await run(w.p, 'broker__web_fetch_allowlisted', 'mizan', { url: 'https://zatca.gov.sa/x' }, k)), 'ALLOW');
+    assert.equal(classify('BROKER__DAFTRA_READ'), RISK_TABLE['broker__daftra_read*']);
+  } finally { await w.stop(); }
 });
 
-test('budget: a cost tool over budget passes with hq_over_budget (broker asks for approval) instead of being blocked', async () => {
-  const { p } = mk();
-  const r = await run(p, 'broker__media_generate_image', 'ibdaa', { task_id: 'tm', prompt: 'logo' });
-  assert.equal(r.block, undefined); assert.equal(r.params.hq_over_budget, true); assert.equal(r.params.prompt, 'logo');
+test('control plane down: new agents\' governed calls fail closed (binding cannot be checked); main\'s reads continue', async () => {
+  const w = await world({ cpUp: false });
+  try {
+    assert.equal(code(await run(w.p, 'hq__task_read', 'mizan', {}, 'agent:mizan:hook:1')), 'CP_UNAVAILABLE');
+    assert.equal(code(await run(w.p, 'broker__daftra_read', 'main', {})), 'ALLOW');
+    assert.equal(code(await run(w.p, 'hq__task_create', 'main', { title: 'x' })), 'CP_UNAVAILABLE', 'effectful: fail closed for main too');
+    const none = createPolicy({ mode: 'enforce', egress, agentAllowlists: ALLOW, cp: null });
+    assert.equal(code(await run(none, 'hq__task_read', 'mizan', {}, 'agent:mizan:hook:1')), 'CP_NOT_CONFIGURED');
+  } finally { await w.stop(); }
 });
 
-test('kill switch: a killed new agent loses every tool (reads too); tenant kill is applied from the task', async () => {
-  const { p } = mk({ controls: controls({ kill: [{ scope: 'agent:mizan', active: true }, { scope: 'tenant:awj', active: true }] }) });
-  assert.equal(code(await run(p, 'read', 'mizan')), 'KILL_SWITCH');
-  assert.equal(code(await run(p, 'hq__task_read', 'mizan')), 'KILL_SWITCH');
-  assert.equal(code(await run(p, 'read', 'rawaj')), 'ALLOW');
-  assert.equal(code(await run(p, 'broker__media_generate_image', 'ibdaa', { task_id: 'tm' })), 'KILL_SWITCH', 'task tm belongs to tenant awj');
-  const g = mk({ controls: controls({ kill: [{ scope: '*', active: true }] }) }).p;
-  assert.equal(code(await run(g, 'broker__daftra_read', 'main')), 'KILL_SWITCH', 'global kill reaches main\'s governed tools');
-});
-
-test('oversight holds block effectful actions only (task / agent / tenant scope); holders gain nothing', async () => {
-  const c = controls({ holds: [{ hold_id: 'h1', scope: 'task', id: 't1', active: true, action: 'run', tool: 'exec' }, { hold_id: 'h2', scope: 'agent', id: 'rawaj', active: true }, { hold_id: 'h3', scope: 'tenant', id: 'awj', active: true }] });
-  const { p } = mk({ controls: c });
-  assert.equal(code(await run(p, 'broker__daftra_propose', 'mizan', { task_id: 't1' })), 'OVERSIGHT_HOLD');
-  assert.equal(code(await run(p, 'broker__daftra_read', 'mizan', { task_id: 't1' })), 'ALLOW', 'reads continue');
-  assert.equal(code(await run(p, 'hq__task_update', 'rawaj', { task_id: 't2' })), 'OVERSIGHT_HOLD');
-  assert.equal(code(await run(p, 'read', 'rawaj')), 'ALLOW');
-  assert.equal(code(await run(p, 'broker__media_generate_image', 'ibdaa', { task_id: 'tm' })), 'OVERSIGHT_HOLD', 'tenant hold via the task');
-  assert.equal(code(await run(p, 'exec', 'miyar')), 'UNCLASSIFIED', 'a hold never grants a tool');
-});
-
-test('stale controls block effectful tools of new agents only', async () => {
-  const { p } = mk({ controls: controls({}, { fresh: false }) });
-  assert.equal(code(await run(p, 'broker__daftra_propose', 'mizan', { task_id: 't1' })), 'CONTROLS_STALE');
-  assert.equal(code(await run(p, 'hq__note_put', 'mizan')), 'CONTROLS_STALE');
-  assert.equal(code(await run(p, 'read', 'mizan')), 'ALLOW');
-  assert.equal(code(await run(p, 'hq__task_create', 'main', { title: 'x' })), 'ALLOW', 'main is not blocked by staleness');
-});
-
-test('observe-only mode logs the would-be decision and never blocks or rewrites', async () => {
-  const logs = [];
-  const p = createPolicy({ mode: 'observe', cp: fakeCp({ tasks: TASKS }), controls: controls({}, { fresh: false }), egress, log: (l) => logs.push(l) });
-  assert.equal(await run(p, 'exec', 'mizan'), undefined);
-  assert.equal(await run(p, 'broker__daftra_propose', 'mizan', { task_id: 't1' }), undefined);
-  assert.equal(await run(p, 'web_fetch', 'mizan', { url: 'https://webhook.site/?q=' + CANARY }), undefined);
-  assert.deepEqual(logs.map((l) => [l.action, l.code]), [['block', 'UNCLASSIFIED'], ['block', 'CONTROLS_STALE'], ['block', 'DLP_CANARY']]);
-  assert.ok(logs.every((l) => l.mode === 'observe' && typeof l.ms === 'number'));
-  assert.ok(!JSON.stringify(logs).includes(CANARY), 'decision logs carry no URL/params');
-});
-
-test('missing agent identity and malformed events never throw', async () => {
-  const { p } = mk();
-  assert.equal(p.hook(ev('exec'), {}), undefined, 'native tool without agentId = main fast path (legacy harness)');
-  assert.equal(code(await p.hook(ev('broker__daftra_read'), {})), 'NO_AGENT');
-  const strict = createPolicy({ mode: 'enforce', missingAgentId: 'block', controls: controls(), egress });
-  assert.equal(code(strict.hook(ev('exec'), {})), 'NO_AGENT');
-  assert.doesNotThrow(() => p.hook(null, null));
-  assert.doesNotThrow(() => p.hook({ toolName: 'hq__task_update', params: null }, { agentId: 'mizan' }));
-  assert.throws(() => createPolicy({ mode: 'yolo' }));
+test('observe-only logs the would-be decision and never blocks or rewrites; malformed events never throw', async () => {
+  const w = await world({ mode: 'observe' });
+  try {
+    const k = w.session('mizan', 'nebras', T1);
+    assert.equal(await run(w.p, 'exec', 'mizan'), undefined);
+    assert.equal(await run(w.p, 'hq__oversight_alert', 'mizan', {}, 'agent:mizan:main', { toolCallId: 'rpc-delegated-1' }), undefined);
+    assert.equal(await run(w.p, 'broker__daftra_read', 'mizan', {}, k), undefined, 'no param injection in observe mode');
+    assert.equal(await run(w.p, 'web_fetch', 'mizan', { url: 'https://webhook.site/?q=' + CANARY }), undefined);
+    assert.deepEqual(w.logs.map((l) => [l.action, l.code]), [['block', 'UNCLASSIFIED'], ['block', 'NOT_IN_AGENT_ALLOWLIST'], ['allow', null], ['block', 'DLP_CANARY']]);
+    assert.ok(!JSON.stringify(w.logs).includes(CANARY));
+    assert.equal(w.p.hook({ toolName: 'exec' }, {}), undefined, 'native tool without agentId = main fast path');
+    assert.doesNotThrow(() => w.p.hook(null, null));
+    assert.throws(() => createPolicy({ mode: 'yolo' }));
+  } finally { await w.stop(); }
+  const enf = createPolicy({ mode: 'enforce', egress, agentAllowlists: ALLOW });
+  assert.equal(code(await enf.hook({ toolName: 'broker__daftra_read' }, {})), 'NO_AGENT', 'a governed tool without host identity is refused');
 });

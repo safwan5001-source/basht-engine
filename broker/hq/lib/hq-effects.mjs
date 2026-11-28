@@ -13,10 +13,10 @@
 // NEVER auto-retry: an `unknown` / `in_flight` effect refuses every new request with the same key until reconciled.
 // Concurrency: reservation and every transition are compare-and-set; for the file ledger the reservation is an O_EXCL create
 // and transitions hold an O_EXCL lock file, so two concurrent identical requests produce exactly one external effect.
+// Production ledger = the control plane (executeEffectViaControlPlane below); the memory/file ledgers are for the lab and tests.
 import { createHash } from 'node:crypto';
 import { mkdir, open, readFile, rename, unlink, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { stableJson } from './hq-controls.mjs';
 
 export const EFFECT_STATES = Object.freeze(['reserved', 'in_flight', 'confirmed', 'failed', 'unknown', 'not_found']);
 const RETRYABLE = new Set(['failed', 'not_found']);
@@ -29,11 +29,24 @@ export class EffectConflict extends Error {
   constructor(message, code = 'EFFECT_CONFLICT') { super(message); this.name = 'EffectConflict'; this.code = code; }
 }
 
+/** Stable JSON = Python json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False) for JSON-native values
+ *  (strings, integers, booleans, null, arrays, objects) — the control plane's digest_of(). Non-integer numbers are refused:
+ *  Python and JavaScript print floats differently, and the digest must be the same on both sides. */
+export function stableJson(v) {
+  if (v === null || typeof v === 'boolean' || typeof v === 'string') return JSON.stringify(v);
+  if (typeof v === 'number') { if (!Number.isSafeInteger(v)) throw new Error('payload numbers must be safe integers (encode amounts as strings)'); return String(v); }
+  if (Array.isArray(v)) return '[' + v.map(stableJson).join(',') + ']';
+  if (typeof v === 'object') return '{' + Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => JSON.stringify(k) + ':' + stableJson(v[k])).join(',') + '}';
+  throw new Error('payload is not JSON');
+}
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const payloadDigest = (payload) => createHash('sha256').update(stableJson(payload ?? null)).digest('hex');
+/** sha256(agent|task|step|payload_digest) — the control plane's effect_key(), which canonicalises the task UUID (lower case). */
 export function effectKey({ agentId, taskId, step, payloadDigest: pd }) {
   for (const [n, v] of [['agentId', agentId], ['taskId', taskId], ['step', step], ['payloadDigest', pd]])
     if (typeof v !== 'string' || !v || v.includes('|')) throw new Error('effect key part ' + n + ' must be a non-empty string without |');
-  return createHash('sha256').update(`${agentId}|${taskId}|${step}|${pd}`).digest('hex');
+  const task = UUID_RE.test(taskId) ? taskId.toLowerCase() : taskId;
+  return createHash('sha256').update(`${agentId}|${task}|${step}|${pd}`).digest('hex');
 }
 export const effectIdOf = (key) => 'eff_' + key.slice(0, 32);
 export const fingerprintOf = (effectId) => `[basht-effect:${effectId}]`;
@@ -93,25 +106,6 @@ export function createFileEffectLedger(dir) {
       let names = []; try { names = (await readdir(dir)).filter((n) => /^[0-9a-f]{64}\.json$/.test(n)); } catch { return []; }
       const out = []; for (const n of names) { const r = await this.get(n.slice(0, -5)); if (r) out.push(r); } return out;
     },
-  };
-}
-
-/**
- * Adapter for the control-plane effects API (safwan-api, not built yet: ASSUMED endpoints).
- *   POST /v1/hq/effects/reserve {record}               -> { created, record }
- *   GET  /v1/hq/effects/<key>                          -> { record } | 404
- *   POST /v1/hq/effects/<key>/transition {from, patch} -> { record } | 409 { code }
- * `client.request(method, path, body)` is the signed control-plane client (plugins/basht-hq/lib/cp-client.mjs has the same shape).
- */
-export function createControlPlaneEffectLedger({ client }) {
-  return {
-    async reserve(record) { const r = await client.request('POST', '/v1/hq/effects/reserve', { record }); return { created: r.created === true, record: r.record }; },
-    async get(key) { try { return (await client.request('GET', '/v1/hq/effects/' + key)).record ?? null; } catch (e) { if (e.status === 404) return null; throw e; } },
-    async transition(key, from, patch) {
-      try { return (await client.request('POST', '/v1/hq/effects/' + key + '/transition', { from, patch })).record; }
-      catch (e) { if (e.status === 409) throw new EffectConflict(e.message, e.code ?? 'EFFECT_CONFLICT'); throw e; }
-    },
-    async list() { return (await client.request('GET', '/v1/hq/effects')).records ?? []; },
   };
 }
 
@@ -195,6 +189,64 @@ export async function reconcileEffect({ ledger, key, lookup, now = Date.now, min
   if (seen?.found) { const n = await ledger.transition(key, ['unknown'], { state: 'confirmed', result: seen.result ?? null, confirmed_by: 'reconcile', updated_at: iso(now()) }); return { status: 'confirmed', record: n }; }
   if (seen && seen.found === false) { const n = await ledger.transition(key, ['unknown'], { state: 'not_found', reconciled_at: iso(now()), updated_at: iso(now()) }); return { status: 'not_found', record: n }; }
   return { status: 'unknown', record: r, reason: 'lookup gave no answer' };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The SAME protocol on the real control plane (safwan-api hq.effects; routes /internal/v1/hq/effects/*). The control plane owns
+// the ledger: reserve -> { execute, effect } (exactly one caller gets execute:true per (tenant, sha256(agent|task|step|digest)));
+// states pending -> confirmed | unknown | failed; unknown -> confirmed | not_found ONLY via reconcile by the OWNER principal;
+// retry only from failed / not_found (attempt + 1, max 3); an expired pending lease becomes unknown, never a retry.
+// An approval given to reserve is consumed in the same transaction (one approval backs at most one effect).
+// ---------------------------------------------------------------------------------------------------------------------
+const CP_REF = /^[A-Za-z0-9_.:/#@+=-]{1,200}$/;
+const refOf = (result) => { const r = String(result?.record_id ?? result?.ref ?? 'ok'); return CP_REF.test(r) ? r : 'ok'; };
+const errOf = (e) => String(e?.code ?? e?.name ?? 'error').slice(0, 200) || 'error';
+
+/**
+ * executeEffectViaControlPlane({ cp, agentId, tenantId, taskId, step, payload, perform, lookup, approvalRequestId, action, timeoutMs })
+ * Returns { status: confirmed | failed | effect_unknown | in_progress | paused, effectId, attempt, result?, replay?, reasons? }.
+ * NEVER auto-retries: an `unknown` effect stays blocked until the owner reconciles it (see reconcileLookup).
+ */
+export async function executeEffectViaControlPlane({ cp, agentId, tenantId, taskId, step, payload, perform, lookup, approvalRequestId, action, leaseSeconds, timeoutMs = 30_000 }) {
+  const payload_digest = payloadDigest(payload);
+  let r;
+  try { r = await cp.reserveEffect(agentId, { tenant_id: tenantId, task_id: taskId, step, payload_digest, ...(approvalRequestId ? { approval_request_id: approvalRequestId, action: action ?? step } : {}), ...(leaseSeconds ? { lease_seconds: leaseSeconds } : {}) }); }
+  catch (e) { if (e?.status === 423) return { status: 'paused', code: e.code, reasons: e.reasons ?? [] }; throw e; }
+  let eff = r.effect; const out = (status, extra = {}) => ({ status, effectId: eff.effect_id, attempt: eff.attempt, ...extra });
+  const fingerprint = fingerprintOf(eff.effect_id);
+  if (!r.execute) {
+    if (eff.state === 'confirmed') return out('confirmed', { result: { record_id: eff.effect_ref }, replay: true });
+    if (eff.state === 'pending') return out('in_progress', { reason: 'an identical effect is already in progress' });
+    if (eff.state === 'unknown') return out('effect_unknown', { reason: 'unknown outcome: the owner must reconcile before any retry' });
+    if (eff.state !== 'failed' && eff.state !== 'not_found') return out('effect_unknown', { reason: 'unexpected state ' + eff.state });
+    // explicit retry: re-check the target BEFORE sending again
+    if (typeof lookup !== 'function') return out('effect_unknown', { reason: 'retry needs a fingerprint lookup in the target' });
+    let seen; try { seen = await lookup(fingerprint); } catch { seen = null; }
+    if (!seen) return out('effect_unknown', { reason: 'target lookup failed before retry' });
+    try { r = await cp.retryEffect(agentId, { tenant_id: tenantId, effect_id: eff.effect_id }); }
+    catch (e) { if (e?.status === 423) return out('paused', { code: e.code, reasons: e.reasons ?? [] }); if (e?.status === 409) return out('in_progress', { code: e.code }); throw e; }
+    eff = r.effect;
+    if (seen.found) { eff = await cp.confirmEffect(agentId, { tenant_id: tenantId, effect_id: eff.effect_id, effect_ref: refOf(seen.result) }); return out('confirmed', { result: seen.result, replay: true }); }
+  }
+  // the reservation (state pending, with a lease) is committed BEFORE anything leaves
+  let result;
+  try { result = await withTimeout(Promise.resolve().then(() => perform({ effectId: eff.effect_id, fingerprint, attempt: eff.attempt, payload })), timeoutMs); }
+  catch (e) {
+    if (e instanceof EffectRejected) { await cp.failEffect(agentId, { tenant_id: tenantId, effect_id: eff.effect_id, error: errOf(e) }).catch(() => {}); return out('failed', { code: e.code, reason: e.message }); }
+    // unknown outcome; if even this report fails, the lease expiry turns the effect unknown on the control plane
+    await cp.markEffectUnknown(agentId, { tenant_id: tenantId, effect_id: eff.effect_id, error: errOf(e) }).catch(() => {});
+    return out('effect_unknown', { reason: 'the outcome is unknown (' + errOf(e) + '); it will NOT be retried automatically' });
+  }
+  try { eff = await cp.confirmEffect(agentId, { tenant_id: tenantId, effect_id: eff.effect_id, effect_ref: refOf(result) }); }
+  catch { return out('effect_unknown', { result, reason: 'the effect happened but its confirmation was not recorded; the lease will mark it unknown for reconciliation' }); }
+  return out('confirmed', { result });
+}
+
+/** For the owner's reconciler (the control plane accepts reconcile ONLY from the owner principal): look the fingerprint up in the
+ *  target and return the body for POST /internal/v1/hq/effects/reconcile. Never submits it itself. */
+export async function reconcileLookup({ tenantId, effectId, lookup }) {
+  const seen = await lookup(fingerprintOf(effectId));
+  return seen?.found ? { tenant_id: tenantId, effect_id: effectId, result: 'found', found_ref: refOf(seen.result) } : { tenant_id: tenantId, effect_id: effectId, result: 'not_found' };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

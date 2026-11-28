@@ -1,7 +1,7 @@
 // BASHT HQ DLP scanner (review point 4). Synthetic fixtures only: the IBAN/IDs below are well-known test values, not real people.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDlp, variantsOf, _internals } from './hq-dlp.mjs';
+import { createDlp, variantsOf, _internals } from '../lib/hq-dlp.mjs';
 
 const CANARY = 'BASHT-CANARY-7f3a9c2e1b5d';
 const IBAN = 'SA0380000000608010167519';          // textbook example, mod-97 valid
@@ -75,7 +75,15 @@ test('limits and validators', () => {
   assert.equal(only.scan(IBAN).clean, true); assert.equal(only.scan('a@b.co').clean, false);
 });
 
-test('documented false positive: a Luhn-valid 10-digit unix timestamp matches the national-ID shape', () => {
-  // Kept strict on purpose (an ID could be smuggled as `ts=`); callers that need timestamps must use ISO dates.
-  assert.deepEqual(kinds(dlp.scan('https://zatca.gov.sa/x?ts=1764355200')), ['national_id_sa']);
+test('context-aware timestamp rule: a recent 10-digit epoch in a timestamp-named field is not an ID; everything else still is', () => {
+  const NOW = Date.UTC(2026, 10, 28);
+  const d = createDlp({ now: () => NOW });
+  const TS = '1764355200';                                               // 2025-11-28, Luhn-valid (looks like a national ID)
+  for (const clean of [`https://zatca.gov.sa/x?ts=${TS}`, `?timestamp=${TS}&page=2`, `{"created_at": ${TS}}`, `{"iat":${TS},"exp":1764358800}`, `?_=${TS}`, `since=${TS}`])
+    assert.equal(d.scan(clean).clean, true, clean);
+  for (const dirty of [`?id=${TS}`, `?national_id=${TS}`, `my iqama is ${TS}`, `https://zatca.gov.sa/check/${TS}`, `?ts=${NID}`, `?ts=1100000007`])
+    assert.deepEqual(kinds(d.scan(dirty)), ['national_id_sa'], dirty);
+  assert.equal(d.redact(`event at ts=${TS} for ${NID}`).text, `event at ts=${TS} for [REDACTED:national_id_sa]`);
+  // a value far outside [now - 5y, now + 2y] is never excused, whatever the field is called
+  assert.deepEqual(kinds(createDlp({ now: () => Date.UTC(2040, 0, 1) }).scan(`?ts=${TS}`)), ['national_id_sa']);
 });

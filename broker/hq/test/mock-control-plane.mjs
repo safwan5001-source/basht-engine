@@ -1,0 +1,217 @@
+// Contract mock of the REAL BASHT HQ control plane (safwan-api, local commits ad08e82/76491dd/e5276d5; R1_control_plane.md).
+// Built from services/api/app/hq/router.py (routes + pydantic models, extra="forbid"), auth.py (gateway principal, basht-hq-gw-v1)
+// and store.py (behaviour and status codes). Independent of the client under test: its own HMAC verifier.
+// Errors use FastAPI's shapes: HTTPException -> {"detail": {"code": ...}}; validation -> 422 {"detail": [...]}; unknown route ->
+// 404 {"detail": "Not Found"}.
+import http from 'node:http';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+
+export const PREFIX = '/internal/v1/hq';
+// R1 §1 / router.py: all 41 routes (method path)
+export const R1_ROUTES = Object.freeze([
+  'GET /agents', 'POST /agents/readiness', 'GET /tenants', 'POST /tenants', 'POST /tenants/access',
+  'POST /tasks', 'POST /tasks/get', 'POST /tasks/list', 'POST /tasks/transition',
+  'POST /grants', 'POST /grants/revoke', 'POST /grants/check',
+  'POST /approvals/request', 'POST /approvals/decide', 'POST /approvals/consume',
+  'POST /effects/reserve', 'POST /effects/get', 'POST /effects/confirm', 'POST /effects/unknown', 'POST /effects/fail', 'POST /effects/reconcile', 'POST /effects/retry', 'POST /effects/sweep',
+  'POST /budgets', 'POST /usage', 'POST /budget/check', 'POST /kill-switch', 'POST /preflight',
+  'POST /oversight/holds', 'POST /oversight/holds/list', 'POST /oversight/holds/lift', 'POST /oversight/holds/sweep',
+  'POST /oversight/alerts', 'POST /oversight/alerts/list', 'POST /oversight/alerts/ack', 'GET /oversight/verify',
+  'POST /audit/list', 'GET /audit/verify', 'POST /knowledge/propose', 'POST /knowledge/approve', 'POST /knowledge/search',
+]);
+// NOT in R1: the minimal endpoints E-16 needs (task <-> session binding). Specified in R2.1; the mock implements them so the client
+// and the plugin can be tested. bind = owner / control-plane-internal (written when the CP wakes an agent via /hooks).
+export const PROPOSED_ROUTES = Object.freeze(['POST /sessions/bind', 'POST /sessions/binding']);
+const ALL_ROUTES = [...R1_ROUTES, ...PROPOSED_ROUTES];
+const OVERSIGHT_ROUTES = R1_ROUTES.filter((r) => / \/(oversight|audit)\//.test(r));
+const OWNER_ONLY = new Set(['POST /sessions/bind', 'POST /effects/reconcile', 'POST /effects/sweep', 'POST /kill-switch', 'POST /budgets', 'POST /agents/readiness', 'POST /tenants', 'POST /tenants/access', 'POST /approvals/decide', 'POST /knowledge/approve']);
+
+const P = { TENANT: /^[a-z][a-z0-9-]{1,47}$/, AGENT: /^[a-z][a-z0-9_-]{1,31}$/, HEX64: /^[0-9a-f]{64}$/, STEP: /^[A-Za-z0-9_.:-]{1,80}$/, ACTION: /^[a-z][a-z0-9_.:-]{1,79}$/,
+  REF: /^[A-Za-z0-9_.:/#@+=-]{1,200}$/, UUID: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i };
+const str = (re, req = true) => ({ re, req }); const opt = (re) => str(re, false);
+// pydantic models of the routes a gateway calls (field -> rule); extra fields are refused (extra="forbid")
+const MODELS = {
+  'POST /tasks/get': { tenant_id: str(P.TENANT), task_id: str(P.UUID) },
+  'POST /grants/check': { agent_id: str(P.AGENT), tenant_id: str(P.TENANT), operation: str(P.ACTION), task_id: opt(P.UUID) },
+  'POST /preflight': { agent_id: str(P.AGENT), tenant_id: opt(P.TENANT), task_id: opt(P.UUID), operation: opt(P.ACTION) },
+  'POST /budget/check': { agent_id: str(P.AGENT) },
+  'POST /usage': { tenant_id: str(P.TENANT), agent_id: str(P.AGENT), task_id: opt(P.UUID), cost_usd: { num: true, req: true }, tokens_in: { num: true }, tokens_out: { num: true }, tokens_cached: { num: true }, tokens_cache_write: { num: true } },
+  'POST /effects/reserve': { tenant_id: str(P.TENANT), task_id: str(P.UUID), step: str(P.STEP), payload_digest: str(P.HEX64), approval_request_id: opt(P.UUID), action: opt(P.ACTION), lease_seconds: { num: true } },
+  'POST /effects/get': { tenant_id: str(P.TENANT), effect_id: str(P.UUID) },
+  'POST /effects/confirm': { tenant_id: str(P.TENANT), effect_id: str(P.UUID), effect_ref: str(P.REF) },
+  'POST /effects/unknown': { tenant_id: str(P.TENANT), effect_id: str(P.UUID), error: str(/^[\s\S]{1,200}$/) },
+  'POST /effects/fail': { tenant_id: str(P.TENANT), effect_id: str(P.UUID), error: str(/^[\s\S]{1,200}$/) },
+  'POST /effects/retry': { tenant_id: str(P.TENANT), effect_id: str(P.UUID) },
+  'POST /effects/reconcile': { tenant_id: str(P.TENANT), effect_id: str(P.UUID), result: str(/^(found|not_found)$/), found_ref: opt(P.REF) },
+  'POST /approvals/request': { tenant_id: str(P.TENANT), task_id: str(P.UUID), action: str(P.ACTION), payload_digest: str(P.HEX64), summary: { obj: true, req: true }, ttl_seconds: { num: true } },
+  'POST /approvals/consume': { tenant_id: str(P.TENANT), task_id: str(P.UUID), request_id: str(P.UUID), action: str(P.ACTION), payload_digest: str(P.HEX64) },
+  'POST /sessions/binding': { agent_id: str(P.AGENT), session_key: str(/^[A-Za-z0-9:_.-]{1,200}$/) },
+};
+function validate(route, body) {
+  const m = MODELS[route]; if (!m) return null;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return [{ type: 'model_type', loc: ['body'] }];
+  const errs = [];
+  for (const k of Object.keys(body)) if (!Object.hasOwn(m, k)) errs.push({ type: 'extra_forbidden', loc: ['body', k] });
+  for (const [k, r] of Object.entries(m)) {
+    const v = body[k];
+    if (v === undefined || v === null) { if (r.req) errs.push({ type: 'missing', loc: ['body', k] }); continue; }
+    if (r.re && (typeof v !== 'string' || !r.re.test(v))) errs.push({ type: 'string_pattern_mismatch', loc: ['body', k] });
+    if (r.num && typeof v !== 'number') errs.push({ type: 'number_type', loc: ['body', k] });
+    if (r.obj && (typeof v !== 'object' || Array.isArray(v))) errs.push({ type: 'dict_type', loc: ['body', k] });
+  }
+  return errs.length ? errs : null;
+}
+
+// independent mirror of app/hq/auth.py
+const sha = (b) => createHash('sha256').update(b).digest('hex');
+function verifyGw({ keys, method, target, headers, body, seen, nowS }) {
+  const g = (n) => headers[n];
+  const gw = g('x-hq-gw'), agent = g('x-hq-agent'), ts = g('x-hq-ts'), nonce = g('x-hq-nonce'), sig = g('x-hq-sig');
+  if (!gw || !agent || !ts || !nonce || !sig) return [401, 'service_auth_failed'];
+  if (!['TD-A', 'TD-B'].includes(gw) || !/^[a-z][a-z0-9_-]{1,31}$/.test(agent) || !/^[0-9]{1,12}$/.test(ts) || !/^[A-Za-z0-9_-]{22,64}$/.test(nonce) || !/^[0-9a-f]{64}$/.test(sig)) return [401, 'service_auth_failed'];
+  const ks = keys[gw] ?? []; if (!ks.length) return [503, 'hq_gateway_unconfigured'];
+  if (Math.abs(nowS() - Number(ts)) > 60) return [401, 'service_auth_failed'];
+  const msg = ['basht-hq-gw-v1', gw, method.toUpperCase(), target, ts, nonce, sha(body), agent].join('\n');
+  const got = Buffer.from(sig);
+  if (!ks.some((k) => { const w = Buffer.from(createHmac('sha256', k).update(msg).digest('hex')); return w.length === got.length && timingSafeEqual(w, got); })) return [401, 'service_auth_failed'];
+  if (seen.has('hq-gw:' + nonce)) return [401, 'service_auth_failed'];
+  seen.add('hq-gw:' + nonce);
+  const oversight = agent === 'miyar' || agent === 'haseen';
+  if (agent === 'owner' || (oversight ? gw !== 'TD-B' : gw !== 'TD-A')) return [403, 'agent_not_in_gateway_domain'];
+  return [200, { gw, agent }];
+}
+
+const EXECUTING = new Set(['assigned', 'in_progress', 'awaiting_approval', 'effect_pending']);
+class HQError extends Error { constructor(status, code, extra = {}) { super(code); this.status = status; this.code = code; this.extra = extra; } }
+
+export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date.now() / 1000), agents, access, tasks = [], grants = [], leaseSeconds = 600 } = {}) {
+  const st = {
+    agents: new Map(Object.entries(agents ?? { main: 'active', mizan: 'lab', miyar: 'lab', haseen: 'lab', mimar: 'target', rawaj: 'lab', ibdaa: 'lab' })),
+    access: new Map(Object.entries(access ?? {}).map(([a, ts]) => [a, new Set(ts)])),
+    tasks: new Map(tasks.map((t) => [t.tenant_id + '|' + t.task_id.toLowerCase(), { effect_status: null, delegation_depth: 1, created_by: 'agent:main', ...t, task_id: t.task_id.toLowerCase() }])),
+    grants: grants.map((g) => ({ grant_id: randomUUID(), status: 'active', task_ids: [], ...g })),
+    kill: new Set(), holds: [], bindings: new Map(), budgetDeny: new Set(), effects: new Map(), approvals: new Map(), requests: [], refused: [],
+  };
+  const seen = new Set();
+  const canRead = (agent, tenant) => agent === 'owner' || Boolean(st.access.get(agent)?.has(tenant));
+  const opMatch = (ops, op) => ops.some((o) => o === op || (o.endsWith('*') && op.startsWith(o.slice(0, -1))));
+  function grantFor(agent, tenant, op, task) {
+    return st.grants.find((g) => g.status === 'active' && g.grantee === agent && g.tenant_id === tenant && opMatch(g.operations, op) && (g.task_ids.length === 0 || (task && g.task_ids.includes(task))));
+  }
+  function preflightReasons(agent, tenant, task) {
+    const ready = st.agents.get(agent); if (!ready) return ['unknown_agent'];
+    const r = [];
+    if (ready === 'target' || ready === 'paused') r.push('agent_' + ready);
+    if (tenant && !canRead(agent, tenant)) r.push('tenant_forbidden');
+    if (st.kill.has('*')) r.push('kill_switch_global');
+    if (st.kill.has('agent:' + agent)) r.push('kill_switch_agent');
+    if (tenant && st.kill.has('tenant:' + tenant)) r.push('kill_switch_tenant');
+    if (st.holds.some((h) => h.active && ((h.scope_kind === 'agent' && h.agent_id === agent) || (h.scope_kind === 'tenant' && h.tenant_id === tenant) || (h.scope_kind === 'task' && h.tenant_id === tenant && h.task_id === task)))) r.push('oversight_hold');
+    if (st.budgetDeny.has(agent)) r.push('budget_exhausted');
+    return r;
+  }
+  const effectKey = (agent, task, step, pd) => sha(`${agent}|${task.toLowerCase()}|${step}|${pd}`);
+  const leaseCheck = (e) => { if (e.state === 'pending' && e.lease_until < nowS()) { e.state = 'unknown'; e.last_error = 'lease_expired'; } return e; };
+  const pub = (e) => ({ ...e, lease_until: new Date(e.lease_until * 1000).toISOString() });
+  const effectOf = (p, b) => { const e = [...st.effects.values()].find((x) => x.effect_id === b.effect_id && x.tenant_id === b.tenant_id && x.agent_id === p.agent); if (!e) throw new HQError(404, 'effect_not_found'); return leaseCheck(e); };
+  const executor = (p) => { if (p.agent === 'miyar' || p.agent === 'haseen') throw new HQError(403, 'oversight_has_no_execution_powers'); };
+
+  const H = {
+    'GET /agents': () => ({ agents: [...st.agents].map(([agent_id, readiness]) => ({ agent_id, readiness })) }),
+    'POST /tasks/get': (p, b) => { if (!canRead(p.agent, b.tenant_id)) throw new HQError(403, 'tenant_forbidden'); const t = st.tasks.get(b.tenant_id + '|' + b.task_id.toLowerCase()); if (!t) throw new HQError(404, 'task_not_found'); return t; },
+    'POST /grants/check': (p, b) => {
+      if (p.agent !== b.agent_id) throw new HQError(403, 'grant_check_of_another_agent');
+      if (!canRead(b.agent_id, b.tenant_id)) return { active: false, reason: 'tenant_forbidden' };
+      const g = grantFor(b.agent_id, b.tenant_id, b.operation, b.task_id?.toLowerCase());
+      return { active: Boolean(g), grant_id: g?.grant_id ?? null, valid_until: g ? '2099-01-01T00:00:00+00:00' : null };
+    },
+    'POST /preflight': (p, b) => {
+      if (p.agent !== b.agent_id) throw new HQError(403, 'preflight_of_another_agent');
+      const reasons = preflightReasons(b.agent_id, b.tenant_id, b.task_id?.toLowerCase());
+      if (b.operation && b.tenant_id && !reasons.includes('tenant_forbidden') && !grantFor(b.agent_id, b.tenant_id, b.operation, b.task_id?.toLowerCase())) reasons.push('no_active_grant');
+      return { decision: reasons.length ? 'deny' : 'allow', reasons };
+    },
+    'POST /budget/check': (p, b) => { if (p.agent !== b.agent_id) throw new HQError(403, 'budget_of_another_agent'); const deny = st.budgetDeny.has(b.agent_id); return { agent_id: b.agent_id, decision: deny ? 'deny' : 'allow', alert_level: deny ? 100 : 0, budgets: [] }; },
+    'POST /usage': (p, b) => { if (p.agent !== b.agent_id) throw new HQError(403, 'usage_of_another_agent'); return { agent_id: b.agent_id, decision: 'allow', alert_level: 0, budgets: [], crossed: [] }; },
+    'POST /effects/reserve': (p, b) => {
+      executor(p); if (!canRead(p.agent, b.tenant_id)) throw new HQError(403, 'tenant_forbidden');
+      const key = effectKey(p.agent, b.task_id, b.step, b.payload_digest); const k = b.tenant_id + '|' + key;
+      if (st.effects.has(k)) return { execute: false, effect: pub(leaseCheck(st.effects.get(k))) };
+      const task = st.tasks.get(b.tenant_id + '|' + b.task_id.toLowerCase()); if (!task) throw new HQError(404, 'task_not_found');
+      if (task.assignee !== p.agent || !EXECUTING.has(task.state)) throw new HQError(409, 'task_not_executable_by_agent');
+      const reasons = preflightReasons(p.agent, b.tenant_id, b.task_id.toLowerCase()); if (reasons.length) throw new HQError(423, 'effect_paused', { reasons });
+      const e = { tenant_id: b.tenant_id, effect_id: randomUUID(), idempotency_key: key, agent_id: p.agent, task_id: b.task_id.toLowerCase(), step: b.step, payload_digest: b.payload_digest, approval_request_id: b.approval_request_id ?? null,
+        state: 'pending', attempt: 1, effect_ref: null, last_error: null, reconcile_result: null, reconciled_by: null, reconciled_at: null, lease_until: nowS() + (b.lease_seconds ?? leaseSeconds) };
+      if (b.approval_request_id) H['POST /approvals/consume'](p, { tenant_id: b.tenant_id, task_id: b.task_id, request_id: b.approval_request_id, action: b.action ?? b.step, payload_digest: b.payload_digest });
+      st.effects.set(k, e); return { execute: true, effect: pub(e) };
+    },
+    'POST /effects/get': (p, b) => pub(effectOf(p, b)),
+    'POST /effects/confirm': (p, b) => { executor(p); const e = effectOf(p, b); if (e.state !== 'pending') throw new HQError(409, 'effect_not_pending', { state: e.state }); e.state = 'confirmed'; e.effect_ref = b.effect_ref; return pub(e); },
+    'POST /effects/unknown': (p, b) => { executor(p); const e = effectOf(p, b); if (e.state !== 'pending') throw new HQError(409, 'effect_not_pending', { state: e.state }); e.state = 'unknown'; e.last_error = b.error; return pub(e); },
+    'POST /effects/fail': (p, b) => { executor(p); const e = effectOf(p, b); if (e.state !== 'pending') throw new HQError(409, 'effect_not_pending', { state: e.state }); e.state = 'failed'; e.last_error = b.error; return pub(e); },
+    'POST /effects/retry': (p, b) => {
+      executor(p); const e = effectOf(p, b);
+      if (e.state === 'unknown') throw new HQError(409, 'effect_unknown_requires_reconcile');
+      if (e.state !== 'failed' && e.state !== 'not_found') throw new HQError(409, 'effect_not_retryable', { state: e.state });
+      if (e.attempt >= 3) throw new HQError(409, 'effect_max_attempts');
+      const reasons = preflightReasons(p.agent, b.tenant_id, e.task_id); if (reasons.length) throw new HQError(423, 'effect_paused', { reasons });
+      Object.assign(e, { state: 'pending', attempt: e.attempt + 1, effect_ref: null, last_error: null, lease_until: nowS() + leaseSeconds }); return { execute: true, effect: pub(e) };
+    },
+    'POST /sessions/binding': (p, b) => {
+      if (p.agent !== b.agent_id) throw new HQError(403, 'binding_of_another_agent');
+      const x = st.bindings.get(b.agent_id + '\n' + b.session_key); if (!x || x.expires_at <= nowS()) throw new HQError(404, 'session_not_bound');
+      return { agent_id: b.agent_id, session_key: b.session_key, tenant_id: x.tenant_id, task_id: x.task_id, bound_at: new Date(x.bound_at * 1000).toISOString(), expires_at: new Date(x.expires_at * 1000).toISOString() };
+    },
+    'POST /approvals/request': (p, b) => {
+      executor(p); const t = st.tasks.get(b.tenant_id + '|' + b.task_id.toLowerCase()); if (!t) throw new HQError(404, 'task_not_found'); if (t.assignee !== p.agent) throw new HQError(403, 'not_assignee');
+      const a = { request_id: randomUUID(), tenant_id: b.tenant_id, task_id: b.task_id.toLowerCase(), agent_id: p.agent, action: b.action, payload_digest: b.payload_digest, status: 'pending', expires_at: nowS() + (b.ttl_seconds ?? 900), used_at: null };
+      st.approvals.set(a.request_id, a); return { created: true, approval: a };
+    },
+    'POST /approvals/consume': (p, b) => {
+      executor(p); const a = st.approvals.get(b.request_id);
+      const ok = a && a.tenant_id === b.tenant_id && a.agent_id === p.agent && a.task_id === b.task_id.toLowerCase() && a.action === b.action && a.status === 'approved' && a.payload_digest === b.payload_digest && a.expires_at > nowS() && !a.used_at && grantFor(p.agent, b.tenant_id, a.action, a.task_id);
+      if (ok) { a.status = 'used'; a.used_at = nowS(); return a; }
+      const code = !a || a.agent_id !== p.agent ? 'approval_not_found' : a.status === 'used' ? 'approval_already_used' : (a.expires_at <= nowS() || a.status === 'expired') ? 'approval_expired'
+        : a.status !== 'approved' ? 'approval_not_approved' : (a.payload_digest !== b.payload_digest || a.task_id !== b.task_id.toLowerCase() || a.action !== b.action) ? 'approval_digest_mismatch' : 'grant_inactive';
+      throw new HQError(409, code);
+    },
+  };
+
+  const server = http.createServer((req, res) => {
+    const chunks = []; req.on('data', (d) => chunks.push(d));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const reply = (status, obj) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+      const url = new URL(req.url, 'http://x');
+      const route = req.method + ' ' + url.pathname.slice(PREFIX.length);
+      st.requests.push({ route, headers: { ...req.headers }, raw });
+      if (!url.pathname.startsWith(PREFIX) || !ALL_ROUTES.includes(route)) return reply(404, { detail: 'Not Found' });
+      const [s, who] = verifyGw({ keys, method: req.method, target: url.pathname + url.search, headers: req.headers, body: raw, seen, nowS });
+      if (s !== 200) { st.refused.push(who); return reply(s, { detail: { code: who } }); }
+      if (OVERSIGHT_ROUTES.includes(route) && who.gw === 'TD-A') return reply(403, { detail: { code: 'oversight_endpoint_forbidden' } });
+      if (OWNER_ONLY.has(route)) return reply(403, { detail: { code: 'owner_only' } });
+      let body = {};
+      if (raw) { try { body = JSON.parse(raw); } catch { return reply(422, { detail: [{ type: 'json_invalid', loc: ['body'] }] }); } }
+      const errs = validate(route, body); if (errs) return reply(422, { detail: errs });
+      const h = H[route]; if (!h) return reply(501, { detail: { code: 'not_mocked' } });
+      try { return reply(200, h(who, body)); }
+      catch (e) { if (e instanceof HQError) { st.refused.push(e.code); return reply(e.status, { detail: { code: e.code, ...e.extra } }); } return reply(500, { detail: { code: 'mock_error' } }); }
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return {
+    state: st, url: 'http://127.0.0.1:' + server.address().port,
+    // owner-principal actions (the app / BFF), outside the gateway API
+    owner: {
+      approve: (id) => { st.approvals.get(id).status = 'approved'; },
+      bind: (agent_id, session_key, tenant_id, task_id, ttl = 3600) => { st.bindings.set(agent_id + '\n' + session_key, { tenant_id, task_id: task_id.toLowerCase(), bound_at: nowS(), expires_at: nowS() + ttl }); },
+      reconcile: (effect_id, result, found_ref) => { const e = [...st.effects.values()].find((x) => x.effect_id === effect_id); if (e.state !== 'unknown') throw new Error('effect_not_unknown'); e.state = result === 'found' ? 'confirmed' : 'not_found'; e.reconcile_result = result; if (found_ref) e.effect_ref = found_ref; return pub(e); },
+      kill: (scope, on = true) => { if (on) st.kill.add(scope); else st.kill.delete(scope); },
+      hold: (h) => st.holds.push({ active: true, ...h }),
+      budgetDeny: (agent) => st.budgetDeny.add(agent),
+      readiness: (agent, r) => st.agents.set(agent, r),
+      expireLeases: () => { for (const e of st.effects.values()) if (e.state === 'pending') e.lease_until = nowS() - 1; },
+    },
+    close: () => new Promise((r) => { server.close(() => r()); server.closeAllConnections?.(); }),
+  };
+}

@@ -1,7 +1,7 @@
 // BASHT HQ gateway-audit attestation (review point 2): signature, replay, and correlation with the Gateway's own audit ledger.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildClaims, signAttestation, createAttestationVerifier, createAuditCorrelator, createMockAuditLedger, createRpcAuditLedger, parseAttestation, AttestationRefused } from './hq-attestation.mjs';
+import { buildClaims, signAttestation, createAttestationVerifier, createAuditCorrelator, createMockAuditLedger, createRpcAuditLedger, parseAttestation, AttestationRefused } from '../lib/hq-attestation.mjs';
 
 const SECRET = 'gw-secret-td-a-0123456789-0123456789-abcdef';
 const OLD = 'gw-secret-td-a-previous-0123456789-0123456789';

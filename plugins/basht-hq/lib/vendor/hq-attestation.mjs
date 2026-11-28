@@ -26,8 +26,8 @@ export const ATTEST_HEADER = 'x-basht-attestation';
 export const MAX_SKEW_MS = 60_000;
 
 const FIELD = {
-  gw: /^[a-z0-9][a-z0-9_-]{0,63}$/,
-  agent: /^[a-z0-9][a-z0-9_-]{0,63}$/,
+  gw: /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/,                       // e.g. TD-A (the control plane's gateway names)
+  agent: /^[a-z][a-z0-9_-]{1,31}$/,                              // the control plane's agent-id grammar
   run: /^[A-Za-z0-9:_.-]{1,200}$/,
   call: /^[A-Za-z0-9:_.-]{1,200}$/,
   tool: /^[a-z0-9_]{1,128}$/,

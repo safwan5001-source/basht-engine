@@ -1,37 +1,39 @@
 // BASHT HQ — broker extension (review points 2, 4, 7; point 3's executor lives in hq-effects.mjs).
 //
-// OFF BY DEFAULT. daftra-broker-service.mjs constructs this router ONLY when BROKER_HQ_ENABLED=1; otherwise no route, check or
-// fetch wrapper below exists and the service behaves exactly as before.
+// OFF BY DEFAULT and OUTSIDE the Daftra skill bundle: lives in broker/hq/lib (/app/hq in the broker image). The broker service
+// (skills/basht-daftra/scripts/daftra-broker-service.mjs) loads it ONLY when BROKER_HQ_ENABLED=1.
 //
 // When enabled:
-//   * POST /v1/hq/web_fetch          `broker__web_fetch_allowlisted`: attested + audit-correlated agent identity, per-agent policy,
-//                                    kill switch, unified egress policy + DLP on the URL, every redirect hop re-checked.
-//   * POST /v1/hq/controls/push      signed controls snapshot pushed by the control plane (kill switches, oversight holds).
+//   * POST /v1/hq/web_fetch   `broker__web_fetch_allowlisted`: attested + audit-correlated identity, per-agent policy, kill switch,
+//                             unified egress policy + DLP on the URL, every redirect hop re-checked.
 //   * gate(...) for the existing Daftra routes: attested identity -> actor derived from the VERIFIED claims (never from body text),
-//     per-agent policy, kill switch, oversight holds (effectful only), stale-controls rule (effectful, new agents only).
+//     per-agent policy, and the control plane's POST /internal/v1/hq/preflight (kill switch, oversight hold, budget, readiness,
+//     tenant access, grant) — live for effectful requests (fail closed), cached for reads (only kill switch / paused blocks).
+//     Unattested legacy requests (today's skill path) get NO HQ control checks: their behaviour is unchanged.
 //   * wrapFetch(...) puts the broker's own Daftra traffic under the same egress module (`daftra` channel: host allowlist).
 //
 // Environment (all optional; never printed):
 //   BROKER_HQ_ENABLED=1                       turn the extension on (default off)
 //   BROKER_HQ_ATTESTATION=optional|required   Daftra routes: verify when present (default) / refuse unattested requests
-//   BROKER_HQ_GATEWAYS=td-a[,td-b]            gateway ids; secret in BROKER_HQ_GATEWAY_SECRET_<ID> (+ _PREVIOUS for rotation)
+//   BROKER_HQ_GATEWAYS=TD-A[,TD-B]            attesting gateways; key in BROKER_HQ_GATEWAY_SECRET_<ID> (TD_A) (+ _PREVIOUS)
 //   BROKER_HQ_AUDIT_CORRELATION=activity|activity+inspect|off   (default activity; needs an injected audit ledger client)
-//   BROKER_HQ_TENANT_ID                       tenant id of this broker's Daftra account (tenant-scope kill/holds)
+//   BROKER_HQ_TENANT_ID                       control-plane tenant id of this broker's Daftra account (^[a-z][a-z0-9-]{1,47}$)
+//   BROKER_HQ_CONTROL_PLANE_URL               safwan-api origin; requests signed basht-hq-gw-v1 with the key in
+//                                             BROKER_HQ_CP_SECRET_TD_A (= the control plane's HQ_GATEWAY_TDA_SECRET) and, for
+//                                             miyar/haseen, BROKER_HQ_CP_SECRET_TD_B. The broker asserts the VERIFIED agent only.
+//   BROKER_HQ_REQUIRE_SESSION_BINDING=0       opt out of the E-16 rule (default ON): an attested request of a NEW agent must come from a
+//                                             session the control plane bound to one task (POST /sessions/binding, PROPOSED), and may
+//                                             name only that task; the bound tenant must be this broker's tenant. Reads included.
 //   BROKER_HQ_EGRESS_ALLOWLISTS               JSON { agentId: [domain, ...] } (default: mizan/miyar official Saudi domains)
 //   BROKER_HQ_DLP_CANARIES                    comma-separated canary tokens
 //   BROKER_HQ_DLP_CUSTOMER_NAMES_FILE         JSON array of customer names (file, so names never sit in the environment)
-//   BROKER_HQ_CONTROLS_PUBLIC_KEY             PREFERRED: control plane's Ed25519 public key (PEM, not a secret) for controls snapshots
-//   BROKER_HQ_CONTROLS_SECRET                 fallback HMAC key (>= 32 chars) — must be a broker-only key, never the one on the TD-A host.
-//                                             With neither, every snapshot is refused => effectful requests of new agents stay blocked
-//   BROKER_HQ_CONTROL_PLANE_URL               optional: poll GET /v1/hq/controls (signed client, gateway id "broker",
-//                                             request secret in BROKER_HQ_CONTROL_PLANE_SECRET)
 import { readFileSync } from 'node:fs';
 import { createDlp } from './hq-dlp.mjs';
 import { createEgressPolicy, DEFAULT_AGENT_ALLOWLISTS, EgressRefused } from './hq-egress.mjs';
 import { ATTEST_HEADER, AttestationRefused, createAttestationVerifier, createAuditCorrelator } from './hq-attestation.mjs';
-import { createControlsCache } from './hq-controls.mjs';
+import { createPreflightCache, createBindingCache } from './hq-preflight.mjs';
 import { createAgentPolicy, DAFTRA_CMD_TOOLS, EFFECTFUL_RISKS } from './hq-agent-policy.mjs';
-import { createControlPlaneClient } from './hq-cp-client.mjs';
+import { createControlPlaneClient, OVERSIGHT_AGENTS } from './hq-cp-client.mjs';
 
 export class HqRefused extends Error {
   constructor(status, code, message) { super(message); this.name = 'HqRefused'; this.status = status; this.code = code; }
@@ -41,6 +43,8 @@ const WEB_FETCH_TOOL = 'broker__web_fetch_allowlisted';
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 const TEXT_TYPES = /^(text\/[a-z0-9.+-]+|application\/(json|xml|xhtml\+xml|rss\+xml|atom\+xml|ld\+json))(\s*;.*)?$/i;
+const TENANT_RE = /^[a-z][a-z0-9-]{1,47}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function hqConfigFromEnv(env = process.env) {
   const issues = [];
@@ -50,7 +54,7 @@ export function hqConfigFromEnv(env = process.env) {
   if (!['off', 'activity', 'activity+inspect'].includes(correlation)) issues.push('BROKER_HQ_AUDIT_CORRELATION must be off, activity or activity+inspect');
   const keys = {};
   for (const gw of String(env.BROKER_HQ_GATEWAYS ?? '').split(',').map((s) => s.trim()).filter(Boolean)) {
-    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(gw)) { issues.push('BROKER_HQ_GATEWAYS has an invalid id'); continue; }
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(gw)) { issues.push('BROKER_HQ_GATEWAYS has an invalid id'); continue; }
     const name = 'BROKER_HQ_GATEWAY_SECRET_' + gw.toUpperCase().replace(/-/g, '_');
     const list = [env[name], env[name + '_PREVIOUS']].filter((s) => typeof s === 'string' && s.length >= 32);
     if (!list.length) issues.push(name + ' is missing or shorter than 32 characters'); else keys[gw] = list;
@@ -67,14 +71,15 @@ export function hqConfigFromEnv(env = process.env) {
     try { const j = JSON.parse(readFileSync(env.BROKER_HQ_DLP_CUSTOMER_NAMES_FILE, 'utf8')); if (!Array.isArray(j)) throw new Error(); customerNames = j.filter((n) => typeof n === 'string'); }
     catch { issues.push('BROKER_HQ_DLP_CUSTOMER_NAMES_FILE is unreadable or not a JSON array'); }
   }
-  const tenantId = env.BROKER_HQ_TENANT_ID && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(env.BROKER_HQ_TENANT_ID) ? env.BROKER_HQ_TENANT_ID : null;
+  let tenantId = null;
+  if (env.BROKER_HQ_TENANT_ID) { if (TENANT_RE.test(env.BROKER_HQ_TENANT_ID)) tenantId = env.BROKER_HQ_TENANT_ID; else issues.push('BROKER_HQ_TENANT_ID is not a control-plane tenant id'); }
   return { enabled, attestation, correlation, keys, allowlists, canaries, customerNames, tenantId, issues };
 }
 
 /**
- * createHqRouter({ env, fetcher, now, log, audit, auditLedger, controls, controlsSecret, agentPolicy, sleep })
- *   auditLedger: { listActivity, inspectRun } (hq-attestation.mjs createRpcAuditLedger over an operator.read Gateway client)
- *   controls:    a createControlsCache() instance (else one is built that only receives pushes)
+ * createHqRouter({ env, fetcher, now, log, audit, auditLedger, controlPlane, sleep })
+ *   auditLedger:  { listActivity, inspectRun } (hq-attestation.mjs createRpcAuditLedger over an operator.read Gateway client)
+ *   controlPlane: { 'TD-A': client, 'TD-B'?: client } (hq-cp-client.mjs); else built from BROKER_HQ_CONTROL_PLANE_URL
  */
 export function createHqRouter(options = {}) {
   const env = options.env ?? process.env;
@@ -84,44 +89,68 @@ export function createHqRouter(options = {}) {
   const audit = (event, fields) => { try { const r = options.audit?.(event, fields); if (r?.catch) r.catch(() => {}); } catch { /* never break a request */ } };
   const issues = [...cfg.issues];
   if (cfg.correlation !== 'off' && !options.auditLedger) issues.push('audit correlation is enabled but no Gateway audit ledger client is configured');
-  let ready = issues.length === 0;
   const verifier = createAttestationVerifier({ keys: cfg.keys, now });
   const correlator = cfg.correlation === 'off' ? createAuditCorrelator({ mode: 'off' })
     : (options.auditLedger ? createAuditCorrelator({ ledger: options.auditLedger, mode: cfg.correlation, now, sleep: options.sleep, onConflict: (f) => audit('hq_attest_call_reused', f) }) : null);
   const policy = options.agentPolicy ?? createAgentPolicy();
-  const dlp = createDlp({ canaries: cfg.canaries, customerNames: cfg.customerNames });
+  const dlp = createDlp({ canaries: cfg.canaries, customerNames: cfg.customerNames, now });
   let tenantHost = null; try { tenantHost = new URL(env.DAFTRA_BASE_URL).hostname.toLowerCase(); } catch { /* not configured */ }
   const pdfHosts = String(env.DAFTRA_PDF_REDIRECT_HOSTS ?? '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
   const egress = createEgressPolicy({ allowlists: cfg.allowlists, dlp, audit, channels: { daftra: { hosts: [tenantHost, ...pdfHosts].filter(Boolean), domains: ['daftra.com'], dlp: false } } });
-  const pem = typeof env.BROKER_HQ_CONTROLS_PUBLIC_KEY === 'string' && env.BROKER_HQ_CONTROLS_PUBLIC_KEY.includes('-----BEGIN PUBLIC KEY-----') ? env.BROKER_HQ_CONTROLS_PUBLIC_KEY : undefined;
-  const controlsSecret = options.controlsSecret ?? pem ?? (typeof env.BROKER_HQ_CONTROLS_SECRET === 'string' && env.BROKER_HQ_CONTROLS_SECRET.length >= 32 ? env.BROKER_HQ_CONTROLS_SECRET : undefined);
-  let fetchSnapshot;
-  if (!options.controls && env.BROKER_HQ_CONTROL_PLANE_URL) {
-    try { const cp = createControlPlaneClient({ baseUrl: env.BROKER_HQ_CONTROL_PLANE_URL, gatewayId: 'broker', secretEnv: 'BROKER_HQ_CONTROL_PLANE_SECRET', env, fetcher: options.fetcher ?? fetch }); fetchSnapshot = () => cp.getControls(); }
-    catch { issues.push('BROKER_HQ_CONTROL_PLANE_URL is invalid'); }
-  }
-  const controls = options.controls ?? createControlsCache({ secret: controlsSecret, fetchSnapshot, now, log });
   const rawFetch = options.fetcher ?? fetch;
+
+  let cps = options.controlPlane ?? null;
+  if (!cps && env.BROKER_HQ_CONTROL_PLANE_URL) {
+    try {
+      cps = { 'TD-A': createControlPlaneClient({ baseUrl: env.BROKER_HQ_CONTROL_PLANE_URL, gateway: 'TD-A', secretEnv: 'BROKER_HQ_CP_SECRET_TD_A', env, fetcher: rawFetch, now }) };
+      if (env.BROKER_HQ_CP_SECRET_TD_B) cps['TD-B'] = createControlPlaneClient({ baseUrl: env.BROKER_HQ_CONTROL_PLANE_URL, gateway: 'TD-B', secretEnv: 'BROKER_HQ_CP_SECRET_TD_B', env, fetcher: rawFetch, now });
+    } catch { issues.push('BROKER_HQ_CONTROL_PLANE_URL is invalid'); cps = null; }
+  }
+  if (cps && !cfg.tenantId) issues.push('BROKER_HQ_TENANT_ID is required with a control plane');
+  // one routing client: miyar/haseen are asserted through TD-B, everyone else through TD-A (the control plane's binding rule)
+  const pick = (agent) => { const c = cps?.[OVERSIGHT_AGENTS.includes(agent) ? 'TD-B' : 'TD-A']; if (!c) { const e = new Error('no control-plane key for this gateway'); e.code = 'CP_NOT_CONFIGURED'; throw e; } return c; };
+  const routed = cps ? {
+    preflight: async (agent, body, o) => pick(agent).preflight(agent, body, o),
+    getSessionBinding: async (agent, body, o) => pick(agent).getSessionBinding(agent, body, o),
+  } : null;
+  const preflight = createPreflightCache({ cp: routed, now, log });
+  const bindings = createBindingCache({ cp: routed, now });
+  const requireBinding = env.BROKER_HQ_REQUIRE_SESSION_BINDING !== '0';
+  const ready = issues.length === 0;
 
   async function verifyIdentity(req, path, rawBody, tool) {
     if (!ready || !correlator) throw new HqRefused(503, 'HQ_NOT_READY', 'HQ broker extension is not fully configured');
     let claims;
     try { claims = verifier.verify({ header: req.headers[ATTEST_HEADER], method: req.method, path, body: rawBody, expectTool: tool }); await correlator.correlate(claims); }
     catch (e) {
-      if (e instanceof AttestationRefused) { audit('hq_attest_refused', { code: e.code, tool, agent: safeAgent(e, claims) }); throw new HqRefused(e.code === 'AUDIT_UNAVAILABLE' ? 503 : 401, e.code, e.message); }
+      if (e instanceof AttestationRefused) { audit('hq_attest_refused', { code: e.code, tool, agent: claims?.agent ?? null }); throw new HqRefused(e.code === 'AUDIT_UNAVAILABLE' ? 503 : 401, e.code, e.message); }
       throw e;
     }
     return claims;
   }
-  const safeAgent = (_e, claims) => claims?.agent ?? null;
 
-  function checkControls({ agentId, taskId, effectful, attested }) {
-    const kill = controls.isKilled({ agentId: attested ? agentId : undefined, tenantId: cfg.tenantId ?? undefined });
-    if (kill) { audit('hq_kill_switch_block', { agent: agentId ?? null, scope: kill.scope }); throw new HqRefused(423, 'KILL_SWITCH', 'stopped by the kill switch (' + kill.scope + ')'); }
-    if (!effectful) return;
-    const hold = controls.activeHold({ agentId: attested ? agentId : undefined, tenantId: cfg.tenantId ?? undefined, taskId: attested ? taskId || undefined : undefined });
-    if (hold) { audit('hq_oversight_hold_block', { agent: agentId ?? null, hold_id: hold.hold_id, scope: hold.scope }); throw new HqRefused(423, 'OVERSIGHT_HOLD', 'blocked by oversight hold ' + hold.hold_id + ' (effectful actions only)'); }
-    if (attested && agentId !== 'main' && !controls.fresh()) { audit('hq_controls_stale_block', { agent: agentId }); throw new HqRefused(503, 'CONTROLS_STALE', 'kill-switch/hold state is stale: effectful actions of new agents are blocked'); }
+  /** E-16: returns the task the request is bound to (claims.task may only repeat it). main is the coordinator and is not bound. */
+  async function boundTask(claims) {
+    if (!requireBinding || claims.agent === 'main') return claims.task;
+    let b;
+    try { b = await bindings.get(claims.agent, claims.session); }
+    catch (e) { throw new HqRefused(503, e?.code === 'CP_NOT_CONFIGURED' ? 'CP_NOT_CONFIGURED' : 'CP_UNAVAILABLE', 'session binding could not be checked (fail closed)'); }
+    if (!claims.session || !b) { audit('hq_session_not_bound', { agent: claims.agent }); throw new HqRefused(403, 'SESSION_NOT_BOUND', 'this session is not bound to a control-plane task'); }
+    if (b.tenant_id !== cfg.tenantId) { audit('hq_tenant_not_bound', { agent: claims.agent }); throw new HqRefused(403, 'TENANT_NOT_BOUND', 'the bound task belongs to another tenant than this broker'); }
+    if (claims.task && claims.task.toLowerCase() !== b.task_id) { audit('hq_task_not_bound', { agent: claims.agent }); throw new HqRefused(403, 'TASK_NOT_BOUND', 'task is not the task bound to this session'); }
+    return b.task_id;
+  }
+
+  async function checkControls({ agentId, taskId, effectful, operation }) {
+    if (!effectful) {
+      const st = preflight.agentState(agentId);
+      if (st.blockReads) { audit('hq_kill_switch_block', { agent: agentId, code: st.blockReads.code }); throw new HqRefused(423, st.blockReads.code, st.blockReads.reason); }
+      return;
+    }
+    let denial;
+    try { denial = await preflight.live({ agentId, tenantId: cfg.tenantId ?? undefined, taskId: taskId && UUID_RE.test(taskId) ? taskId.toLowerCase() : undefined, operation }); }
+    catch (e) { audit('hq_preflight_unavailable', { agent: agentId, code: e?.code ?? 'error' }); throw new HqRefused(503, e?.code === 'CP_NOT_CONFIGURED' ? 'CP_NOT_CONFIGURED' : 'CP_UNAVAILABLE', 'control plane preflight failed: effectful action refused (fail closed)'); }
+    if (denial) { audit(denial.code === 'OVERSIGHT_HOLD' ? 'hq_oversight_hold_block' : 'hq_preflight_block', { agent: agentId, code: denial.code, reasons: denial.reasons }); throw new HqRefused(423, denial.code, denial.reason); }
   }
 
   /** Gate for the existing Daftra routes. Returns { actor, claims } (claims null for an accepted unattested legacy request). */
@@ -131,12 +160,13 @@ export function createHqRouter(options = {}) {
     const effectful = EFFECTFUL_RISKS.has(policy.riskOf(map.op));
     if (!req.headers[ATTEST_HEADER]) {
       if (cfg.attestation === 'required') { audit('hq_attest_refused', { code: 'ATTEST_MISSING', tool: map.tool }); throw new HqRefused(401, 'ATTEST_MISSING', 'this broker requires an attested agent identity'); }
-      checkControls({ effectful, attested: false });
-      return { actor: 'agent:unattested', claims: null };                       // NOT the free-text body actor
+      return { actor: 'agent:unattested', claims: null };                       // NOT the free-text body actor; no HQ checks
     }
     const claims = await verifyIdentity(req, path, rawBody, map.tool);
     if (!policy.allows(claims.agent, map.op)) { audit('hq_policy_refused', { agent: claims.agent, op: map.op }); throw new HqRefused(403, 'AGENT_NOT_ALLOWED', `${claims.agent} may not use ${map.op}`); }
-    checkControls({ agentId: claims.agent, taskId: claims.task, effectful, attested: true });
+    const task = await boundTask(claims);
+    // grants are checked for the new agents; main keeps today's grant-free Daftra proposals (operator approval in the console)
+    await checkControls({ agentId: claims.agent, taskId: task, effectful, operation: effectful && claims.agent !== 'main' ? map.tool : undefined });
     return { actor: policy.actorFor(claims), claims };
   }
 
@@ -144,7 +174,8 @@ export function createHqRouter(options = {}) {
     if (!body || typeof body !== 'object' || typeof body.url !== 'string' || Object.keys(body).some((k) => !['url', 'task_id'].includes(k))) throw new HqRefused(400, 'BAD_REQUEST', 'body must be {url, task_id?}');
     if (body.task_id !== undefined && body.task_id !== claims.task) throw new HqRefused(400, 'TASK_MISMATCH', 'task_id does not match the attested task');
     if (!policy.allows(claims.agent, 'web_fetch')) { audit('hq_policy_refused', { agent: claims.agent, op: 'web_fetch' }); throw new HqRefused(403, 'AGENT_NOT_ALLOWED', `${claims.agent} may not use web_fetch`); }
-    checkControls({ agentId: claims.agent, taskId: claims.task, effectful: false, attested: true });
+    const task = await boundTask(claims);
+    await checkControls({ agentId: claims.agent, taskId: task, effectful: false });
     let url;
     try { url = egress.assertUrl(claims.agent, body.url); } catch (e) { if (e instanceof EgressRefused) throw new HqRefused(403, e.code, e.message); throw e; }
     let res; let hops = 0;
@@ -164,23 +195,16 @@ export function createHqRouter(options = {}) {
     return { status: res.status, url: url.origin + url.pathname, content_type: type.slice(0, 100), truncated, text: buf.subarray(0, MAX_FETCH_BYTES).toString('utf8') };
   }
 
-  ready = issues.length === 0;
-  const ROUTES = new Set(['/v1/hq/web_fetch', '/v1/hq/controls/push']);
+  const ROUTES = new Set(['/v1/hq/web_fetch']);
   return {
-    enabled: cfg.enabled, ready, issues, controls, egress, cfg,
-    start: () => controls.start?.(),
-    stop: () => controls.stop?.(),
+    enabled: cfg.enabled, ready, issues, egress, cfg, preflight, bindings,
+    start: () => {}, stop: () => {},
     ownsPath: (p) => cfg.enabled && ROUTES.has(p),
     gate,
     wrapFetch: (f) => egress.wrapFetch(f, 'daftra'),
     /** Returns { status, body } for an HQ route; the service writes the JSON reply. */
     async handle({ req, path, rawBody, body }) {
       try {
-        if (path === '/v1/hq/controls/push') {
-          const ok = body && typeof body === 'object' && controls.applyPush(body.snapshot, body.signature);
-          audit(ok ? 'hq_controls_pushed' : 'hq_controls_push_refused', { version: body?.snapshot?.version ?? null });
-          return ok ? { status: 200, body: { ok: true, result: controls.state() } } : { status: 400, body: { ok: false, error: 'snapshot refused', refused: 'BAD_SNAPSHOT' } };
-        }
         const claims = await verifyIdentity(req, path, rawBody, WEB_FETCH_TOOL);
         return { status: 200, body: { ok: true, result: await webFetch(claims, body) } };
       } catch (e) {

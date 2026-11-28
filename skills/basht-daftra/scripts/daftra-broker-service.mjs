@@ -31,7 +31,6 @@ import { reviewLines } from './daftra-approve.mjs';
 import { validateRequest } from './daftra-broker.mjs';
 import { createOperatorAuth, constantTimeEqual, totpBase32, otpauthUri } from './daftra-operator-auth.mjs';
 import { validateGet, performGet, validateInvoicePdfRequest, fetchInvoicePdf, BadRead } from './daftra-broker-reads.mjs';
-import { createHqRouter, HqRefused } from './hq-broker-router.mjs';
 
 const MAX_API_BODY = 256 * 1024;
 const MAX_FORM_BODY = 16 * 1024;
@@ -126,7 +125,9 @@ const STATUS_OUTCOME = Object.freeze({
 // ---------------------------------------------------------------------------------------------------------------
 // the service
 // ---------------------------------------------------------------------------------------------------------------
-// options: { env, fetcher, now, log, publicHost, privateHost }
+// options: { env, fetcher, now, log, publicHost, privateHost, hqModule? }
+// hqModule: the BASHT HQ extension (broker/hq/lib/hq-broker-router.mjs), INJECTED — this skill bundle contains no HQ code. The CLI
+// entry below loads it only when BROKER_HQ_ENABLED=1; without the flag (or without the module) nothing HQ-related exists.
 export function createBrokerService(options = {}) {
   const env = { ...(options.env ?? process.env) };
   let fetcher = options.fetcher ?? fetch;                // replaced by the HQ egress-governed wrapper only when BROKER_HQ_ENABLED=1
@@ -212,9 +213,11 @@ export function createBrokerService(options = {}) {
     });
   }
   // ---- BASHT HQ extension (OFF unless BROKER_HQ_ENABLED=1: with the flag unset `hq` is null and nothing below changes) -----
-  const hq = env.BROKER_HQ_ENABLED === '1'
-    ? createHqRouter({ env, fetcher, now, log: (o) => log(o), audit: (event, fields) => audit(event, fields), auditLedger: options.hqAuditLedger, controls: options.hqControls, sleep: options.hqSleep })
+  const hqModule = env.BROKER_HQ_ENABLED === '1' ? options.hqModule ?? null : null;
+  const hq = hqModule
+    ? hqModule.createHqRouter({ env, fetcher, now, log: (o) => log(o), audit: (event, fields) => audit(event, fields), auditLedger: options.hqAuditLedger, controlPlane: options.hqControlPlane, sleep: options.hqSleep })
     : null;
+  const HqRefused = hqModule?.HqRefused ?? class {};
   if (hq) fetcher = hq.wrapFetch(fetcher);               // the broker's own Daftra traffic goes through the egress module too
   const auditThrottled = (key, event, fields, everyMs = 60_000) => {
     const t = now(); if (t - (lastAuditKey.get(key) ?? 0) < everyMs) return Promise.resolve();
@@ -819,6 +822,7 @@ export function createBrokerService(options = {}) {
     const pub = await listenOn(publicServer, pubPort, options.publicHost ?? env.BROKER_PUBLIC_HOST ?? '::');
     const priv = await listenOn(privateServer, privPort, options.privateHost ?? env.BROKER_PRIVATE_HOST ?? '::');
     timer = setInterval(() => { flushAgg(); prune().catch(() => {}); }, 60_000); timer.unref?.();
+    if (env.BROKER_HQ_ENABLED === '1' && !hq) log({ level: 'warn', msg: 'BROKER_HQ_ENABLED=1 but the HQ module is not installed: HQ is OFF' });
     if (hq) { hq.start(); log({ level: hq.ready ? 'info' : 'warn', msg: hq.ready ? 'HQ extension enabled' : 'HQ extension enabled but NOT ready: HQ routes and attested requests are refused', issues: hq.issues }); }
     return { public: pub, private: priv };
   }
@@ -853,8 +857,20 @@ export async function readAudit({ stateDir, secret }) {
   return out;
 }
 
+// The HQ extension lives OUTSIDE this skill bundle (so skill-sync never copies it to an agent workspace): /app/hq/ in the broker image
+// (Dockerfile.broker), broker/hq/lib/ in the repository. Loaded only when the flag is on.
+export async function loadHqModule(env = process.env) {
+  if (env.BROKER_HQ_ENABLED !== '1') return null;
+  for (const rel of ['../hq/hq-broker-router.mjs', '../../../broker/hq/lib/hq-broker-router.mjs']) {
+    const url = new URL(rel, import.meta.url);
+    try { lstatSync(url); } catch { continue; }
+    return import(url.href);
+  }
+  return null;
+}
+
 if (process.argv[1] && import.meta.url === new URL('file://' + resolve(process.argv[1])).href) {
-  const service = createBrokerService();
+  const service = createBrokerService({ hqModule: await loadHqModule() });
   try {
     const addr = await service.listen();
     console.log(JSON.stringify({ ok: true, svc: 'basht-broker', configured: service.configured, writes_enabled: service.writesEnabled(), public_port: addr.public.port, private_port: addr.private.port }));

@@ -52,8 +52,8 @@ if docker info >/dev/null 2>&1; then
 else
   skip "backup tests (src/backup*.test.mjs)" "need a Docker daemon for process inspection: run in GitHub Actions or 'bash scripts/run-backup-tests.sh'"
 fi
-# BASHT HQ prototype (inert: not installed by any boot path; broker routes behind BROKER_HQ_ENABLED, default off)
-step "basht-hq plugin + HQ broker modules (offline)" node --test plugins/basht-hq/test/*.test.mjs
+# BASHT HQ prototype (inert: plugin not installed by any boot path; broker extension in broker/hq, loaded only with BROKER_HQ_ENABLED=1)
+step "basht-hq plugin + HQ broker extension (offline)" node --test plugins/basht-hq/test/*.test.mjs broker/hq/test/*.test.mjs
 step "packaging + security invariants" node --test scripts/check-dockerfiles.mjs scripts/test-entrypoint.mjs scripts/check-security-invariants.mjs
 step "marketing installer: synthetic safety and idempotence" node --test scripts/test-marketing-installer.mjs
 

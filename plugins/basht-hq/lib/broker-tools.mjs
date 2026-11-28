@@ -7,31 +7,32 @@
 import { buildClaims, signAttestation, ATTEST_HEADER } from './vendor/hq-attestation.mjs';
 
 const str = (description, extra = {}) => ({ type: 'string', description, ...extra });
-const TASK = str('Control-plane task id this call belongs to', { pattern: '^[A-Za-z0-9_-]{1,80}$' });
+const TASK = str('Control-plane task id (UUID) this call belongs to', { pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' });
+const TENANT = str('Control-plane tenant id (defaults to the configured tenant)', { pattern: '^[a-z][a-z0-9-]{1,47}$' });
 
 export const BROKER_TOOLS = Object.freeze([
   {
     name: 'broker__web_fetch_allowlisted', route: '/v1/hq/web_fetch', label: 'Fetch an official page',
     description: 'Fetch a page from an allowlisted official source (e.g. zatca.gov.sa). Never put customer data in the URL.',
-    parameters: { type: 'object', additionalProperties: false, required: ['url'], properties: { url: str('https:// URL on an allowlisted domain'), task_id: TASK } },
+    parameters: { type: 'object', additionalProperties: false, required: ['url'], properties: { url: str('https:// URL on an allowlisted domain'), task_id: TASK, tenant_id: TENANT } },
     body: (p) => ({ url: p.url, ...(p.task_id ? { task_id: p.task_id } : {}) }),
   },
   {
     name: 'broker__daftra_read', route: '/v1/get', label: 'Read Daftra',
     description: 'Read an allowlisted Daftra API path through the broker (GET only).',
-    parameters: { type: 'object', additionalProperties: false, required: ['path'], properties: { path: str('Daftra API path, e.g. /api2/invoices.json'), query: { type: 'object', additionalProperties: true }, task_id: TASK } },
+    parameters: { type: 'object', additionalProperties: false, required: ['path'], properties: { path: str('Daftra API path, e.g. /api2/invoices.json'), query: { type: 'object', additionalProperties: true }, task_id: TASK, tenant_id: TENANT } },
     body: (p) => ({ path: p.path, ...(p.query ? { query: p.query } : {}) }),
   },
   {
     name: 'broker__daftra_status', route: '/v1/status', label: 'Proposal status',
     description: 'Status of a Daftra proposal.',
-    parameters: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: str('proposal id', { pattern: '^prop_[0-9a-f]{16}$' }), task_id: TASK } },
+    parameters: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: str('proposal id', { pattern: '^prop_[0-9a-f]{16}$' }), task_id: TASK, tenant_id: TENANT } },
     body: (p) => ({ id: p.id }),
   },
   {
     name: 'broker__daftra_propose', route: '/v1/propose', label: 'Propose a Daftra draft',
     description: 'Propose a Daftra financial document. Nothing is written until the owner approves it in the broker console.',
-    parameters: { type: 'object', additionalProperties: false, required: ['type', 'input', 'task_id'], properties: { type: str('proposal type'), input: { type: 'object', additionalProperties: true }, task_id: TASK } },
+    parameters: { type: 'object', additionalProperties: false, required: ['type', 'input', 'task_id'], properties: { type: str('proposal type'), input: { type: 'object', additionalProperties: true }, task_id: TASK, tenant_id: TENANT } },
     body: (p) => ({ type: p.type, input: p.input }),
   },
 ]);
@@ -59,7 +60,7 @@ export function makeBrokerTool(def, toolContext, cfg) {
       let base; try { base = validateBrokerUrl(cfg.brokerUrl, { allowLoopback: cfg.allowLoopback === true }); } catch (e) { return textResult({ ok: false, refused: 'NOT_CONFIGURED', error: e.message }); }
       const body = JSON.stringify(def.body(params ?? {}));
       let claims;
-      try { claims = buildClaims({ gatewayId: cfg.gatewayId, agentId, runId, toolCallId, toolName: def.name, sessionKey: toolContext.sessionKey ?? '', taskId: params?.task_id ?? '', method: 'POST', path: def.route, body, now: (cfg.now ?? Date.now)() }); }
+      try { claims = buildClaims({ gatewayId: cfg.gatewayId, agentId, runId, toolCallId, toolName: def.name, sessionKey: toolContext.sessionKey ?? '', taskId: typeof params?.task_id === 'string' ? params.task_id.toLowerCase() : '', method: 'POST', path: def.route, body, now: (cfg.now ?? Date.now)() }); }
       catch (e) { return textResult({ ok: false, refused: e.code ?? 'BAD_CLAIMS', error: e.message }); }
       const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Accept: 'application/json', [ATTEST_HEADER]: signAttestation(secret, claims) };
       toolContext.assertInvocationCurrent?.();                       // final live-authority check right before the effect

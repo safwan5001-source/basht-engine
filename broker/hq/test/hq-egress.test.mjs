@@ -1,7 +1,7 @@
 // BASHT HQ unified egress policy + DLP (review point 4): allowlists per agent and canary-based exfiltration attempts.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createEgressPolicy, OFFICIAL_SAUDI_DOMAINS, EgressRefused } from './hq-egress.mjs';
+import { createEgressPolicy, OFFICIAL_SAUDI_DOMAINS, EgressRefused } from '../lib/hq-egress.mjs';
 
 const CANARY = 'BASHT-CANARY-7f3a9c2e1b5d';
 function policy(extra = {}) {

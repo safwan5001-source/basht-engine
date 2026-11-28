@@ -27,6 +27,8 @@ RUN groupadd --system --gid 10001 broker \
 WORKDIR /app
 # Only the skill scripts (tests are excluded by .dockerignore).
 COPY skills/basht-daftra/scripts ./scripts
+# BASHT HQ extension (inert unless BROKER_HQ_ENABLED=1). Kept outside the skill bundle so skill-sync never ships it to an agent.
+COPY broker/hq/lib ./hq
 COPY --chmod=755 broker-entrypoint.sh /usr/local/bin/broker-entrypoint.sh
 
 # Public operator console port. The PRIVATE agent API (BROKER_PRIVATE_PORT, default 8081) is intentionally NOT

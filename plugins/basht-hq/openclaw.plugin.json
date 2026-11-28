@@ -56,31 +56,41 @@
         ],
         "default": "main-fast-path"
       },
-      "gatewayId": {
+      "gateway": {
         "type": "string",
-        "description": "this Gateway's id in attestations and control-plane requests",
-        "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        "enum": [
+          "TD-A",
+          "TD-B"
+        ],
+        "default": "TD-A",
+        "description": "the control plane's gateway principal (x-hq-gw) and the attestation gateway id"
       },
       "controlPlaneUrl": {
         "type": "string",
-        "description": "https:// control-plane origin (http only for loopback / *.railway.internal)"
+        "description": "safwan-api origin (routes under /internal/v1/hq); https, http only for loopback / *.railway.internal"
+      },
+      "cpSecretEnv": {
+        "type": "string",
+        "default": "BASHT_HQ_CP_SECRET",
+        "pattern": "^[A-Z][A-Z0-9_]{2,63}$",
+        "description": "NAME of the env var holding the control plane's gateway key (HQ_GATEWAY_TDA_SECRET value)"
+      },
+      "defaultTenantId": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{1,47}$",
+        "description": "tenant used when a tool call carries no tenant_id"
+      },
+      "preflightTtlMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 60000,
+        "default": 5000,
+        "description": "cache for the agent-scope preflight used by READ tools (effectful tools always preflight live)"
       },
       "secretEnv": {
         "type": "string",
-        "description": "NAME of the env var holding the per-gateway secret",
+        "description": "NAME of the env var holding the broker attestation key (per gateway)",
         "default": "BASHT_HQ_GATEWAY_SECRET",
-        "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
-      },
-      "controlsPublicKeyEnv": {
-        "type": "string",
-        "description": "NAME of the env var holding the control plane's Ed25519 public key (PEM) for controls snapshots (preferred)",
-        "default": "BASHT_HQ_CONTROLS_PUBLIC_KEY",
-        "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
-      },
-      "controlsSecretEnv": {
-        "type": "string",
-        "description": "NAME of the env var holding an HMAC key for controls snapshots (fallback, lab only: it is readable on the agent host)",
-        "default": "BASHT_HQ_CONTROLS_SECRET",
         "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
       },
       "brokerUrl": {
@@ -98,18 +108,6 @@
         "default": false,
         "description": "tests only"
       },
-      "pollIntervalMs": {
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 60000,
-        "default": 5000
-      },
-      "staleAfterMs": {
-        "type": "integer",
-        "minimum": 2000,
-        "maximum": 300000,
-        "default": 15000
-      },
       "cpTimeoutMs": {
         "type": "integer",
         "minimum": 200,
@@ -119,6 +117,22 @@
       "exportMainNative": {
         "type": "boolean",
         "default": false
+      },
+      "agentAllowlists": {
+        "type": "object",
+        "description": "E-07: per-agent allowlist of hq__/broker__ tools (exact names or trailing *), enforced on every invocation path incl. operator tools.invoke",
+        "additionalProperties": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,127}\\*?$"
+          }
+        }
+      },
+      "requireSessionBinding": {
+        "type": "boolean",
+        "default": true,
+        "description": "E-16: new agents' governed calls (reads included) must come from a session the control plane bound to one task"
       },
       "egress": {
         "type": "object",

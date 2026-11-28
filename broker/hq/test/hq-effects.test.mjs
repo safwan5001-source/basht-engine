@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createMemoryEffectLedger, createFileEffectLedger, createControlPlaneEffectLedger, executeEffect, reconcileEffect, recoverInFlight, effectKey, payloadDigest, fingerprintOf, effectIdOf,
-  EffectRejected, createDaftraDraftTarget } from './hq-effects.mjs';
+import { createMemoryEffectLedger, createFileEffectLedger, executeEffect, reconcileEffect, recoverInFlight, effectKey, payloadDigest, fingerprintOf, effectIdOf,
+  EffectRejected, createDaftraDraftTarget } from '../lib/hq-effects.mjs';
 
 // Mock Daftra: drafts carry `notes`; it can "crash after send" (record the draft, then fail to answer).
 function mockDaftra() {
@@ -167,13 +167,4 @@ test('keys, ids and the reconcile grace period', async () => {
   clock.t += 61_000;
   assert.equal((await reconcileEffect({ ledger, key: r.key, lookup: async () => ({ found: false }), minAgeMs: 60_000, now: () => clock.t })).status, 'not_found');
 });
-
-test('control-plane effects adapter speaks the assumed endpoints and maps 409 to a conflict', async () => {
-  const calls = [];
-  const client = { async request(m, p, b) { calls.push([m, p]); if (p.endsWith('/transition')) throw Object.assign(new Error('state changed'), { status: 409, code: 'EFFECT_CONFLICT' }); if (m === 'GET' && p.startsWith('/v1/hq/effects/')) throw Object.assign(new Error('nf'), { status: 404 }); return { created: true, record: b.record }; } };
-  const l = createControlPlaneEffectLedger({ client });
-  assert.equal((await l.reserve({ key: 'k' })).created, true);
-  assert.equal(await l.get('k'), null);
-  await assert.rejects(l.transition('k', ['reserved'], { state: 'in_flight' }), (e) => e.code === 'EFFECT_CONFLICT');
-  assert.deepEqual(calls.map((c) => c[0] + ' ' + c[1]), ['POST /v1/hq/effects/reserve', 'GET /v1/hq/effects/k', 'POST /v1/hq/effects/k/transition']);
-});
+// The control-plane-backed executor (executeEffectViaControlPlane) is covered by hq-cp-contract.test.mjs.

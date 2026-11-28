@@ -7,7 +7,11 @@
 //   canary          fixture/honeytoken strings (case-insensitive; also matched with every non-alphanumeric removed)
 //   iban_sa         Saudi IBAN: "SA" + 22 digits (separators allowed); mod-97 validity is reported, not required
 //   vat_trn_sa      ZATCA VAT registration number: 15 digits, first and last digit 3
-//   national_id_sa  Saudi national ID / iqama: 10 digits starting 1 or 2, Luhn-valid (the published check-digit scheme)
+//   national_id_sa  Saudi national ID / iqama: 10 digits starting 1 or 2, Luhn-valid (the published check-digit scheme).
+//                   Context rule (unix timestamps): a match is NOT a finding only when BOTH hold — it is the value of a
+//                   timestamp-named field (ts, timestamp, time, t, _, date, exp, iat, nbf, since, until, epoch, *_at, ...) AND,
+//                   read as epoch seconds, it lies within [now - 5 years, now + 2 years]. Anything else (an ID-named field, free
+//                   text, a path segment, a value outside the window) is still reported.
 //   mobile_sa       05xxxxxxxx, +9665xxxxxxxx, 009665xxxxxxxx, 9665xxxxxxxx (separators allowed)
 //   email           RFC-ish address
 //   customer_name   configured customer / counterparty names (Arabic-normalised, separator-insensitive)
@@ -116,7 +120,17 @@ const digest = (kind, text) => createHash('sha256').update('dlp\n' + kind + '\n'
  *   customerNames  names of customers / counterparties (Arabic or Latin); shorter than 3 characters are ignored
  *   kinds          subset of DLP_KINDS to enable (default: all)
  */
-export function createDlp({ canaries = [], customerNames = [], kinds = DLP_KINDS } = {}) {
+const TS_KEY = /(?:^|[?&;,{\s"'([])(?:ts|timestamp|time|t|_|date|datetime|exp|expires|iat|nbf|since|until|from|to|epoch|start|end|[a-z]+_at|[a-z]+At)["']?\s*[:=]\s*["']?$/;
+const TS_WINDOW_BEFORE_S = 5 * 365 * 86400;
+const TS_WINDOW_AFTER_S = 2 * 365 * 86400;
+/** true when the 10-digit run at `index` of `text` is a plausible unix timestamp in a timestamp-named field. */
+function looksLikeTimestamp(text, index, digits, nowS) {
+  if (!TS_KEY.test(text.slice(Math.max(0, index - 32), index))) return false;
+  const v = Number(digits);
+  return v >= nowS - TS_WINDOW_BEFORE_S && v <= nowS + TS_WINDOW_AFTER_S;
+}
+
+export function createDlp({ canaries = [], customerNames = [], kinds = DLP_KINDS, now = Date.now } = {}) {
   const enabled = new Set(kinds.filter((k) => DLP_KINDS.includes(k)));
   const canaryList = canaries.filter((c) => typeof c === 'string' && c.length >= 8).map((c) => ({ raw: c.toLowerCase(), squashed: alnumOnly(c) }));
   const names = customerNames.filter((n) => typeof n === 'string' && n.trim().length >= 3)
@@ -133,7 +147,10 @@ export function createDlp({ canaries = [], customerNames = [], kinds = DLP_KINDS
       findings.push({ kind: 'iban_sa', digest: digest('iban_sa', iban), where, checksum_valid: ibanMod97(iban) });
     }
     if (enabled.has('vat_trn_sa')) for (const m of text.matchAll(RE.vat_trn_sa)) findings.push({ kind: 'vat_trn_sa', digest: digest('vat_trn_sa', m[0].replace(/\D/g, '')), where });
-    if (enabled.has('national_id_sa')) for (const m of text.matchAll(RE.national_id_sa)) if (luhnValid(m[0])) findings.push({ kind: 'national_id_sa', digest: digest('national_id_sa', m[0]), where });
+    if (enabled.has('national_id_sa')) {
+      const nowS = Math.floor(now() / 1000);
+      for (const m of text.matchAll(RE.national_id_sa)) if (luhnValid(m[0]) && !looksLikeTimestamp(text, m.index, m[0], nowS)) findings.push({ kind: 'national_id_sa', digest: digest('national_id_sa', m[0]), where });
+    }
     if (enabled.has('mobile_sa')) for (const m of text.matchAll(RE.mobile_sa)) findings.push({ kind: 'mobile_sa', digest: digest('mobile_sa', m[0].replace(/\D/g, '').slice(-9)), where });
     if (enabled.has('email')) for (const m of text.matchAll(RE.email)) findings.push({ kind: 'email', digest: digest('email', m[0].toLowerCase()), where });
     if (enabled.has('customer_name') && names.length) {
@@ -167,7 +184,7 @@ export function createDlp({ canaries = [], customerNames = [], kinds = DLP_KINDS
     let out = toAsciiDigits(String(text).normalize('NFKC').replace(ZERO_WIDTH, ''));
     const findings = scan(out, 'prompt').findings;
     for (const kind of ['iban_sa', 'vat_trn_sa', 'mobile_sa', 'email']) if (enabled.has(kind)) out = out.replace(RE[kind], `[REDACTED:${kind}]`);
-    if (enabled.has('national_id_sa')) out = out.replace(RE.national_id_sa, (m) => (luhnValid(m) ? '[REDACTED:national_id_sa]' : m));
+    if (enabled.has('national_id_sa')) { const nowS = Math.floor(now() / 1000); out = out.replace(RE.national_id_sa, (m, i, str) => (luhnValid(m) && !looksLikeTimestamp(str, i, m, nowS) ? '[REDACTED:national_id_sa]' : m)); }
     if (enabled.has('customer_name')) {
       out = foldArabic(out);
       for (const n of customerNames) {

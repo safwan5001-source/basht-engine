@@ -7,13 +7,13 @@
 //   risk     read | egress | internal-write | financial | external-effect | cost
 //   task     'required' | 'optional' | 'none'   — effectful tools must name a control-plane task (params.task_id)
 //   grant    true => an active grant for (agent, tenant, task, tool) is required
-//   budget   true => the agent's budget is checked (cost tools above budget go to approval at the broker, others are blocked)
+//   (budget, kill switch, holds, readiness and tenant access are decided by the control plane's preflight for every effectful tool)
 //   allow    optional list of the only agents that may use the tool; deny: agents that may never use it
 //   egress   'url' | 'query' — the param that leaves the trust domain (checked by the egress policy + DLP in the hook)
 export const RISK_CLASSES = Object.freeze(['read', 'egress', 'internal-write', 'financial', 'external-effect', 'cost']);
 export const EFFECTFUL = new Set(['internal-write', 'financial', 'external-effect', 'cost']);
 
-const R = (risk, o = {}) => Object.freeze({ risk, task: 'none', grant: false, budget: false, ...o });
+const R = (risk, o = {}) => Object.freeze({ risk, task: 'none', grant: false, ...o });
 const NEW_ONLY = ['main'];
 
 export const RISK_TABLE = Object.freeze({
@@ -42,7 +42,7 @@ export const RISK_TABLE = Object.freeze({
   broker__github_commit_files: R('internal-write', { task: 'required', grant: true, deny: NEW_ONLY }),
   broker__github_pr_open: R('external-effect', { task: 'required', grant: true, deny: NEW_ONLY }),
   'broker__github_security_read*': R('read'),
-  'broker__media_*': R('cost', { task: 'required', grant: true, budget: true, deny: NEW_ONLY }),
+  'broker__media_*': R('cost', { task: 'required', grant: true, deny: NEW_ONLY }),
   'broker__railway_read*': R('read'), broker__openclaw_config_redacted_read: R('read'), broker__ledger_read: R('read'), 'broker__awj_read*': R('read'),
 });
 
