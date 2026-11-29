@@ -334,7 +334,7 @@ test("C2: block_on_resume blocks unknown runs too; approve_sensitive keeps askin
 // ---- unchanged behaviour ----
 
 test("BUG-4: no config surface: the registered plugin always runs the built-in defaults, whatever pluginConfig says", () => {
-  const IDS = ["automations.write", "daftra.execute_tools", "daftra.report_gap", "gateway.write", "message.send", "other.execute_tools", "plugins.write", "session.delegate"];
+  const IDS = ["automations.write", "daftra.execute_tools", "daftra.report_gap", "gateway.write", "message.send", "other.execute_tools", "plugins.write", "session.delegate", "sessions.write"];
   assert.deepEqual(Object.keys(SENSITIVE_CATALOG).sort(), IDS);
   assert.deepEqual({ ...DEFAULT_CONFIG, sensitive: [...DEFAULT_CONFIG.sensitive].sort() }, { mode: "approve_on_resume", sensitive: IDS, injectIdempotencyKey: false });
   const hooks = {};
@@ -424,6 +424,9 @@ test("review I-2: outbound conversations tools, delegation, automation writes, g
   for (const a of ["list", "inspect", "search"]) assert.equal(S("plugins", { action: a }), false, a);
   assert.equal(S("automations", { get action() { return "list"; } }), true, "an accessor action is not trusted");
   assert.equal(S("conversations_list", {}), false, "a listing is not a send");
+  for (const a of ["patch", "stop", "reset", "delete", "assign_owner", "group_set", "group_rename", "group_delete", "brand_new", undefined]) assert.equal(S("sessions", { action: a }), true, `sessions ${a}`);
+  for (const a of ["cloud_profiles", "owner_profiles", "group_list"]) assert.equal(S("sessions", { action: a }), false, `sessions ${a}`);
+  assert.equal(S("sessions_list", {}), false); assert.equal(S("sessions_history", {}), false);
   const h = harness(undefined);
   resume(h, "ev");
   for (const [n, p] of [["conversations_send", { conversationRef: "x", message: "y" }], ["sessions_spawn", { task: "send the invoice" }], ["automations", { action: "add", job: {} }], ["gateway", { action: "restart" }], ["plugins", { action: "disable", pluginId: "basht-resume-guard" }]]) {

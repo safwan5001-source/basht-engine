@@ -98,6 +98,8 @@ export const SENSITIVE_CATALOG = Object.freeze({
   "automations.write": Object.freeze({ matches: (n) => /(?:^|__)automations$/.test(n), sensitive: actionNotIn(new Set(["status", "list", "get", "runs", "scratch_get"])) }),
   "gateway.write": Object.freeze({ matches: (n) => /(?:^|__)gateway$/.test(n), sensitive: () => true }),
   "plugins.write": Object.freeze({ matches: (n) => /(?:^|__)plugins$/.test(n), sensitive: actionNotIn(new Set(["list", "inspect", "search"])) }),
+  // the `sessions` management tool: patch/stop/reset/delete/assign_owner/group_* change other conversations
+  "sessions.write": Object.freeze({ matches: (n) => /(?:^|__)sessions$/.test(n), sensitive: actionNotIn(new Set(["cloud_profiles", "owner_profiles", "group_list"])) }),
 });
 export const DEFAULT_CONFIG = Object.freeze({ mode: "approve_on_resume", sensitive: Object.freeze(Object.keys(SENSITIVE_CATALOG)), injectIdempotencyKey: false });
 
