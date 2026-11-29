@@ -51,6 +51,14 @@ const WORKSPACE = (() => {
   const ws = process.env.OPENCLAW_WORKSPACE_DIR?.trim() || (STATE_DIRS[0] ? `${STATE_DIRS[0]}/workspace` : "");
   return ws ? path.posix.normalize(ws.replace(/\\/g, "/")).replace(/\/+$/, "") : "";
 })();
+// Codex P2 (guard): the configured config file is engine state wherever it lives, its real path too
+const CONFIG_FILES = (() => {
+  const c = process.env.OPENCLAW_CONFIG_PATH?.trim() || (STATE_DIRS[0] ? `${STATE_DIRS[0]}/openclaw.json` : "");
+  if (!c) return [];
+  const lex = path.posix.normalize(c.replace(/\\/g, "/"));
+  let real = lex; try { real = fs.realpathSync(lex); } catch { /* not there (yet) */ }
+  return [...new Set([lex, real])];
+})();
 const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // "<workspace>/" not followed by ".openclaw" and with no ".." segment before the next blank or quote
 const WS_PREFIX_RE = WORKSPACE ? new RegExp(`${reEsc(WORKSPACE)}/(?!\\.openclaw(?:[/\\s"'\`]|$))(?!\\.\\.(?:[/\\s"'\`]|$))(?![^\\s"'\`]*/\\.\\.(?:[/\\s"'\`]|$))`, "g") : null;
@@ -120,6 +128,7 @@ function pathTouchesEngineState(v, cwds = []) {
   for (const b of new Set(bases)) {
     for (const c0 of pathCandidates(t, b, home)) {
       for (const c of new Set([c0, realish(c0)])) {
+        if (CONFIG_FILES.includes(c)) return true;
         const rel = belowWorkspace(c);
         // inside the workspace: judge what is left below it (a session store's shape stays denied); elsewhere: the absolute path and
         // the raw string (e.g. "C:\…\.openclaw\…")

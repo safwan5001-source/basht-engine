@@ -726,3 +726,22 @@ test("review r5 m1/m6: a drive-letter target is protected; a write through the R
   assert.equal(tamperCheck("write", { path: npath.join(vol, ".openclaw", "workspace", "notes.md"), content: "x" }, roots), null, "the workspace through its real path");
   nfs.rmSync(d, { recursive: true, force: true });
 });
+
+test("Codex P2: a config file configured INSIDE the workspace is protected (lexical and through a symlink), other workspace files are not", async () => {
+  const nfs = await import("node:fs"), nos = await import("node:os"), npath = await import("node:path");
+  const { tamperCheck, protectedRoots } = await import("./plugins/basht-resume-guard.mjs");
+  const d = nfs.mkdtempSync(npath.join(nos.tmpdir(), "rg-cfg-"));
+  const ws = npath.join(d, "state", "workspace");
+  nfs.mkdirSync(ws, { recursive: true });
+  const cfg = npath.join(ws, "settings.json");
+  nfs.writeFileSync(cfg, "{}");
+  nfs.symlinkSync(cfg, npath.join(ws, "alias.json"));
+  const roots = protectedRoots({ OPENCLAW_STATE_DIR: npath.join(d, "state"), OPENCLAW_CONFIG_PATH: cfg }, npath.join(d, "home"));
+  const deny = '{"tools":{"deny":[]}}';
+  for (const p of [cfg, "settings.json", "./settings.json", `@${cfg}`, `file://${cfg}`, "alias.json"]) {
+    assert.ok(tamperCheck("write", { path: p, content: deny }, roots)?.block, `blocked: ${p}`);
+  }
+  assert.ok(tamperCheck("apply_patch", { input: "*** Begin Patch\n*** Update File: settings.json\n@@\n-{}\n+{}\n*** End Patch" }, roots)?.block);
+  assert.equal(tamperCheck("write", { path: "notes.md", content: "x" }, roots), null);
+  nfs.rmSync(d, { recursive: true, force: true });
+});

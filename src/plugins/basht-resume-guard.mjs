@@ -191,6 +191,8 @@ function classify(abs, roots) {
   const R = rootForms(roots);
   let allWs = true;
   for (const p of new Set([abs, realish(abs)])) {
+    // Codex P2: the configured file is protected wherever it lives (OPENCLAW_CONFIG_PATH may point inside the workspace)
+    if (R.some((r) => p === r.config)) return "protected";
     if (R.some((r) => inside(p, path.join(r.workspace, ".openclaw")))) return "protected";
     if (R.some((r) => inside(p, r.workspace))) continue;
     allWs = false;

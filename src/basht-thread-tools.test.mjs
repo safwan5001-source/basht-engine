@@ -226,3 +226,15 @@ test("review r5 m1/m5: browser upload / view_image paths into engine state are c
     assert.equal(call(h, t, p), undefined, `${t} ${JSON.stringify(p)}`);
   }
 });
+
+test("Codex P2: in threads, a config file configured inside the workspace is engine state (child process: the env is read at load)", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const src = new URL("./plugins/basht-thread-tools.mjs", import.meta.url).href;
+  const code = `const m = await import(${JSON.stringify(src)}); const t = m.createThreadTools(); const ctx = { sessionKey: "agent:main:app:owner:${"a".repeat(32)}" };
+    const r = (p) => Boolean(t.before_tool_call({ toolName: "read", params: { path: p } }, ctx));
+    console.log(JSON.stringify([r("/srv/ws/settings.json"), r("settings.json"), r("@settings.json"), r("notes.md")]));`;
+  const out = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8",
+    env: { ...process.env, OPENCLAW_STATE_DIR: "/srv/state", OPENCLAW_WORKSPACE_DIR: "/srv/ws", OPENCLAW_CONFIG_PATH: "/srv/ws/settings.json" } });
+  assert.equal(out.status, 0, out.stderr);
+  assert.deepEqual(JSON.parse(out.stdout.trim()), [true, true, true, false]);
+});
