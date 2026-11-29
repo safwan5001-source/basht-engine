@@ -196,8 +196,9 @@ export function createEgressPolicy({ allowlists = DEFAULT_AGENT_ALLOWLISTS, agen
     return [...hosts];
   }
 
-  /** Throws EgressRefused, or returns the parsed URL. */
-  function assertUrl(agentId, raw) {
+  /** Throws EgressRefused, or returns the parsed URL. `extraDomains` (P2): hosts of an ACTIVE temporary owner grant (control plane),
+   *  added to the agent's allowlist for this one check — DLP, https, nested-URL rules are unchanged. */
+  function assertUrl(agentId, raw, { extraDomains = [] } = {}) {
     let parsed;
     try { parsed = parse(raw); } catch (e) { emit('egress_url_refused', { agent: agentId, code: e.code }); throw e; }
     const { u, host } = parsed;
@@ -210,15 +211,16 @@ export function createEgressPolicy({ allowlists = DEFAULT_AGENT_ALLOWLISTS, agen
       if (!hostAllowed(host, lists.get(agentId) ?? [])) emit('egress_open_allowed', { agent: agentId, host, until: open.get(agentId).until });
       return u;
     }
-    const domains = mode === 'allowlist' ? lists.get(agentId) : [];
+    const extra = norm(Array.isArray(extraDomains) ? extraDomains.filter((d) => typeof d === 'string' && HOST.test(String(d).toLowerCase().replace(/\.$/, ''))) : []);
+    const domains = [...(mode === 'allowlist' ? lists.get(agentId) : []), ...extra];
     if (!hostAllowed(host, domains)) { emit('egress_host_refused', { agent: agentId, host }); throw new EgressRefused('HOST_NOT_ALLOWED', `Host ${host} is not on the allowlist for ${agentId}`); }
     const nested = nestedHosts(u, values, segments).filter((h) => !hostAllowed(h, domains));
     if (nested.length) { emit('egress_nested_url_refused', { agent: agentId, host, nested: nested.slice(0, 3) }); throw new EgressRefused('NESTED_URL_NOT_ALLOWED', 'The URL carries a link to a host that is not on the allowlist (open-redirect escape)'); }
     return u;
   }
 
-  function checkUrl(agentId, raw) {
-    try { return { ok: true, url: assertUrl(agentId, raw) }; } catch (e) { if (e instanceof EgressRefused) return { ok: false, code: e.code, reason: e.message, kinds: kindsOf(e.findings) }; throw e; }
+  function checkUrl(agentId, raw, opts) {
+    try { return { ok: true, url: assertUrl(agentId, raw, opts) }; } catch (e) { if (e instanceof EgressRefused) return { ok: false, code: e.code, reason: e.message, kinds: kindsOf(e.findings) }; throw e; }
   }
 
   /** Full request: URL + every header value + body. */

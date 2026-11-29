@@ -1,7 +1,7 @@
 {
   "id": "basht-hq",
   "name": "BASHT HQ governance",
-  "description": "before_tool_call governance (risk table, session binding, tasks, grants, kill switch, oversight holds, budget, egress/DLP), attested broker__* tools, after_tool_call audit export to the control plane. Enforces by default; observe-only only when chosen explicitly.",
+  "description": "before_tool_call governance (risk table, session binding, tasks, grants, kill switch, oversight holds, budget, egress/DLP), attested broker__* tools, after_tool_call audit export to the control plane; P2: broker__web_search + hq__egress_request, before_agent_run (hook-only sessions for new agents, budget precheck), llm_output usage meter, memory guard for new agents' workspaces. Enforces by default; observe-only only when chosen explicitly.",
   "categories": [
     "other"
   ],
@@ -11,7 +11,9 @@
       "broker__web_fetch_allowlisted",
       "broker__daftra_read",
       "broker__daftra_status",
-      "broker__daftra_propose"
+      "broker__daftra_propose",
+      "broker__web_search",
+      "hq__egress_request"
     ]
   },
   "toolMetadata": {
@@ -29,6 +31,12 @@
     },
     "broker__daftra_propose": {
       "optional": true
+    },
+    "broker__web_search": {
+      "optional": true
+    },
+    "hq__egress_request": {
+      "optional": true
     }
   },
   "activation": {
@@ -45,7 +53,7 @@
           "enforce"
         ],
         "default": "enforce",
-        "description": "enforce (default; a missing value is enforce) | observe = log decisions, never block — an explicit, temporary choice (see observeUntil)"
+        "description": "enforce (default; a missing value is enforce) | observe = log decisions, never block \u2014 an explicit, temporary choice (see observeUntil)"
       },
       "observeAgents": {
         "type": "array",
@@ -223,6 +231,116 @@
             "type": "string"
           }
         }
+      },
+      "nativeWebSearch": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "deny",
+          "allow"
+        ],
+        "default": "auto",
+        "description": "P2: native web_search for NEW agents (main unaffected). auto = denied once brokerUrl is set (they use broker__web_search)."
+      },
+      "runGuard": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "P2: before_agent_run for new agents.",
+        "properties": {
+          "newAgentSessions": {
+            "type": "string",
+            "enum": [
+              "hook-only",
+              "any"
+            ],
+            "default": "hook-only",
+            "description": "hook-only: a new agent runs only on its control-plane hook session (agent:<id>:hook:hq:*); operator-direct chats are blocked so dreaming never sees tenant text. any = OWNER DECISION."
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "enforce",
+                  "observe",
+                  "off"
+                ],
+                "default": "enforce"
+              },
+              "main": {
+                "type": "string",
+                "enum": [
+                  "enforce",
+                  "observe",
+                  "off"
+                ],
+                "default": "observe"
+              },
+              "estOutputTokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000000
+              }
+            }
+          }
+        }
+      },
+      "usageMeter": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "P2: llm_output provider usage -> POST /usage/model-events (never blocks).",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "includeMain": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "memoryGuard": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "P2: moves dreaming / memory artifacts out of NEW agents' workspaces into a quarantine dir (never main).",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "intervalMs": {
+            "type": "integer",
+            "minimum": 5000,
+            "maximum": 86400000
+          },
+          "agents": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "quarantineDir": {
+            "type": "string"
+          },
+          "allowMemoryMd": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      },
+      "cpAgentSecretEnvPrefix": {
+        "type": "string",
+        "pattern": "^[A-Z][A-Z0-9_]{2,40}_$",
+        "description": "P2-C per-agent TD-A sub-keys: env-var NAME prefix; <prefix><AGENT> holds the CP HQ_GATEWAY_TDA_SECRET_<AGENT> (HQ_TDA_KEY_MODE optional|required). The domain key stays the fallback."
       }
     }
   }

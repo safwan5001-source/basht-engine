@@ -21,6 +21,19 @@
 //   * guardExecution(...) around the operator's approve (R4 H4, hq-execution.mjs): effect class rule, holds, and the control-plane
 //     effects ledger recorded by the BROKER principal.
 //   * wrapFetch(...) puts the broker's own Daftra traffic under the same egress module (`daftra` channel: host allowlist).
+//   P2 (track I):
+//   * POST /v1/hq/web_search  `broker__web_search` (hq-search.mjs): attested identity, per-agent policy, binding, kill switch, query
+//                             length cap + DLP, per-agent rate limits, provider adapter, every result URL annotated with whether this
+//                             agent may fetch it (allowlist | temporary domain grant | not allowed).
+//   * broker__web_fetch: a host outside the agent's curated allowlist is allowed while the control plane reports an ACTIVE temporary
+//                        domain grant for it (POST /egress/grants/check, owner-approved via hq__egress_request); DLP, https, nested-URL
+//                        and redirect re-checks are unchanged, and every redirect hop needs the allowlist or a grant of its own.
+//   * checkProposal(...) after a proposal is built (attested AND legacy): dry run of the control plane's cross-task duplicate rule
+//                        (POST /business/fingerprints/check; the CP computes the fingerprint from the business description,
+//                        hq-fingerprint.mjs). A live duplicate refuses the proposal (DUPLICATE_BUSINESS_OPERATION) unless the request
+//                        names an owner override (header x-basht-hq-override). At EXECUTE time the rule is authoritative: the business
+//                        description rides on /effects/reserve (attested, bound) or /business/fingerprints/reserve + /resolve (legacy,
+//                        main), and the CP consumes the single-use owner override in the same transaction (hq-execution.mjs).
 //
 // Control-plane identity (R1.2, R4 M8): the broker is the BROKER principal (x-hq-gw BROKER, basht-hq-broker-v1) and holds NO gateway
 // key. It asserts only the agent it correlated from the attestation + Gateway audit ledger (TD-A agents; miyar/haseen are refused,
@@ -49,6 +62,11 @@
 //   BROKER_HQ_WEB_FETCH_MAX_BYTES             response cap (default 2 MiB allowlist mode, 1 MiB open mode; at most 8 MiB)
 //   BROKER_HQ_DLP_CANARIES                    comma-separated canary tokens
 //   BROKER_HQ_DLP_CUSTOMER_NAMES_FILE         JSON array of customer names (file, so names never sit in the environment)
+//   BROKER_HQ_SEARCH_PROVIDER=mock|http-json  enables /v1/hq/web_search (unset: route answers SEARCH_NOT_CONFIGURED)
+//   BROKER_HQ_SEARCH_URL / BROKER_HQ_SEARCH_KEY_ENV   http-json adapter endpoint / NAME of the env var holding its key
+//   BROKER_HQ_SEARCH_PER_MINUTE / _PER_DAY    per-agent search limits (default 10 / 200)
+//   BROKER_HQ_EGRESS_GRANTS=on|off            temporary domain grants for broker__web_fetch (default on; needs the control plane)
+//   BROKER_HQ_FINGERPRINTS=enforce|off        cross-task duplicate register for proposals (default enforce; `off` is an OWNER DECISION)
 import { readFileSync, mkdirSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { createDlp } from './hq-dlp.mjs';
@@ -58,6 +76,8 @@ import { createPreflightCache, createBindingCache } from './hq-preflight.mjs';
 import { createAgentPolicy, DAFTRA_CMD_TOOLS, EFFECTFUL_RISKS, WEB_FETCH_TOOLS } from './hq-agent-policy.mjs';
 import { createControlPlaneClient, OVERSIGHT_AGENTS, BROKER_PRINCIPAL } from './hq-cp-client.mjs';
 import { createExecutionGuard, createProposalContextStore, ExecutionRefused } from './hq-execution.mjs';
+import { createSearchService, createRateLimiter, searchProviderFromEnv, SearchRefused, SEARCH_TOOLS } from './hq-search.mjs';
+import { businessOf } from './hq-fingerprint.mjs';
 
 export class HqRefused extends Error {
   constructor(status, code, message) { super(message); this.name = 'HqRefused'; this.status = status; this.code = code; }
@@ -71,6 +91,9 @@ const TEXT_TYPES = /^(text\/[a-z0-9.+-]+|application\/(json|xml|xhtml\+xml|rss\+
 const TENANT_RE = /^[a-z][a-z0-9-]{1,47}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ROLES = ['executor', 'td-b-readonly'];
+export const OVERRIDE_HEADER = 'x-basht-hq-override';
+const OVERRIDE_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;   // the CP's override id
+const posInt = (v, d) => { const n = Number(v); return Number.isSafeInteger(n) && n > 0 ? n : d; };
 
 export function hqConfigFromEnv(env = process.env) {
   const issues = []; const warnings = [];
@@ -114,7 +137,14 @@ export function hqConfigFromEnv(env = process.env) {
   }
   let tenantId = null;
   if (env.BROKER_HQ_TENANT_ID) { if (TENANT_RE.test(env.BROKER_HQ_TENANT_ID)) tenantId = env.BROKER_HQ_TENANT_ID; else issues.push('BROKER_HQ_TENANT_ID is not a control-plane tenant id'); }
-  return { enabled, role, attestation, legacyHolds, correlation, keys, allowlists, egressAgents, fetchCap, canaries, customerNames, tenantId, issues, warnings };
+  const grantsRaw = env.BROKER_HQ_EGRESS_GRANTS;
+  const egressGrants = grantsRaw !== 'off';
+  if (grantsRaw !== undefined && grantsRaw !== '' && !['on', 'off'].includes(grantsRaw)) warnings.push('BROKER_HQ_EGRESS_GRANTS is not on|off: using on');
+  const fpRaw = env.BROKER_HQ_FINGERPRINTS;
+  const fingerprints = fpRaw === 'off' ? 'off' : 'enforce';
+  if (fpRaw !== undefined && fpRaw !== '' && !['enforce', 'off'].includes(fpRaw)) warnings.push('BROKER_HQ_FINGERPRINTS is not enforce|off: using enforce');
+  const search = { perMinute: posInt(env.BROKER_HQ_SEARCH_PER_MINUTE, 10), perDay: posInt(env.BROKER_HQ_SEARCH_PER_DAY, 200) };
+  return { enabled, role, attestation, legacyHolds, correlation, keys, allowlists, egressAgents, fetchCap, canaries, customerNames, tenantId, egressGrants, fingerprints, search, issues, warnings };
 }
 
 /**
@@ -174,7 +204,40 @@ export function createHqRouter(options = {}) {
   const bindings = createBindingCache({ cp, now });
   const requireBinding = env.BROKER_HQ_REQUIRE_SESSION_BINDING !== '0';
   const ready = issues.length === 0;
-  const guard = executor ? createExecutionGuard({ cp, tenantId: cfg.tenantId, contexts, preflight, legacyHolds: cfg.legacyHolds, audit }) : null;
+  const guard = executor ? createExecutionGuard({ cp, tenantId: cfg.tenantId, contexts, preflight, legacyHolds: cfg.legacyHolds, fingerprints: cfg.fingerprints, audit }) : null;
+
+  // ---- P2: temporary egress domain grants (cached: positive <= 30 s and never past valid_until; negative 5 s) -----------------
+  const grantCache = new Map();
+  async function grantFor(agentId, host, scope) {
+    if (!cfg.egressGrants || !cp) return null;
+    const k = agentId + '\n' + (scope?.session ?? '') + '\n' + host; const t = now(); const c = grantCache.get(k);
+    if (c && t < c.until) return c.grant;
+    const r = await cp.checkEgressGrant(agentId, { domain: host, session_key: agentId === 'main' ? undefined : scope?.session });
+    const exp = r?.valid_until ? Date.parse(r.valid_until) : NaN;
+    // CP egress.py: allowed via an owner-managed category or a live approved grant; the reply's domain is the normalised HOST asked about
+    const grant = r?.allowed === true && r.domain === host && (!r.valid_until || exp > t) ? { active: true, via: r.via ?? 'grant', grant_id: r.grant_id ?? null, domain: host, valid_until: r.valid_until ?? null } : null;
+    if (grantCache.size > 5000) grantCache.delete(grantCache.keys().next().value);
+    grantCache.set(k, { grant, until: grant ? Math.min(t + 30_000, Number.isFinite(exp) ? exp : t + 30_000) : t + 5_000 });
+    return grant;
+  }
+  /** assertUrl + (allowlist mode, host not allowed) an active temporary grant for that host. Throws EgressRefused / HqRefused. */
+  async function assertFetchUrl(agentId, raw, scope) {
+    try { return { url: egress.assertUrl(agentId, raw), via: egress.modeOf(agentId) === 'open' ? 'open' : 'allowlist' }; }
+    catch (e) {
+      if (!(e instanceof EgressRefused) || e.code !== 'HOST_NOT_ALLOWED' || !cfg.egressGrants || !cp) throw e;
+      let host; try { host = new URL(String(raw)).hostname.toLowerCase().replace(/\.$/, ''); } catch { throw e; }
+      let g;
+      try { g = await grantFor(agentId, host, scope); }
+      catch (err) { audit('hq_egress_grant_unavailable', { agent: agentId, host, code: err?.code ?? 'error' }); throw new HqRefused(503, 'CP_UNAVAILABLE', `${host} is not on ${agentId}'s allowlist and the control plane could not be asked for a temporary grant (fail closed)`); }
+      if (!g) throw e;
+      const u = egress.assertUrl(agentId, raw, { extraDomains: [g.domain] });   // DLP, nested URLs etc. still apply
+      audit('hq_egress_grant_used', { agent: agentId, host, grant: g.grant_id, until: g.valid_until });
+      return { url: u, via: 'grant' };
+    }
+  }
+  const search = createSearchService({ provider: options.searchProvider !== undefined ? options.searchProvider : safeProvider(), egress, grants: cfg.egressGrants && cp ? (a, h, s) => grantFor(a, h, s) : null,
+    limiter: createRateLimiter({ perMinute: cfg.search.perMinute, perDay: cfg.search.perDay, now }), audit });
+  function safeProvider() { try { return searchProviderFromEnv(env, { fetcher: rawFetch }); } catch (e) { cfg.warnings.push('search provider is not usable (' + e.message + '): /v1/hq/web_search is off'); return null; } }
 
   async function verifyIdentity(req, path, rawBody, tools) {
     if (!ready || !correlator) throw new HqRefused(503, 'HQ_NOT_READY', 'HQ broker extension is not fully configured');
@@ -274,8 +337,8 @@ export function createHqRouter(options = {}) {
     await checkControls({ agentId: claims.agent, scope, effectful: false });
     const mode = egress.modeOf(claims.agent);
     const cap = Math.min(cfg.fetchCap ?? MAX_FETCH_BYTES, mode === 'open' ? (cfg.fetchCap ?? MAX_FETCH_BYTES_OPEN) : MAX_FETCH_BYTES_CEILING);
-    let url;
-    try { url = egress.assertUrl(claims.agent, body.url); } catch (e) { if (e instanceof EgressRefused) throw new HqRefused(403, e.code, e.message); throw e; }
+    let url; let via;
+    try { ({ url, via } = await assertFetchUrl(claims.agent, body.url, scope)); } catch (e) { if (e instanceof EgressRefused) throw new HqRefused(403, e.code, e.message); throw e; }
     let res; let hops = 0;
     for (;;) {
       try { res = await rawFetch(url, { method: 'GET', redirect: 'manual', headers: { Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.1', 'User-Agent': 'basht-broker/1' }, signal: AbortSignal.timeout(15_000) }); }
@@ -283,22 +346,71 @@ export function createHqRouter(options = {}) {
       if (![301, 302, 303, 307, 308].includes(res.status)) break;
       if (++hops > MAX_REDIRECTS) throw new HqRefused(502, 'TOO_MANY_REDIRECTS', 'too many redirects');
       const loc = res.headers.get('location');
-      try { url = egress.assertUrl(claims.agent, new URL(loc ?? '', url).href); } catch (e) { if (e instanceof EgressRefused) { audit('hq_web_fetch_redirect_refused', { agent: claims.agent, code: e.code, hop: hops }); throw new HqRefused(403, 'REDIRECT_' + e.code, 'redirect refused: ' + e.message); } throw e; }
+      try { let next; try { next = new URL(loc ?? '', url).href; } catch { throw new EgressRefused('BAD_URL', 'redirect target is not a valid URL'); } ({ url, via } = await assertFetchUrl(claims.agent, next, scope)); } catch (e) { if (e instanceof EgressRefused) { audit('hq_web_fetch_redirect_refused', { agent: claims.agent, code: e.code, hop: hops }); throw new HqRefused(403, 'REDIRECT_' + e.code, 'redirect refused: ' + e.message); } throw e; }
     }
     const type = res.headers.get('content-type') ?? '';
     if (!TEXT_TYPES.test(type)) { try { await res.body?.cancel(); } catch { /* ignore */ } return { status: res.status, content_type: type.slice(0, 100), error: 'unsupported content type (text, HTML, JSON and XML only)' }; }
     const { buf, truncated, refused } = await readCapped(res, cap);
     if (refused) return { status: 502, error: 'response too large (declared length over the cap)', content_type: type.slice(0, 100) };
-    audit('hq_web_fetch', { agent: claims.agent, run: claims.run, call: claims.call, host: url.hostname, status: res.status, bytes: buf.length, mode, truncated });
-    return { status: res.status, url: url.origin + url.pathname, content_type: type.slice(0, 100), truncated, max_bytes: cap, text: buf.toString('utf8') };
+    audit('hq_web_fetch', { agent: claims.agent, run: claims.run, call: claims.call, host: url.hostname, status: res.status, bytes: buf.length, mode, via, truncated });
+    return { status: res.status, url: url.origin + url.pathname, content_type: type.slice(0, 100), truncated, max_bytes: cap, via, text: buf.toString('utf8') };
   }
 
-  const ROUTES = new Set(['/v1/hq/web_fetch']);
+  async function webSearch(claims, body) {
+    if (!policy.allows(claims.agent, 'web_search')) { audit('hq_policy_refused', { agent: claims.agent, op: 'web_search' }); throw new HqRefused(403, 'AGENT_NOT_ALLOWED', `${claims.agent} may not use web_search`); }
+    if (body && typeof body === 'object' && body.task_id !== undefined && body.task_id !== claims.task) throw new HqRefused(400, 'TASK_MISMATCH', 'task_id does not match the attested task');
+    const scope = await boundScope(claims);
+    await checkControls({ agentId: claims.agent, scope, effectful: false });
+    try { return await search.search(claims, scope, body); }
+    catch (e) { if (e instanceof SearchRefused) throw new HqRefused(e.status, e.code, e.message); throw e; }
+  }
+
+  /**
+   * P2 item 6 — propose time: a DRY RUN of the control plane's cross-task duplicate rule (POST /business/fingerprints/check; the CP
+   * computes the fingerprint from the business description built from this proposal, hq-fingerprint.mjs). A live duplicate refuses
+   * the proposal early (nothing is stored) unless the request names an owner override (header x-basht-hq-override: <override id>):
+   * the override itself is verified and consumed by the CP, atomically, when the approved proposal is executed (guardExecution).
+   * Attested proposals: a duplicate is refused here. Legacy proposals (main): advisory — kept with a warning, refused at approve.
+   * Returns { kind, fingerprint, duplicate, override, advisory?, warning? } or null; throws HqRefused.
+   */
+  async function checkProposal({ proposal, gate: g, req }) {
+    if (!executor || cfg.fingerprints === 'off' || !proposal || proposal.status !== 'READY_FOR_APPROVAL') return null;
+    const ctx = g?.context ?? null;
+    const legacy = !g?.claims;
+    if (legacy && cfg.legacyHolds === 'off') return null;                       // owner decision (DEC-15): no control-plane dependency on the legacy path
+    const business = businessOf(proposal);
+    if (!business) return null;
+    const agent = legacy ? 'main' : ctx?.agent ?? g.claims.agent;
+    const rawOverride = req?.headers?.[OVERRIDE_HEADER];
+    const override = typeof rawOverride === 'string' && OVERRIDE_RE.test(rawOverride) ? rawOverride.toLowerCase() : undefined;
+    if (rawOverride !== undefined && !override) throw new HqRefused(400, 'BAD_OVERRIDE_REF', 'the override reference is malformed (an owner override id, UUID)');
+    if (!cp) throw new HqRefused(503, 'CP_NOT_CONFIGURED', 'BASHT HQ: the cross-task duplicate check needs the control plane; this proposal is refused (fail closed; the owner may set BROKER_HQ_FINGERPRINTS=off).');
+    const sessionKey = agent === 'main' ? undefined : ctx?.session ?? undefined;
+    let r;
+    try { r = await cp.businessCheck(agent, { session_key: sessionKey, tenant_id: sessionKey ? undefined : (ctx?.tenant ?? cfg.tenantId) ?? undefined, business }); }
+    catch (e) {
+      audit('hq_fingerprint_unavailable', { agent, legacy, code: e?.code ?? 'error' });
+      const refused = e?.status >= 400 && e?.status < 500;
+      throw new HqRefused(refused && e.status === 422 ? 422 : 503, e?.code === 'CP_NOT_CONFIGURED' ? 'CP_NOT_CONFIGURED' : refused ? 'CP_REFUSED' : 'CP_UNAVAILABLE', 'BASHT HQ: the cross-task duplicate check could not be completed (' + (e?.code ?? 'error') + '), so this proposal is refused (fail closed). Reads still work; retry later.');
+    }
+    if (r?.duplicate === true) {
+      audit(override ? 'hq_duplicate_override_named' : 'hq_duplicate_business_operation', { agent, legacy, id: proposal.id, kind: r.kind, fingerprint: String(r.fingerprint ?? '').slice(0, 16), blocking_state: r.blocking_state ?? null, blocking_source: r.blocking_source ?? null });
+      // main's legacy path (daftra-cli -> console): ADVISORY here — the proposal is kept with a warning, because only the owner can
+      // approve it anyway and the rule is enforced authoritatively at approve time (the owner authorises a real second copy in the
+      // app and approves again); the CLI has no way to name an override.
+      if (legacy && !override) return { kind: r.kind, fingerprint: r.fingerprint ?? null, duplicate: true, advisory: true,
+        warning: `BASHT HQ: this ${proposal.type} looks like a DUPLICATE of an operation already ${r.blocking_state ?? 'registered'} (same counterparty, date and amounts). It will be refused at approval unless the owner authorises exactly this request in the BASHT app (business fingerprint ${r.fingerprint}).` };
+      if (!override) throw new HqRefused(409, 'DUPLICATE_BUSINESS_OPERATION', `BASHT HQ: the same ${proposal.type} (same counterparty, date and amounts) is already ${r.blocking_state ?? 'registered'} in the control plane (${r.blocking_source ?? 'another task'}). Nothing was created. If it really is a second, separate document, the owner can authorise exactly this request in the BASHT app (business fingerprint ${r.fingerprint}, payload ${proposal.request_hash}); then propose it again naming that override.`);
+    }
+    return { kind: r?.kind ?? business.kind, fingerprint: r?.fingerprint ?? null, duplicate: r?.duplicate === true, override: override ?? null };
+  }
+
+  const ROUTES = new Set(['/v1/hq/web_fetch', '/v1/hq/web_search']);
   return {
     enabled: cfg.enabled, ready, issues, warnings: [...cfg.warnings, ...egress.configWarnings], egress, cfg, preflight, bindings, contexts, role: cfg.role,
     start: () => {}, stop: () => {},
     ownsPath: (p) => cfg.enabled && ROUTES.has(p),
-    gate,
+    gate, checkProposal, search, grantFor,
     /** H4: after createProposal, the broker stores the HQ context of an attested proposal (never for legacy ones). */
     async recordProposal(id, context) { if (!context) return; if (!contexts) throw new HqRefused(503, 'HQ_NOT_READY', 'HQ proposal context store is not configured'); await contexts.write(id, context); },
     /** H4: wraps the operator's executeProposal(). Throws HqRefused (nothing sent) or returns its result. */
@@ -313,6 +425,10 @@ export function createHqRouter(options = {}) {
     /** Returns { status, body } for an HQ route; the service writes the JSON reply. */
     async handle({ req, path, rawBody, body }) {
       try {
+        if (path === '/v1/hq/web_search') {
+          const claims = await verifyIdentity(req, path, rawBody, SEARCH_TOOLS);
+          return { status: 200, body: { ok: true, result: await webSearch(claims, body) } };
+        }
         const claims = await verifyIdentity(req, path, rawBody, WEB_FETCH_TOOLS);
         return { status: 200, body: { ok: true, result: await webFetch(claims, body) } };
       } catch (e) {

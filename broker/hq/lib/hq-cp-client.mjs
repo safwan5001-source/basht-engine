@@ -22,6 +22,9 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 
 export const CP_SPEC = 'basht-hq-gw-v1';
 export const CP_BROKER_SPEC = 'basht-hq-broker-v1';
+// P2-C (CP auth.py, HQ_TDA_KEY_MODE optional|required): a TD-A agent's OWN sub-key HQ_GATEWAY_TDA_SECRET_<AGENT> signs the same canonical
+// string under this context (headers unchanged, x-hq-gw: TD-A); it verifies only for the agent it is named after.
+export const CP_AGENT_SPEC = 'basht-hq-gw-agent-v1';
 export const CP_PREFIX = '/internal/v1/hq';
 export const CP_MAX_SKEW_S = 60;
 export const BROKER_PRINCIPAL = 'BROKER';
@@ -30,7 +33,13 @@ export const PRINCIPALS = Object.freeze([...GATEWAYS, BROKER_PRINCIPAL]);
 export const OVERSIGHT_AGENTS = Object.freeze(['miyar', 'haseen']);
 // §7.3: the only routes the BROKER principal may call
 export const BROKER_ROUTES = Object.freeze(['/sessions/binding', '/preflight', '/effects/reserve', '/effects/in_flight', '/effects/confirm', '/effects/unknown',
-  '/effects/fail', '/effects/retry', '/effects/get', '/approvals/consume', '/usage', '/broker/events']);
+  '/effects/fail', '/effects/retry', '/effects/get', '/approvals/consume', '/usage', '/broker/events',
+  // P2 (CP Track C auth.py BROKER_ROUTES: hq_business_check / _legacy_reserve / _legacy_resolve, hq_egress_check)
+  '/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve', '/egress/grants/check']);
+// P2 routes the engine calls, as implemented by the CP's Track C (services/api/app/hq/router.py + business.py / usage.py / egress.py /
+// knowledge_import.py; uncommitted in the CP worktree at the time of writing — re-check against its coordination doc §8 when it lands).
+export const P2_ROUTES = Object.freeze(['/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve',
+  '/egress/grants/check', '/egress/grants/request', '/usage/model-events', '/budget/precheck', '/budget/release']);
 export const BROKER_ONLY_ROUTES = Object.freeze(['/effects/in_flight', '/effects/confirm', '/effects/fail', '/effects/retry', '/broker/events']);
 const AGENT_RE = /^[a-z][a-z0-9_-]{1,31}$/;
 const SESSION_RE = /^[A-Za-z0-9:_.-]{1,200}$/;
@@ -41,8 +50,9 @@ export class ControlPlaneError extends Error {
 }
 
 const specOf = (principal) => (principal === BROKER_PRINCIPAL ? CP_BROKER_SPEC : CP_SPEC);
-export const cpCanonical = ({ gateway, method, target, ts, nonce, bodySha256, agent }) =>
-  [specOf(gateway), gateway, String(method).toUpperCase(), target, String(ts), nonce, bodySha256, agent].join('\n');
+export const cpCanonical = ({ gateway, method, target, ts, nonce, bodySha256, agent, agentKey = false }) =>
+  [agentKey ? CP_AGENT_SPEC : specOf(gateway), gateway, String(method).toUpperCase(), target, String(ts), nonce, bodySha256, agent].join('\n');
+export const agentKeyEnv = (prefix, agent) => prefix + String(agent).toUpperCase().replace(/-/g, '_');
 export const cpSign = (secret, canonical) => createHmac('sha256', secret).update(canonical).digest('hex');
 /** Same static binding rule as app/hq/auth.py assertion_allowed() (BROKER = the TD-A rule). */
 export function assertionAllowed(gateway, agent) {
@@ -67,17 +77,21 @@ function validateBaseUrl(raw) {
  * createControlPlaneClient({ baseUrl, gateway, secretEnv, env, fetcher, timeoutMs, now })
  *   request(method, path, body, { agent, signal }) -> parsed JSON; path is relative to /internal/v1/hq (e.g. '/preflight')
  */
-export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv = 'BASHT_HQ_CP_SECRET', env = process.env, fetcher = fetch, timeoutMs = 3_000, now = Date.now } = {}) {
+export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv = 'BASHT_HQ_CP_SECRET', agentSecretEnvPrefix = null, env = process.env, fetcher = fetch, timeoutMs = 3_000, now = Date.now } = {}) {
   const base = baseUrl ? validateBaseUrl(baseUrl) : null;
   if (!PRINCIPALS.includes(gateway)) throw new Error('principal must be TD-A, TD-B or BROKER');
   const isBroker = gateway === BROKER_PRINCIPAL;
   if (!/^[A-Z][A-Z0-9_]{2,63}$/.test(String(secretEnv))) throw new Error('secretEnv must be an environment variable NAME');
+  if (agentSecretEnvPrefix !== null && (gateway !== 'TD-A' || !/^[A-Z][A-Z0-9_]{2,40}_$/.test(String(agentSecretEnvPrefix)))) throw new Error('agentSecretEnvPrefix: TD-A only, an env-var NAME prefix ending in _');
 
   async function request(method, path, body, { agent, signal } = {}) {
     if (!base) throw new ControlPlaneError('control plane is not configured', { code: 'CP_NOT_CONFIGURED' });
-    const secret = env[secretEnv];
-    if (typeof secret !== 'string' || Buffer.byteLength(secret) < 32) throw new ControlPlaneError('gateway key is not configured', { code: 'CP_NOT_CONFIGURED' });
     if (typeof agent !== 'string' || !AGENT_RE.test(agent)) throw new ControlPlaneError('a host-resolved agent id is required', { code: 'CP_BAD_AGENT' });
+    // per-agent TD-A sub-key when one is configured for THIS agent (CP HQ_TDA_KEY_MODE optional|required), else the domain key
+    const own = agentSecretEnvPrefix ? env[agentKeyEnv(agentSecretEnvPrefix, agent)] : undefined;
+    const agentKey = typeof own === 'string' && Buffer.byteLength(own) >= 32;
+    const secret = agentKey ? own : env[secretEnv];
+    if (typeof secret !== 'string' || Buffer.byteLength(secret) < 32) throw new ControlPlaneError('gateway key is not configured', { code: 'CP_NOT_CONFIGURED' });
     if (!assertionAllowed(gateway, agent)) throw new ControlPlaneError(`gateway ${gateway} cannot assert ${agent}`, { code: 'agent_not_in_gateway_domain', status: 403 });
     if (!/^\/[a-z][a-z0-9/_-]{0,80}$/.test(path)) throw new ControlPlaneError('bad control-plane path', { code: 'CP_BAD_PATH' });
     if (isBroker && !BROKER_ROUTES.includes(path)) throw new ControlPlaneError('the broker principal may not call ' + path, { code: 'broker_route_forbidden', status: 403 });
@@ -86,7 +100,7 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     const target = CP_PREFIX + path;
     const payload = body === undefined ? '' : JSON.stringify(body);
     const ts = Math.floor(now() / 1000); const nonce = randomBytes(24).toString('base64url');
-    const sig = cpSign(secret, cpCanonical({ gateway, method, target, ts, nonce, bodySha256: sha(payload), agent }));
+    const sig = cpSign(secret, cpCanonical({ gateway, method, target, ts, nonce, bodySha256: sha(payload), agent, agentKey }));
     const timeout = AbortSignal.timeout(timeoutMs);
     let res;
     try {
@@ -101,7 +115,7 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     let json = null; try { json = text ? JSON.parse(text) : {}; } catch { throw new ControlPlaneError('control-plane reply is not JSON', { status: res.status, code: 'CP_BAD_REPLY' }); }
     if (res.status < 200 || res.status >= 300) {
       const d = json?.detail && typeof json.detail === 'object' ? json.detail : {};
-      const extra = {}; for (const k of ['blocking_effect_id', 'blocking_state', 'action_class', 'state']) if (typeof d[k] === 'string') extra[k] = d[k];
+      const extra = {}; for (const k of ['blocking_effect_id', 'blocking_state', 'action_class', 'state', 'kind', 'fingerprint', 'blocking_fingerprint_id', 'blocking_source', 'blocking_task_id', 'reason']) if (typeof d[k] === 'string') extra[k] = d[k];
       throw new ControlPlaneError('control plane refused (' + res.status + ')', { status: res.status, code: typeof d.code === 'string' ? d.code : 'CP_HTTP_' + res.status, reasons: Array.isArray(d.reasons) ? d.reasons.filter((r) => typeof r === 'string') : undefined, extra: Object.keys(extra).length ? extra : undefined });
     }
     return json;
@@ -142,6 +156,31 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     appendToolEvent: (agent, event, o) => request('POST', '/gateway/tool-events', defined(event), as(agent, o)),
     // R1.2 broker audit events (BROKER only): {session_key?, event, outcome, effect_id?, params_digest?, risk?, tenant_id?} -> { seq }
     brokerEvent: (agent, body, o) => request('POST', '/broker/events', defined(body), as(agent, o)),
+    // ---- P2 ----------------------------------------------------------------------------------------------------------------------
+    // egress beyond the curated allowlist (CP egress.py): an owner-managed CATEGORY the agent belongs to, or a live owner-approved GRANT
+    //   check   {session_key?, agent_id, domain} -> { agent_id, domain, allowed, via: "category"|"grant"|null, grant_id?, valid_until?, reason? }
+    //   request (gateway) {session_key?, agent_id, domain, include_subdomains?, reason (<=300), ttl_seconds (60..7 d)} -> { grant: {...status}, pre_approved }
+    checkEgressGrant: (agent, { domain, session_key }, o) => request('POST', '/egress/grants/check', withSession({ agent_id: agent, domain }, session_key), as(agent, o)),
+    requestEgress: (agent, { domain, include_subdomains, reason, ttl_seconds, session_key }, o) => request('POST', '/egress/grants/request', withSession(defined({ agent_id: agent, domain, include_subdomains, reason, ttl_seconds }), session_key), as(agent, o)),
+    // cross-task business fingerprints (CP computes the fingerprint from `business`; app/hq/business.py)
+    //   check   (dry run)  {session_key?, tenant_id?, business} -> { kind, fingerprint, duplicate, blocking_state?, blocking_source?, ... }
+    //   reserve (BROKER, legacy proposals) {session_key?, tenant_id?, business, proposal_ref, action, payload_digest}
+    //           -> { reserved, replay, fingerprint: { fingerprint_id, ... } } | 409 duplicate_business_operation {kind, fingerprint, blocking_*}
+    //   resolve (BROKER) {session_key?, tenant_id?, fingerprint_id, outcome: confirmed|failed|unknown, effect_ref?} -> fingerprint row
+    //   (attested, bound effects carry `business` on /effects/reserve instead)
+    businessCheck: (agent, { tenant_id, business, session_key }, o) => request('POST', '/business/fingerprints/check', withSession(defined({ tenant_id, business }), session_key), as(agent, o)),
+    businessReserve: (agent, { tenant_id, business, proposal_ref, action, payload_digest, session_key }, o) =>
+      request('POST', '/business/fingerprints/reserve', withSession(defined({ tenant_id, business, proposal_ref, action, payload_digest }), session_key), as(agent, o)),
+    businessResolve: (agent, { tenant_id, fingerprint_id, outcome, effect_ref, session_key }, o) =>
+      request('POST', '/business/fingerprints/resolve', withSession(defined({ tenant_id, fingerprint_id, outcome, effect_ref }), session_key), as(agent, o)),
+    // authoritative usage meter (CP usage.py): the PROVIDER-REPORTED tokens after a call; the CP prices it, idempotent by (provider,
+    // request_id), settles the call's reservation
+    //   {session_key?, agent_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, request_id, ts, reservation_id?}
+    recordModelUsage: (agent, { session_key, ...body }, o) => request('POST', '/usage/model-events', withSession(defined({ agent_id: agent, ...body }), session_key), as(agent, o)),
+    // pre-call budget guard: allow/deny + a RESERVATION of the estimated cost  {agent_id, provider, model, est_input_tokens, est_output_tokens, ...}
+    //   -> { decision, reasons, reservation_id, expires_at?, alert_level?, estimated_cost_usd, ... };  release {reservation_id} if no call happened
+    budgetPrecheck: (agent, body, o) => request('POST', '/budget/precheck', defined({ agent_id: agent, ...body }), as(agent, o)),
+    budgetRelease: (agent, { reservation_id }, o) => request('POST', '/budget/release', { reservation_id }, as(agent, o)),
   };
 }
 

@@ -19,6 +19,9 @@ const NEW_ONLY = ['main'];
 export const RISK_TABLE = Object.freeze({
   // ---- native tools available to the new agents (C7 §1.2 alsoAllow) ----
   read: R('read'), memory_search: R('read'), memory_get: R('read'), pdf: R('read'), view_image: R('read'), session_status: R('read'),
+  // P2 item 7: inherited skills are read through the scoped skill reader (only that agent's ELIGIBLE skills and their companion files,
+  // never MEMORY.md / workspace files); new agents keep `read` denied (R3 §6)
+  skills_read: R('read'), skills_search: R('read'),
   // Tool Search controls (OpenClaw tools.toolSearch; lab M6: deferred hq__ tools are reached through them). The catalog is
   // policy-filtered; `dispatch_action` is decided in policy.mjs on its INNER tool (and the host runs this hook again for the final call)
   tool_search: R('read', { control: true }), tool_describe: R('read', { control: true }), dispatch_action: R('read', { control: true }),
@@ -37,9 +40,11 @@ export const RISK_TABLE = Object.freeze({
   hq__escalate: R('internal-write', { task: 'optional' }),
   hq__evidence_request: R('internal-write', { task: 'required', allow: ['miyar'] }),
   hq__oversight_alert: R('internal-write', { allow: ['miyar', 'haseen'] }),
+  hq__egress_request: R('internal-write', { task: 'optional', deny: NEW_ONLY }),       // P2: asks the OWNER for a domain (CP pending decision)
 
   // ---- broker tools (executed by this plugin, identity attested to the broker) ----
   broker__web_fetch: R('read', { egress: 'url' }), broker__web_fetch_allowlisted: R('read', { egress: 'url' }),
+  broker__web_search: R('read', { egress: 'query', deny: NEW_ONLY }),                  // P2: DLP on the query here AND at the broker; never main
   'broker__daftra_read*': R('read'), 'broker__daftra_report*': R('read'), broker__daftra_invoice_pdf: R('read'), broker__daftra_status: R('read'),
   'broker__daftra_propose*': R('financial', { task: 'required', grant: true }),
   broker__github_branch_create: R('internal-write', { task: 'required', grant: true, deny: NEW_ONLY }),
