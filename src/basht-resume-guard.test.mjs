@@ -1,26 +1,46 @@
 // D-B4-9: the standalone resume-guard plugin (src/plugins/basht-resume-guard.mjs). Hook facts from the P2-B4-1 lab (guard.jsonl):
 // a resumed run's before_agent_run has ctx.trigger "event" and its prompt starts with the resume note; user turns are "user";
-// before_tool_call has ctx.runId, ctx.sessionKey, event.toolName/params, but no trigger.
+// before_tool_call has ctx.runId, ctx.sessionKey, event.toolName/params (ctx.trigger is optional there).
+// Conditions 1 (Daftra read allowlist) and 2 (fail closed on resume state) of the owner's pre-enablement list are tested here.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
-import plugin, { DEFAULT_CONFIG, PLUGIN_ID, SENSITIVE_CATALOG, createGuard, daftraCallsAreReadOnly, idempotencyKeyFor, isSensitive } from "./plugins/basht-resume-guard.mjs";
+import plugin, { DAFTRA_READ_ALLOWLIST, ALLOWLIST_ERROR, DEFAULT_CONFIG, KNOWN_TRIGGERS, PLUGIN_ID, SENSITIVE_CATALOG, STATE, createGuard,
+  daftraCallsAreReadOnly, idempotencyKeyFor, isSensitive, loadReadAllowlist, resumeStateOf } from "./plugins/basht-resume-guard.mjs";
+import { checkFile, deriveAllowlist, notReadBecause } from "../scripts/daftra-read-allowlist.mjs";
 
 const NOTE = "Note: The previous agent run was interrupted. Review the transcript and current state, then continue the unfinished work in light of the latest user message. The Gateway restarted while you were working. Resume your work: …";
 const KEY = "agent:main:app:owner:0123456789abcdef0123456789abcdef";
 const K = "9a9f4cbf-3890-428f-ba8d-b5b33713034c";
-const WRITE = { calls: [{ name: "create_invoice", arguments: { client_id: 1 } }] };
-const READ = { calls: [{ name: "list_invoices", arguments: {} }, { name: "daftra_get_invoice", arguments: { id: 2 } }] };
+const WRITE = { calls: [{ name: "daftra_create_invoice", arguments: { client_id: 1 } }] };
+const READ = { calls: [{ name: "daftra_list_invoices", arguments: {} }, { name: "daftra_get_invoice", arguments: { id: 2 } }] };
+const FILE = JSON.parse(fs.readFileSync(new URL("./plugins/daftra-read-allowlist.json", import.meta.url), "utf8"));
+// real write tools of the Daftra catalog (2026-11-29 dump), one per verb plus a spread; several look like reads
+const WRITE_SAMPLE = ["daftra_activate_attendance_restriction", "daftra_add_attendance_logs", "daftra_adjust_stock", "daftra_approve_all_payrun_payslips",
+  "daftra_cancel_contract", "daftra_change_direct_manager", "daftra_clear_staff_default_treasury", "daftra_collect_payable_cheque", "daftra_complete_account_setup",
+  "daftra_confirm_requisition", "daftra_convert_booking_to_invoice", "daftra_create_ai_prompt", "daftra_deactivate_attendance_restriction", "daftra_delete_ai_prompt",
+  "daftra_deliver_payable_cheque", "daftra_deposit_receivable_cheque", "daftra_dismiss_follow_up_reminder", "daftra_distribute_client_credit",
+  "daftra_done_follow_up_reminder", "daftra_export_mudad_payrun", "daftra_finalize_file_upload", "daftra_grant_client_credits", "daftra_issue_draft_invoice",
+  "daftra_pay_loan_installments", "daftra_permanently_delete_invoice", "daftra_preview_placeholders", "daftra_reconcile_bank_transaction",
+  "daftra_record_client_payment", "daftra_record_invoice_payment", "daftra_regenerate_invoice_credits", "daftra_reject_purchase_request",
+  "daftra_remove_staff_from_booking_roster", "daftra_renew_membership", "daftra_request_file_upload", "daftra_rerun_requisition_posting", "daftra_restore_invoice",
+  "daftra_save_auto_journal", "daftra_send_email", "daftra_send_record_email", "daftra_send_invoice_email", "daftra_send_staff_login_details",
+  "daftra_set_app_enabled", "daftra_set_booking_status_with_invoice", "daftra_submit_invoice_to_zatca", "daftra_switch_booking_mode",
+  "daftra_sync_stocktaking_records", "daftra_take_attendance", "daftra_terminate_contract", "daftra_unapprove_payslips", "daftra_undo_cancel_payable_cheque",
+  "daftra_unsuspend_credit_charges", "daftra_update_ai_prompt", "daftra_validate_report_expression", "daftra_check_in_client", "daftra_create_invoice",
+  "daftra_update_booking", "daftra_delete_journal", "daftra_create_purchase_invoice", "daftra_create_booking_with_invoice", "daftra_report_gap", "execute_tools"];
 
 function harness(rawConfig) {
   const hooks = {};
   if (rawConfig === undefined) { plugin.register({ on: (name, fn) => { hooks[name] = fn; }, logger: { info() {}, warn() {} } }); return hooks; }
   // other modes are internal (no config surface, BUG-4): exercised through createGuard directly
   const g = createGuard({ ...DEFAULT_CONFIG, ...rawConfig });
-  return { before_agent_run: g.before_agent_run, before_tool_call: g.before_tool_call };
+  return { before_agent_run: g.before_agent_run, before_tool_call: g.before_tool_call, g };
 }
-const resume = (h, runId = "r2", trigger = "event", prompt = NOTE) => h.before_agent_run({ prompt, messages: [{ role: "user", idempotencyKey: `${K}:user` }] }, { runId, trigger, sessionKey: KEY });
-const call = (h, toolName, params, runId = "r2") => h.before_tool_call({ toolName, params, toolCallId: "c1" }, { runId, sessionKey: KEY });
+const resume = (h, runId = "r2", trigger = "event", prompt = NOTE, sessionKey = KEY) => h.before_agent_run({ prompt, messages: [{ role: "user", idempotencyKey: `${K}:user` }] }, { runId, trigger, sessionKey });
+const fresh = (h, runId = K, sessionKey = KEY, trigger = "user") => h.before_agent_run({ prompt: "make an invoice", messages: [] }, { runId, trigger, sessionKey });
+const call = (h, toolName, params, runId = "r2", ctxExtra = {}) => h.before_tool_call({ toolName, params, toolCallId: "c1" }, { runId, sessionKey: KEY, ...ctxExtra });
+const gated = (r) => Boolean(r?.requireApproval || r?.block);
 
 test("a resumed run (trigger 'event' + the resume note) gets a FRESH critical owner approval for a sensitive tool; nothing else changes", () => {
   const h = harness(undefined);
@@ -30,39 +50,275 @@ test("a resumed run (trigger 'event' + the resume note) gets a FRESH critical ow
   assert.deepEqual(r.requireApproval.allowedDecisions, ["allow-once", "deny"]);
   assert.equal(r.requireApproval.title, "تشغيل مستأنف بعد إعادة التشغيل");
   assert.equal(r.params, undefined, "no key injected by default");
-  assert.equal(call(h, "daftra-mcp__execute_tools", READ), undefined, "a Daftra read is not gated");
+  assert.equal(call(h, "daftra-mcp__execute_tools", READ), undefined, "an allowlisted Daftra read is not gated");
   assert.equal(call(h, "exec", { command: "ls" }), undefined, "not on the closed list");
   assert.ok(call(h, "message", { to: "x", text: "y" }).requireApproval, "outbound message is sensitive");
+  assert.ok(call(h, "mcp__openclaw__message", { text: "y" }).requireApproval, "the Claude CLI name of the message tool");
 });
 
 test("normal user turns are never gated; a resume note under trigger 'user' (the owner pasting it) is not a resumed run", () => {
   const h = harness(undefined);
-  h.before_agent_run({ prompt: "make an invoice", messages: [] }, { runId: K, trigger: "user", sessionKey: KEY });
+  fresh(h);
   assert.equal(call(h, "execute_tools", WRITE, K), undefined);
+  assert.equal(call(h, "message", { text: "x" }, K), undefined);
   resume(h, "r3", "user");
   assert.equal(call(h, "execute_tools", WRITE, "r3"), undefined);
   resume(h, "r4", "event", "a heartbeat event"); // an event run that is not a restart resume
   assert.equal(call(h, "execute_tools", WRITE, "r4"), undefined);
-  assert.equal(call(h, "execute_tools", WRITE, "unknown-run"), undefined);
+  for (const t of ["cron", "manual", "memory", "overflow"]) { fresh(h, `t-${t}`, KEY, t); assert.equal(call(h, "execute_tools", WRITE, `t-${t}`), undefined, t); }
 });
 
-test("Daftra inspector: a call is a read ONLY when every inner name is a read verb; malformed params are sensitive (fail closed)", () => {
-  assert.equal(daftraCallsAreReadOnly(READ), true);
-  for (const p of [WRITE, { calls: [...READ.calls, ...WRITE.calls] }, { calls: [{ name: "update_client" }] }, { calls: [{ name: "delete_invoice" }] },
-    { calls: [{ name: "send_invoice_email" }] }, { calls: [{ name: "record_payment" }] }, { calls: [] }, { calls: "x" }, {}, null, undefined, { calls: [{}] },
-    { calls: [{ name: 5 }] }, { calls: [{ name: "listing_hack_create" }] }, { calls: [{ name: "list_and_delete_invoices" }] }, { calls: [{ name: "get_or_create_client" }] }]) {
-    assert.equal(daftraCallsAreReadOnly(p), false, JSON.stringify(p));
-  }
-  const cfg = DEFAULT_CONFIG;
-  for (const n of ["execute_tools", "daftra__execute_tools", "daftra-mcp__execute_tools", "mcp_daftra_execute_tools"]) assert.equal(isSensitive(cfg, n, WRITE), true, n);
-  for (const n of ["execute_toolsx", "daftra_search_tools", "my_execute_tools_wrapper2"]) assert.equal(isSensitive(cfg, n, WRITE), false, n);
+// ---- condition 1: the Daftra read allowlist ----
+
+test("C1: the committed allowlist is the real-catalog file: sorted, dated, sourced, closed; it loads, and the generator's invariants hold", () => {
+  assert.equal(ALLOWLIST_ERROR, null);
+  assert.deepEqual(checkFile(FILE), []);
+  assert.match(FILE.date, /^2026-\d{2}-\d{2}$/);
+  assert.match(FILE.source, /Daftra MCP/);
+  assert.ok(FILE.count > 300 && FILE.count === FILE.names.length);
+  assert.equal(DAFTRA_READ_ALLOWLIST.size, FILE.names.length);
+  for (const n of ["daftra_report_gap", "execute_tools"]) assert.ok(!FILE.names.includes(n), n);
+  for (const n of FILE.names) assert.ok(/^daftra_(?:get|list|search|find|run|can|check|capabilities|whoami|my_connection)/.test(n), n);
 });
+
+test("C1: EVERY allowlisted name reads as a read (alone, upper-cased, with arguments, in a full batch of 10)", () => {
+  for (const name of FILE.names) {
+    assert.equal(daftraCallsAreReadOnly({ calls: [{ name }] }), true, name);
+    assert.equal(daftraCallsAreReadOnly({ calls: [{ name: name.toUpperCase(), arguments: { id: 1 } }] }), true, `${name} upper`);
+    assert.equal(isSensitive(DEFAULT_CONFIG, "daftra__execute_tools", { calls: [{ name, arguments: {} }] }), false, name);
+  }
+  for (let i = 0; i < FILE.names.length; i += 10) {
+    const calls = FILE.names.slice(i, i + 10).map((name) => ({ name, arguments: {} }));
+    assert.equal(daftraCallsAreReadOnly({ calls }), true);
+  }
+});
+
+test("C1: real write tools are sensitive, alone and mixed into a read batch; daftra_report_gap is a write (inner and top-level)", () => {
+  for (const name of WRITE_SAMPLE) {
+    assert.ok(!DAFTRA_READ_ALLOWLIST.has(name), name);
+    assert.equal(daftraCallsAreReadOnly({ calls: [{ name, arguments: {} }] }), false, name);
+    assert.equal(daftraCallsAreReadOnly({ calls: [...READ.calls, { name }] }), false, `mixed ${name}`);
+    assert.equal(daftraCallsAreReadOnly({ calls: [{ name }, ...READ.calls] }), false, `mixed first ${name}`);
+  }
+  for (const n of ["daftra_report_gap", "daftra__daftra_report_gap", "daftra-mcp__daftra_report_gap", "mcp__openclaw__daftra__daftra_report_gap"]) {
+    assert.equal(isSensitive(DEFAULT_CONFIG, n, { user_request: "x", summary: "y" }), true, n);
+  }
+  for (const n of ["daftra__daftra_search_tools", "daftra__daftra_whoami", "daftra__daftra_list_modules"]) assert.equal(isSensitive(DEFAULT_CONFIG, n, {}), false, n);
+});
+
+test("C1: unknown, new, misspelled, lookalike and old-heuristic names are sensitive (fail closed)", () => {
+  const NOT = ["list_invoices", "get_invoice", "daftra_get_invoices_x", "daftra_get_invoic", "daftra_get_invoice ", " daftra_get_invoice", "daftra_get_invoice\n",
+    "daftra_get_invoice​", "daftra_get_ınvoice", "daftra_get_invоice", "daftra_get_Kind", "daftra_list_and_delete_invoices", "daftra_get_or_create_client",
+    "daftra_list_invoices__proto__", "__proto__", "constructor", "toString", "hasOwnProperty", "daftra_get_new_feature", "daftra_list_everything", "", "x".repeat(256),
+    "daftra_export_invoices", "daftra_download_invoice_pdf", "daftra_generate_report", "daftra_sync_products", "daftra_reset_numbering", "daftra_send_invoice_email"];
+  for (const name of NOT) assert.equal(daftraCallsAreReadOnly({ calls: [{ name }] }), false, JSON.stringify(name));
+  // lookalikes that LOWERCASE onto an allowlisted name (Kelvin sign U+212A -> "k") are still refused: names must be ASCII
+  const withK = FILE.names.filter((n) => n.includes("k"));
+  assert.ok(withK.length > 0);
+  for (const n of withK) assert.equal(daftraCallsAreReadOnly({ calls: [{ name: n.replace("k", "K") }] }), false, n);
+});
+
+test("C1: the outer tool name is matched case-insensitively (a renamed server cannot hide execute_tools)", () => {
+  for (const n of ["Execute_Tools", "DAFTRA__EXECUTE_TOOLS", "Daftra-MCP__execute_tools", "MCP__OPENCLAW__DAFTRA__EXECUTE_TOOLS"]) assert.equal(isSensitive(DEFAULT_CONFIG, n, WRITE), true, n);
+  for (const n of ["MESSAGE", "Mcp__Openclaw__Message", "DAFTRA__DAFTRA_REPORT_GAP"]) assert.equal(isSensitive(DEFAULT_CONFIG, n, {}), true, n);
+});
+
+test("C1: malformed execute_tools params are sensitive (schema: exactly {calls}, 1-10 items, each exactly {name, arguments?})", () => {
+  const ok = { name: "daftra_get_invoice", arguments: { id: 1 } };
+  const proto = Object.create({ calls: [ok] });
+  const getter = { get calls() { return [ok]; } };
+  const callGetter = { calls: [{ get name() { return "daftra_get_invoice"; } }] };
+  const sparse = { calls: [ok, , ok] }; // eslint-disable-line no-sparse-arrays
+  const polluted = JSON.parse('{"calls":[{"name":"daftra_get_invoice","__proto__":{"name":"daftra_create_invoice"}}]}');
+  const sym = { calls: [ok] }; sym[Symbol("x")] = 1;
+  const arrSub = { calls: Object.assign(new (class extends Array {})(), [ok]) };
+  const instance = new (class P { constructor() { this.calls = [ok]; } })();
+  const callInstance = { calls: [new (class C { constructor() { this.name = ok.name; } })()] };
+  for (const p of [WRITE, {}, null, undefined, 0, "calls", [ok], { calls: [] }, { calls: "x" }, { calls: {} }, { calls: [ok], extra: 1 },
+    { calls: [ok], idempotency_key: "k" }, { calls: Array(11).fill(ok) }, { calls: [{}] }, { calls: [{ name: 5 }] }, { calls: [null] }, { calls: [[ok.name]] },
+    { calls: [{ name: ok.name, arguments: "x" }] }, { calls: [{ name: ok.name, arguments: [] }] }, { calls: [{ name: ok.name, arguments: null }] },
+    { calls: [{ name: ok.name, args: {} }] }, { calls: [{ name: ok.name, tool: "daftra_create_invoice" }] }, { calls: [{ ...ok, name2: "x" }] },
+    proto, getter, callGetter, sparse, polluted, sym, arrSub, instance, callInstance, new Map([["calls", [ok]]])]) {
+    assert.equal(daftraCallsAreReadOnly(p), false, String(JSON.stringify(p)).slice(0, 80));
+  }
+  const throwing = { calls: new Proxy([ok], { get() { throw new Error("hostile"); } }) };
+  assert.equal(daftraCallsAreReadOnly(throwing), false, "a throwing inspection is 'not a read', never an exception");
+  assert.equal(daftraCallsAreReadOnly({ calls: [ok] }), true);
+  assert.equal(daftraCallsAreReadOnly(Object.assign(Object.create(null), { calls: [ok] })), true, "a null-prototype object (JSON-ish) is fine");
+});
+
+test("C1: an unreadable or malformed allowlist file gives an EMPTY allowlist (every Daftra call sensitive), never a throw", () => {
+  for (const read of [() => { throw Object.assign(new Error("x"), { code: "ENOENT" }); }, () => "not json", () => '{"names":"x"}', () => '{"names":["Daftra_Get_X"]}', () => '{"names":[1]}']) {
+    const r = loadReadAllowlist(new URL("file:///none"), read);
+    assert.equal(r.names.size, 0); assert.ok(r.error);
+    assert.equal(daftraCallsAreReadOnly(READ, r.names), false);
+  }
+  const r = loadReadAllowlist(new URL("file:///x"), () => '{"names":["daftra_get_invoice","daftra_report_gap"]}');
+  assert.deepEqual([...r.names], ["daftra_get_invoice"], "daftra_report_gap can never be loaded as a read");
+});
+
+test("C1: the generator derives reads only from name AND description; side-effect descriptions and write verbs are excluded", () => {
+  const dump = { capturedAt: "2026-11-29", source: "t", tools: [
+    { name: "daftra_get_invoice", description: "Read one invoice with its line items." },
+    { name: "daftra_list_x", description: "List x. THIS SENDS A REAL EMAIL, even though it is a GET." },
+    { name: "daftra_get_or_create_client", description: "Read a client." },
+    { name: "daftra_set_booking_status_with_invoice", description: "Set a status. This changes the booking even though it is a GET." },
+    { name: "daftra_run_sales_revenue_report", description: "Sales revenue from invoices." },
+    { name: "daftra_check_in_client", description: "Record a client's attendance now." },
+    { name: "daftra_check_client_membership_access", description: "Check whether a membership is active. Read-only: it does not record attendance." },
+    { name: "daftra_report_gap", description: "Record a request." },
+    { name: "Daftra_Get_Upper", description: "Read." },
+    { name: "daftra_get_y", description: "" }] };
+  const { file } = deriveAllowlist(dump);
+  assert.deepEqual(file.names.filter((n) => !["daftra_capabilities", "daftra_list_modules", "daftra_my_connection", "daftra_search_tools", "daftra_whoami"].includes(n)),
+    ["daftra_check_client_membership_access", "daftra_get_invoice", "daftra_run_sales_revenue_report"]);
+  assert.equal(notReadBecause({ name: "daftra_get_invoice", description: "Read one. It creates a log entry." }), "side-effect phrase in the description");
+  assert.deepEqual(checkFile({ ...FILE, names: [...FILE.names, "daftra_create_zz"].sort(), count: FILE.count + 1 }).length > 0, true);
+  assert.ok(checkFile({ ...FILE, names: [...FILE.names, "daftra_report_gap"].sort(), count: FILE.count + 1 }).some((p) => /report_gap/.test(p)));
+});
+
+test("C1 (via the hook): a resumed run asks for approval for a write, a mixed batch and malformed params; lets an allowlisted read through", () => {
+  const h = harness(undefined);
+  resume(h);
+  assert.equal(call(h, "daftra__execute_tools", READ), undefined);
+  for (const p of [WRITE, { calls: [...READ.calls, ...WRITE.calls] }, { calls: [{ name: "daftra_get_new_thing" }] }, {}, null, { calls: [{ name: "daftra_report_gap", arguments: {} }] }]) {
+    assert.ok(call(h, "daftra__execute_tools", p).requireApproval, JSON.stringify(p));
+  }
+});
+
+// ---- condition 2: fail closed on resume state ----
+
+test("C2: a sensitive call whose run state cannot be PROVEN fresh needs a fresh approval (each missing/garbage input)", () => {
+  const cases = [
+    ["no ctx", (h) => h.before_tool_call({ toolName: "execute_tools", params: WRITE }, undefined)],
+    ["null ctx", (h) => h.before_tool_call({ toolName: "execute_tools", params: WRITE }, null)],
+    ["no runId", (h) => h.before_tool_call({ toolName: "execute_tools", params: WRITE }, { sessionKey: KEY })],
+    ["empty runId", (h) => call(h, "execute_tools", WRITE, "")],
+    ["numeric runId", (h) => call(h, "execute_tools", WRITE, 42)],
+    ["object runId", (h) => call(h, "execute_tools", WRITE, { id: K })],
+    ["oversized runId", (h) => call(h, "execute_tools", WRITE, "r".repeat(600))],
+    ["run never seen", (h) => call(h, "execute_tools", WRITE, "never-seen")],
+    ["ctx.runId and event.runId differ", (h) => h.before_tool_call({ toolName: "execute_tools", params: WRITE, runId: "other" }, { runId: K, sessionKey: KEY })],
+    ["event.runId malformed", (h) => h.before_tool_call({ toolName: "execute_tools", params: WRITE, runId: 7 }, { runId: K, sessionKey: KEY })],
+    ["only event.runId, unseen", (h) => h.before_tool_call({ toolName: "execute_tools", params: WRITE, runId: "unseen" }, { sessionKey: KEY })],
+    ["sessionKey differs", (h) => call(h, "execute_tools", WRITE, K, { sessionKey: "agent:main:app:owner:ffffffffffffffffffffffffffffffff" })],
+    ["sessionKey missing at tool time", (h) => h.before_tool_call({ toolName: "execute_tools", params: WRITE }, { runId: K })],
+    ["trigger differs at tool time", (h) => call(h, "execute_tools", WRITE, K, { trigger: "event" })],
+    ["trigger garbage at tool time", (h) => call(h, "execute_tools", WRITE, K, { trigger: { x: 1 } })],
+  ];
+  for (const [label, run] of cases) {
+    const h = harness(undefined);
+    fresh(h); // K is a proven fresh user turn on KEY; every case above departs from that record
+    const r = run(h);
+    assert.ok(r?.requireApproval, label);
+    assert.equal(r.requireApproval.severity, "critical", label);
+    assert.equal(r.requireApproval.title, "تعذّر التحقق من حالة التشغيل", label);
+  }
+  const h = harness(undefined); fresh(h);
+  assert.equal(call(h, "execute_tools", WRITE, K), undefined, "control: the consistent fresh record passes");
+  assert.equal(call(h, "execute_tools", WRITE, K, { trigger: "user" }), undefined, "control: a matching tool-time trigger passes");
+  assert.equal(h.before_tool_call({ toolName: "execute_tools", params: WRITE, runId: K }, { runId: K, sessionKey: KEY }), undefined, "control: equal ids pass");
+});
+
+test("C2: before_agent_run records UNKNOWN for anything it cannot read or recognise; the later tool call is then treated as resumed", () => {
+  const records = [
+    ["missing trigger", { prompt: "x" }, { runId: "a", sessionKey: KEY }],
+    ["unknown trigger", { prompt: "x" }, { runId: "a", trigger: "webhook", sessionKey: KEY }],
+    ["garbage trigger", { prompt: "x" }, { runId: "a", trigger: ["user"], sessionKey: KEY }],
+    ["upper-case trigger", { prompt: "x" }, { runId: "a", trigger: "USER", sessionKey: KEY }],
+    ["event without prompt", {}, { runId: "a", trigger: "event", sessionKey: KEY }],
+    ["event with object prompt", { prompt: { text: NOTE } }, { runId: "a", trigger: "event", sessionKey: KEY }],
+    ["event, prompt getter throws", { get prompt() { throw new Error("boom"); } }, { runId: "a", trigger: "event", sessionKey: KEY }],
+    ["no sessionKey", { prompt: "x" }, { runId: "a", trigger: "user" }],
+    ["sessionKey not a string", { prompt: "x" }, { runId: "a", trigger: "user", sessionKey: 5 }],
+    ["trigger getter throws", { prompt: "x" }, { runId: "a", get trigger() { throw new Error("boom"); }, sessionKey: KEY }],
+    ["no event at all", undefined, { runId: "a", trigger: "event", sessionKey: KEY }],
+  ];
+  for (const [label, event, ctx] of records) {
+    const h = harness(undefined);
+    assert.equal(h.before_agent_run(event, ctx), undefined, `${label}: never blocks the run`);
+    assert.ok(call(h, "execute_tools", WRITE, "a").requireApproval, label);
+    assert.ok(call(h, "message", { text: "x" }, "a").requireApproval, label);
+    assert.equal(call(h, "execute_tools", READ, "a"), undefined, `${label}: a read stays ungated`);
+  }
+});
+
+test("C2: resumed/unknown are sticky (a later 'fresh' before_agent_run for the same id cannot clear them); eviction makes a run unknown", () => {
+  const h = harness(undefined);
+  resume(h, "s1");
+  fresh(h, "s1");
+  assert.ok(call(h, "execute_tools", WRITE, "s1").requireApproval, "still resumed");
+  h.before_agent_run({ prompt: "x" }, { runId: "s2", trigger: "nope", sessionKey: KEY });
+  fresh(h, "s2");
+  assert.ok(call(h, "execute_tools", WRITE, "s2").requireApproval, "still unknown");
+  // a second before_agent_run for a FRESH id that cannot be read downgrades it to unknown
+  fresh(h, "s3");
+  h.before_agent_run({ prompt: "x" }, { runId: "s3", get trigger() { throw new Error("boom"); }, sessionKey: KEY });
+  assert.ok(call(h, "execute_tools", WRITE, "s3").requireApproval, "unreadable re-record => unknown");
+  const g = createGuard(DEFAULT_CONFIG);
+  g.before_agent_run({ prompt: "x" }, { runId: "old", trigger: "user", sessionKey: KEY });
+  for (let i = 0; i < 600; i++) g.before_agent_run({ prompt: "x" }, { runId: `n${i}`, trigger: "user", sessionKey: KEY });
+  assert.ok(g.before_tool_call({ toolName: "execute_tools", params: WRITE }, { runId: "old", sessionKey: KEY }).requireApproval, "evicted => unknown");
+  assert.equal(g.before_tool_call({ toolName: "execute_tools", params: WRITE }, { runId: "n599", sessionKey: KEY }), undefined);
+});
+
+test("C2: an exception anywhere in before_tool_call BLOCKS the call (never 'not sensitive', never allowed)", () => {
+  const h = harness(undefined);
+  fresh(h);
+  const hostileEvents = [
+    { get toolName() { throw new Error("x"); } },
+    { toolName: "execute_tools", get params() { throw new Error("x"); } },
+    new Proxy({}, { get() { throw new Error("x"); } }),
+  ];
+  for (const ev of hostileEvents) {
+    const r = h.before_tool_call(ev, { runId: K, sessionKey: KEY });
+    assert.equal(r?.block, true); assert.match(r.blockReason, /fail closed/);
+  }
+  const hostileCtx = [
+    { get runId() { throw new Error("x"); }, sessionKey: KEY },
+    { runId: K, get sessionKey() { throw new Error("x"); } },
+    { runId: K, sessionKey: KEY, get trigger() { throw new Error("x"); } },
+    new Proxy({}, { get() { throw new Error("x"); } }),
+  ];
+  for (const ctx of hostileCtx) assert.equal(h.before_tool_call({ toolName: "message", params: {} }, ctx)?.block, true);
+  // a corrupted run record is not trusted either
+  const { g } = harness({});
+  g.runs.set("bad", "fresh"); g.runs.set("bad2", { state: "FRESH", sessionKey: KEY });
+  for (const id of ["bad", "bad2"]) assert.ok(gated(g.before_tool_call({ toolName: "message", params: {} }, { runId: id, sessionKey: KEY })), id);
+});
+
+test("C2: resumeStateOf answers fresh only for a complete, consistent record", () => {
+  const runs = new Map([[K, { state: STATE.FRESH, trigger: "user", sessionKey: KEY }], ["r", { state: STATE.RESUMED, trigger: "event", sessionKey: KEY }]]);
+  assert.deepEqual(resumeStateOf(runs, {}, { runId: K, sessionKey: KEY }), { state: "fresh", why: null });
+  assert.equal(resumeStateOf(runs, {}, { runId: "r", sessionKey: KEY }).state, "resumed");
+  assert.equal(resumeStateOf(runs, { runId: K }, { sessionKey: KEY }).state, "fresh", "event.runId alone is accepted when consistent");
+  assert.equal(resumeStateOf(runs, {}, { runId: K, sessionKey: `${KEY}x` }).state, "unknown");
+  assert.equal(resumeStateOf(new Map([[K, { state: STATE.FRESH, trigger: "user" }]]), {}, { runId: K, sessionKey: KEY }).state, "unknown", "record without a sessionKey");
+  assert.deepEqual([...KNOWN_TRIGGERS].sort(), ["cron", "event", "manual", "memory", "overflow", "user"]);
+});
+
+test("C2: block_on_resume blocks unknown runs too; approve_sensitive keeps asking everywhere", () => {
+  const block = harness({ mode: "block_on_resume" });
+  assert.equal(call(block, "execute_tools", WRITE, "unseen").block, true);
+  assert.match(call(block, "execute_tools", WRITE, "unseen").blockReason, /could not be determined/);
+  resume(block);
+  assert.match(call(block, "execute_tools", WRITE).blockReason, /resumed after a restart/);
+  fresh(block);
+  assert.equal(call(block, "execute_tools", WRITE, K), undefined);
+  const always = harness({ mode: "approve_sensitive" });
+  fresh(always);
+  assert.ok(call(always, "execute_tools", WRITE, K).requireApproval);
+});
+
+// ---- unchanged behaviour ----
 
 test("BUG-4: no config surface: the registered plugin always runs the built-in defaults, whatever pluginConfig says", () => {
-  assert.deepEqual(Object.keys(SENSITIVE_CATALOG).sort(), ["daftra.execute_tools", "message.send"]);
-  assert.deepEqual({ ...DEFAULT_CONFIG, sensitive: [...DEFAULT_CONFIG.sensitive] }, { mode: "approve_on_resume", sensitive: ["daftra.execute_tools", "message.send"], injectIdempotencyKey: false });
+  assert.deepEqual(Object.keys(SENSITIVE_CATALOG).sort(), ["daftra.execute_tools", "daftra.report_gap", "message.send"]);
+  assert.deepEqual({ ...DEFAULT_CONFIG, sensitive: [...DEFAULT_CONFIG.sensitive] },
+    { mode: "approve_on_resume", sensitive: ["daftra.execute_tools", "daftra.report_gap", "message.send"], injectIdempotencyKey: false });
   const hooks = {};
   plugin.register({ pluginConfig: { mode: "approve_sensitive", injectIdempotencyKey: true }, on: (n, fn) => { hooks[n] = fn; }, logger: { info() {}, warn() {} } });
+  fresh(hooks, "plain");
   assert.equal(call(hooks, "execute_tools", WRITE, "plain"), undefined, "not approve_sensitive: the config is ignored");
   resume(hooks);
   const r = call(hooks, "execute_tools", WRITE);
@@ -71,28 +327,22 @@ test("BUG-4: no config surface: the registered plugin always runs the built-in d
   assert.ok(!/api\??\.pluginConfig\b/.test(src.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "")), "pluginConfig is never read");
 });
 
-test("modes: approve_sensitive asks outside resumed runs too; block_on_resume refuses in resumed runs; idempotency key is stable", () => {
-  const always = harness({ mode: "approve_sensitive" });
-  assert.ok(call(always, "execute_tools", WRITE, "plain").requireApproval);
-  const block = harness({ mode: "block_on_resume" });
-  resume(block);
-  assert.equal(call(block, "execute_tools", WRITE).block, true);
-  assert.equal(call(block, "execute_tools", WRITE, "plain"), undefined);
+test("modes: idempotency key injection (internal, off by default) is stable across the resumed run", () => {
   const inject = harness({ injectIdempotencyKey: true });
-  inject.before_agent_run({ prompt: "x", messages: [] }, { runId: K, trigger: "user", sessionKey: KEY });
+  fresh(inject);
   resume(inject, "r2");
   const first = call(inject, "execute_tools", WRITE, K).params.idempotency_key;
   const again = call(inject, "execute_tools", WRITE, "r2").params.idempotency_key; // the resumed run anchors on "<K>:user"
   assert.match(first, /^[0-9a-f]{32}$/);
   assert.equal(first, again, "same call in the resumed run -> same key");
   assert.equal(first, idempotencyKeyFor(KEY, K, "execute_tools", WRITE));
-  assert.notEqual(first, idempotencyKeyFor(KEY, K, "execute_tools", { calls: [{ name: "create_invoice", arguments: { client_id: 2 } }] }));
+  assert.notEqual(first, idempotencyKeyFor(KEY, K, "execute_tools", { calls: [{ name: "daftra_create_invoice", arguments: { client_id: 2 } }] }));
 });
 
 test("the run marks are bounded (a long-lived gateway does not grow them without limit)", () => {
   const g = createGuard(DEFAULT_CONFIG);
-  for (let i = 0; i < 2000; i++) g.before_agent_run({ prompt: NOTE }, { runId: `r${i}`, trigger: "event" });
-  assert.ok(g.resumed.size <= 500);
+  for (let i = 0; i < 2000; i++) g.before_agent_run({ prompt: NOTE }, { runId: `r${i}`, trigger: "event", sessionKey: KEY });
+  assert.ok(g.runs.size <= 500);
   assert.ok(g.resumed.has("r1999") && !g.resumed.has("r0"));
 });
 
@@ -107,16 +357,11 @@ test("shipped disabled: nothing in the wrapper loads it; it registers only the t
   }
 });
 
-test("fail closed: an inspection that throws makes the hook throw (the engine then blocks the call), never 'not sensitive'", () => {
-  const h = harness(undefined);
-  resume(h);
-  const params = { get calls() { throw new Error("hostile params"); } };
-  assert.throws(() => call(h, "execute_tools", params));
-});
-
 test("m9: before_agent_run never throws (the engine treats that hook as fail-closed for EVERY run)", () => {
   const h = harness(undefined);
   const hostile = { get prompt() { throw new Error("boom"); }, get messages() { throw new Error("boom"); } };
-  assert.equal(h.before_agent_run(hostile, { runId: "r9", trigger: "event" }), undefined);
+  assert.equal(h.before_agent_run(hostile, { runId: "r9", trigger: "event", sessionKey: KEY }), undefined);
   assert.equal(h.before_agent_run({ prompt: NOTE }, null), undefined);
+  assert.equal(h.before_agent_run({ prompt: NOTE }, { get runId() { throw new Error("boom"); } }), undefined);
+  assert.equal(h.before_agent_run({ prompt: NOTE }, new Proxy({}, { get() { throw new Error("boom"); } })), undefined);
 });

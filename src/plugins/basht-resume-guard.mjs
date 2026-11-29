@@ -3,46 +3,82 @@
 //
 // What it does (and nothing else), mirroring the lab-verified guard (scratchpad lab b4lab2/tools/b4guard.mjs, mode
 // "approve_on_resume", P2-B4-1-LAB §3.2 candidate 3 and §3.3):
-//   1. before_agent_run: marks a run as RESUMED when ctx.trigger === "event" AND its prompt is the engine's restart-resume note
-//      ("The previous agent run was interrupted…" / "The Gateway restarted while you were working…"). User turns are trigger "user".
-//   2. before_tool_call: for a SENSITIVE tool call inside a marked run, returns `requireApproval` (critical): a FRESH owner approval,
-//      listed by `openclaw approvals pending` and resolvable from the app (plugin kind). The owner decides; nothing re-runs silently.
-//      Mode "approve_sensitive" asks for every sensitive call (also outside resumed runs); "block_on_resume" refuses instead of asking.
+//   1. before_agent_run: records, per runId, whether the run is FRESH or RESUMED. Resumed = ctx.trigger === "event" AND the prompt
+//      is the engine's restart-resume note ("The previous agent run was interrupted…" / "The Gateway restarted while you were
+//      working…"). Fresh = any other KNOWN trigger. Anything it cannot read or does not recognise is recorded as UNKNOWN.
+//   2. before_tool_call: for a SENSITIVE tool call, returns `requireApproval` (critical): a FRESH owner approval, listed by
+//      `openclaw approvals pending` and resolvable from the app (plugin kind), whenever the run is not PROVEN fresh.
+//      Condition 2 (fail closed on resume state): a missing, unknown, evicted or inconsistent resume context (no runId, a runId
+//      before_agent_run never recorded, runId/sessionKey/trigger that disagree with the record, a record before_agent_run could
+//      not read) counts as RESUMED. Any exception in this hook returns `block` (and the engine blocks a thrown hook too).
+//      Mode "approve_sensitive" asks for every sensitive call; "block_on_resume" refuses instead of asking.
 //   3. Off in the shipped defaults (no config surface, BUG-4): can inject a stable `idempotency_key` into a sensitive call's params, for tool servers that honour
 //      one (the real Daftra API support is UNVERIFIED). Anchored on the chat.send id of the user turn being served.
-// Sensitive tools come from a CLOSED catalog (SENSITIVE_CATALOG); DEFAULT_CONFIG turns both entries on.
-// Daftra writes go through `execute_tools` {calls:[{name, arguments}]}: the inspector treats a call as a read ONLY when every
-// inner tool name is a read verb; anything else (or anything malformed) is sensitive (fail closed). A thrown hook blocks the call.
-// Known heuristic limit (review m9): a read-verb name with an UNLISTED write word (reset, generate, sync, upload, toggle, …) passes
-// as a read, and export/download/report_gap count as reads. Replace READ_VERB with an explicit allowlist from the real Daftra
-// catalog before enabling in production.
+// Sensitive tools come from a CLOSED catalog (SENSITIVE_CATALOG); DEFAULT_CONFIG turns every entry on.
+// Condition 1 (Daftra read allowlist): Daftra goes through `execute_tools` {calls:[{name, arguments}]}. A call list is a READ only
+// when it is well formed (the Daftra MCP schema: exactly `calls`, 1–10 items, each exactly {name, arguments?}) and EVERY inner name,
+// lowercased, is on the committed allowlist ./daftra-read-allowlist.json (derived from the real Daftra catalog by
+// scripts/daftra-read-allowlist.mjs). Unknown, new, misspelled, non-ASCII or malformed names are sensitive. `daftra_report_gap`
+// (a write) is sensitive, both as an inner call and as the top-level tool. If the allowlist file cannot be read, NOTHING is a read.
 import crypto from "node:crypto";
+import fs from "node:fs";
 
 export const PLUGIN_ID = "basht-resume-guard";
 export const RESUME_RE = /The Gateway restarted while you were working|previous agent run was interrupted/;
 export const MODES = Object.freeze(["approve_on_resume", "approve_sensitive", "block_on_resume"]);
-const READ_VERB = /^(?:daftra_)?(?:list|get|search|find|show|view|read|count|fetch|lookup|describe|whoami|capabilities|my_connection|report_gap|list_modules|search_tools|export|download|preview|summary|stats|balance|status)(?:_|$)/;
-// a write word anywhere in the name makes it sensitive even behind a read verb ("list_and_delete_x")
-const WRITE_WORD = /(?:^|_)(?:create|add|new|update|edit|modify|delete|remove|void|cancel|send|email|post|record|pay|payment|refund|approve|reject|issue|convert|import|set|assign|close|reopen|archive|restore|submit|transfer|write)(?:_|$)/;
+// OpenClaw 2026.11.10 RunTrigger (dist: `RunTrigger = "cron" | "event" | "manual" | "memory" | "overflow" | "user"`).
+export const KNOWN_TRIGGERS = Object.freeze(new Set(["cron", "event", "manual", "memory", "overflow", "user"]));
+export const MAX_CALLS = 10; // the Daftra MCP execute_tools schema: maxItems 10
 const MAX_RUNS = 500;
+const NAME_RE = /^[A-Za-z0-9_]{1,255}$/;
 
-/** One execute_tools call list is a READ only when it is well formed and every inner tool name is a read verb. */
-export function daftraCallsAreReadOnly(params) {
-  const calls = params?.calls;
-  if (!Array.isArray(calls) || !calls.length || calls.length > 50) return false;
-  return calls.every((c) => c && typeof c === "object" && typeof c.name === "string" && c.name.length <= 255
-    && READ_VERB.test(c.name.toLowerCase()) && !WRITE_WORD.test(c.name.toLowerCase()));
+const isPlain = (v) => v !== null && typeof v === "object" && !Array.isArray(v)
+  && [Object.prototype, null].includes(Object.getPrototypeOf(v));
+const ownDataKeys = (o) => Object.entries(Object.getOwnPropertyDescriptors(o)).every(([, d]) => "value" in d && d.enumerable)
+  && Object.getOwnPropertySymbols(o).length === 0;
+
+/** The committed allowlist (exact lowercased names). Never throws: an unreadable or malformed file gives an EMPTY set. */
+export function loadReadAllowlist(url = new URL("./daftra-read-allowlist.json", import.meta.url), read = fs.readFileSync) {
+  try {
+    const j = JSON.parse(read(url, "utf8"));
+    if (!Array.isArray(j?.names) || !j.names.every((n) => typeof n === "string" && n === n.toLowerCase() && NAME_RE.test(n))) return { names: new Set(), error: "malformed" };
+    return { names: new Set(j.names.filter((n) => n !== "daftra_report_gap" && n !== "execute_tools")), date: j.date, error: null };
+  } catch (e) { return { names: new Set(), error: String(e?.code ?? "unreadable") }; }
+}
+const LOADED = loadReadAllowlist();
+export const DAFTRA_READ_ALLOWLIST = Object.freeze(LOADED.names);
+export const ALLOWLIST_ERROR = LOADED.error;
+
+/** One execute_tools call list is a READ only when it is well formed and every inner name is on the allowlist. Never throws. */
+export function daftraCallsAreReadOnly(params, allow = DAFTRA_READ_ALLOWLIST) {
+  try {
+    if (!isPlain(params) || !ownDataKeys(params) || Object.keys(params).join(",") !== "calls") return false;
+    const calls = params.calls;
+    if (!Array.isArray(calls) || calls.length < 1 || calls.length > MAX_CALLS || Object.getPrototypeOf(calls) !== Array.prototype) return false;
+    for (let i = 0; i < calls.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(calls, i)) return false;
+      const c = calls[i];
+      if (!isPlain(c) || !ownDataKeys(c)) return false;
+      const keys = Object.keys(c);
+      if (!keys.includes("name") || !keys.every((k) => k === "name" || k === "arguments")) return false;
+      if ("arguments" in c && !isPlain(c.arguments)) return false;
+      if (typeof c.name !== "string" || !NAME_RE.test(c.name)) return false;
+      if (!allow.has(c.name.toLowerCase())) return false;
+    }
+    return true;
+  } catch { return false; }
 }
 
 /**
- * The closed catalog: id -> { matches(toolName), sensitive(params) }. Tool names may carry a server prefix
- * (e.g. "daftra-mcp__execute_tools", "daftra__execute_tools").
+ * The closed catalog: id -> { matches(lowercased toolName), sensitive(params) }. Tool names may carry a server prefix
+ * (e.g. "daftra-mcp__execute_tools", "daftra__execute_tools", Claude CLI's "mcp__openclaw__daftra__execute_tools").
  */
 export const SENSITIVE_CATALOG = Object.freeze({
   "daftra.execute_tools": Object.freeze({ matches: (n) => /(?:^|__|[_-])execute_tools$/.test(n), sensitive: (p) => !daftraCallsAreReadOnly(p) }),
+  "daftra.report_gap": Object.freeze({ matches: (n) => /(?:^|__|[_-])(?:daftra_)?report_gap$/.test(n), sensitive: () => true }),
   "message.send": Object.freeze({ matches: (n) => n === "message" || /(?:^|__)(?:message|send_message|sessions_send)$/.test(n), sensitive: () => true }),
 });
-export const DEFAULT_CONFIG = Object.freeze({ mode: "approve_on_resume", sensitive: Object.freeze(["daftra.execute_tools", "message.send"]), injectIdempotencyKey: false });
+export const DEFAULT_CONFIG = Object.freeze({ mode: "approve_on_resume", sensitive: Object.freeze(["daftra.execute_tools", "daftra.report_gap", "message.send"]), injectIdempotencyKey: false });
 
 /**
  * NO config surface (integration BUG-4): OpenClaw 2026.11.10 gives a standalone plugin file an empty config schema, so any
@@ -52,7 +88,8 @@ export const DEFAULT_CONFIG = Object.freeze({ mode: "approve_on_resume", sensiti
 
 export function isSensitive(config, toolName, params) {
   if (typeof toolName !== "string") return false;
-  return config.sensitive.some((id) => SENSITIVE_CATALOG[id].matches(toolName) && SENSITIVE_CATALOG[id].sensitive(params));
+  const n = toolName.toLowerCase();
+  return config.sensitive.some((id) => SENSITIVE_CATALOG[id].matches(n) && SENSITIVE_CATALOG[id].sensitive(params));
 }
 
 const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === "object"
@@ -69,45 +106,96 @@ export function idempotencyKeyFor(sessionKey, anchor, toolName, params) {
   return crypto.createHash("sha256").update(`${sessionKey}|${anchor}|${toolName}|${JSON.stringify(canon(params))}`).digest("hex").slice(0, 32);
 }
 
+const nonEmpty = (v) => typeof v === "string" && v.length > 0 && v.length <= 512;
+export const STATE = Object.freeze({ FRESH: "fresh", RESUMED: "resumed", UNKNOWN: "unknown" });
+
+/**
+ * The resume state of the run a tool call belongs to, from the record before_agent_run left and the tool call's own context.
+ * Returns { state, why }. Only a complete, consistent record of a fresh run is "fresh"; everything else is resumed or unknown.
+ */
+export function resumeStateOf(runs, event, ctx) {
+  const ctxRun = ctx?.runId, evRun = event?.runId;
+  if (ctxRun !== undefined && !nonEmpty(ctxRun)) return { state: STATE.UNKNOWN, why: "ctx.runId malformed" };
+  if (evRun !== undefined && !nonEmpty(evRun)) return { state: STATE.UNKNOWN, why: "event.runId malformed" };
+  if (nonEmpty(ctxRun) && nonEmpty(evRun) && ctxRun !== evRun) return { state: STATE.UNKNOWN, why: "ctx.runId and event.runId differ" };
+  const runId = ctxRun ?? evRun;
+  if (!nonEmpty(runId)) return { state: STATE.UNKNOWN, why: "no runId" };
+  const rec = runs.get(runId);
+  if (!rec || typeof rec !== "object") return { state: STATE.UNKNOWN, why: "run never seen by before_agent_run (or evicted)" };
+  if (rec.state === STATE.RESUMED) return { state: STATE.RESUMED, why: "restart-resumed run" };
+  if (rec.state !== STATE.FRESH) return { state: STATE.UNKNOWN, why: rec.why ?? "run state not determined" };
+  if (!nonEmpty(rec.sessionKey) || ctx?.sessionKey !== rec.sessionKey) return { state: STATE.UNKNOWN, why: "sessionKey missing or differs from the run's" };
+  if (ctx?.trigger !== undefined && ctx.trigger !== rec.trigger) return { state: STATE.UNKNOWN, why: "trigger differs from the run's" };
+  return { state: STATE.FRESH, why: null };
+}
+
 /** The hook handlers (exported for tests). `config` is the resolved config; `log` an optional (line) => void. */
 export function createGuard(config, log = () => {}) {
-  const resumed = new Set();
+  const runs = new Map(); // runId -> { state, trigger, sessionKey, why }
   const anchors = new Map();
-  const mark = (set, k, v) => { if (set instanceof Map) set.set(k, v); else set.add(k); while (set.size > MAX_RUNS) set.delete(set.keys().next().value); };
-  return {
-    resumed,
+  const put = (map, k, v) => { map.delete(k); map.set(k, v); while (map.size > MAX_RUNS) map.delete(map.keys().next().value); };
+  // a run never goes back to fresh: resumed/unknown are sticky (a second before_agent_run for the same id cannot clear them)
+  const record = (runId, rec) => { const prev = runs.get(runId); put(runs, runId, prev && prev.state !== STATE.FRESH ? prev : rec); };
+  const guard = {
+    runs,
+    /** compat for tests and logs: the run ids recorded as resumed */
+    get resumed() { return new Set([...runs].filter(([, r]) => r.state === STATE.RESUMED).map(([k]) => k)); },
     // before_agent_run is fail-closed in the engine: a throw here would block EVERY run (WhatsApp included), so it never throws
-    // (review m9). A run it could not inspect is simply not marked; sensitive calls are still gated by before_tool_call's own rules.
+    // (review m9). A run it could not inspect is recorded UNKNOWN (or not at all): before_tool_call then treats it as resumed.
     before_agent_run(event, ctx) {
+      let runId;
+      try { runId = ctx?.runId; } catch { return undefined; }
+      if (!nonEmpty(runId)) return undefined;
       try {
-        const runId = ctx?.runId;
-        if (!runId) return undefined;
-        if (ctx.trigger === "event" && RESUME_RE.test(String(event?.prompt ?? ""))) { mark(resumed, runId); log(`resumed run marked`); }
-        mark(anchors, runId, ctx.trigger === "user" ? runId : anchorOf(event?.messages));
-      } catch { /* never block a run from here */ }
+        const trigger = ctx.trigger, sessionKey = ctx.sessionKey;
+        let rec;
+        if (!KNOWN_TRIGGERS.has(trigger)) rec = { state: STATE.UNKNOWN, why: "unknown or missing trigger" };
+        else if (trigger === "event") {
+          const prompt = event?.prompt;
+          if (typeof prompt !== "string") rec = { state: STATE.UNKNOWN, why: "event run without a readable prompt" };
+          else rec = RESUME_RE.test(prompt) ? { state: STATE.RESUMED } : { state: STATE.FRESH };
+        } else rec = { state: STATE.FRESH };
+        if (rec.state === STATE.FRESH && !nonEmpty(sessionKey)) rec = { state: STATE.UNKNOWN, why: "run without a sessionKey" };
+        record(runId, { ...rec, trigger, sessionKey });
+        if (rec.state !== STATE.FRESH) log(`run marked ${rec.state}`);
+        put(anchors, runId, trigger === "user" ? runId : anchorOf(event?.messages));
+      } catch {
+        try { record(runId, { state: STATE.UNKNOWN, why: "before_agent_run could not read the run" }); } catch { /* never block a run from here */ }
+      }
       return undefined;
     },
     before_tool_call(event, ctx) {
-      const toolName = event?.toolName;
-      const params = event?.params;
-      if (!isSensitive(config, toolName, params)) return undefined;
-      const runId = ctx?.runId ?? event?.runId;
-      const inResume = resumed.has(runId);
-      const extra = config.injectIdempotencyKey && params && typeof params === "object" && !Array.isArray(params)
-        ? { params: { ...params, idempotency_key: idempotencyKeyFor(ctx?.sessionKey, anchors.get(runId) ?? "no-anchor", toolName, params) } } : {};
-      if (config.mode === "block_on_resume" && inResume) {
-        return { block: true, blockReason: "Blocked: sensitive tool in a run the engine resumed after a restart. Ask the owner to confirm first; the earlier attempt's outcome is unknown." };
+      try {
+        const toolName = event?.toolName;
+        const params = event?.params;
+        if (!isSensitive(config, toolName, params)) return undefined;
+        const { state, why } = resumeStateOf(runs, event, ctx);
+        const notFresh = state !== STATE.FRESH;
+        const runId = ctx?.runId ?? event?.runId;
+        const extra = config.injectIdempotencyKey && isPlain(params)
+          ? { params: { ...params, idempotency_key: idempotencyKeyFor(ctx?.sessionKey, anchors.get(runId) ?? "no-anchor", toolName, params) } } : {};
+        if (notFresh) log(`sensitive call in a ${state} run (${why})`);
+        if (config.mode === "block_on_resume" && notFresh) {
+          return { block: true, blockReason: state === STATE.RESUMED
+            ? "Blocked: sensitive tool in a run the engine resumed after a restart. Ask the owner to confirm first; the earlier attempt's outcome is unknown."
+            : "Blocked: sensitive tool in a run whose resume state could not be determined. Ask the owner to confirm first." };
+        }
+        if (config.mode === "approve_sensitive" || (config.mode === "approve_on_resume" && notFresh)) {
+          return { ...extra, requireApproval: {
+            title: state === STATE.RESUMED ? "تشغيل مستأنف بعد إعادة التشغيل" : state === STATE.UNKNOWN ? "تعذّر التحقق من حالة التشغيل" : "أداة حساسة",
+            description: `${state === STATE.RESUMED ? "RESUMED RUN after a gateway restart: the earlier attempt's outcome is unknown. Check the external state first. "
+              : state === STATE.UNKNOWN ? "The guard could not prove this run is a fresh owner turn (treated as resumed). Check the external state first. " : ""}Allow ${String(toolName).slice(0, 80)}?`,
+            severity: "critical", timeoutMs: 30 * 60_000, allowedDecisions: ["allow-once", "deny"],
+          } };
+        }
+        return Object.keys(extra).length ? extra : undefined;
+      } catch {
+        // fail closed: an exception never lets a call through (the engine also blocks a thrown hook)
+        return { block: true, blockReason: "Blocked: the resume guard could not inspect this tool call (fail closed). Ask the owner to confirm first." };
       }
-      if (config.mode === "approve_sensitive" || (config.mode === "approve_on_resume" && inResume)) {
-        return { ...extra, requireApproval: {
-          title: inResume ? "تشغيل مستأنف بعد إعادة التشغيل" : "أداة حساسة",
-          description: `${inResume ? "RESUMED RUN after a gateway restart: the earlier attempt's outcome is unknown. Check the external state first. " : ""}Allow ${String(toolName).slice(0, 80)}?`,
-          severity: "critical", timeoutMs: 30 * 60_000, allowedDecisions: ["allow-once", "deny"],
-        } };
-      }
-      return Object.keys(extra).length ? extra : undefined;
     },
   };
+  return guard;
 }
 
 export default {
@@ -117,6 +205,7 @@ export default {
   register(api) {
     const config = DEFAULT_CONFIG; // never api.pluginConfig (see above)
     const log = (line) => api?.logger?.info?.(`[${PLUGIN_ID}] ${line}`);
+    if (ALLOWLIST_ERROR) api?.logger?.warn?.(`[${PLUGIN_ID}] Daftra read allowlist unavailable (${ALLOWLIST_ERROR}): every Daftra call is sensitive`);
     const g = createGuard(config, log);
     api.on("before_agent_run", (event, ctx) => g.before_agent_run(event, ctx));
     api.on("before_tool_call", (event, ctx) => g.before_tool_call(event, ctx));
