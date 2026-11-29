@@ -160,6 +160,20 @@ test("C4: prototype pollution and toJSON tricks cannot add fields, drop the flag
   link.stop();
 });
 
+test("C4 (review M-6): an Array subclass or an array with a foreign prototype is never accepted as attachments", async () => {
+  const { link, written } = await upLink();
+  class Liar extends Array { every() { return true; } map(fn) { return Array.prototype.map.call(this, fn); } }
+  const liar = Liar.from([{ type: "file", evil: true }]);
+  const foreign = Object.setPrototypeOf([IMG], Object.create(Array.prototype));
+  const emptyLiar = new Liar();
+  for (const attachments of [liar, foreign, emptyLiar]) {
+    assert.equal((await settle(link.chatSend({ sessionKey: KEY, message: "x", idempotencyKey: K, attachments }))).err, "bad_params");
+    assert.equal(validChatSendParams({ sessionKey: KEY, message: "x", idempotencyKey: K, suppressCommandInterpretation: true, attachments }), false);
+  }
+  assert.equal(written().length, 0);
+  link.stop();
+});
+
 test("C4: oversized payloads are refused before writing (message, images, the whole frame against hello maxPayload)", async () => {
   const { link, written } = await upLink({ maxPayload: 9000, attachments: { maxBytes: 600, maxImageBytes: 100 } });
   const big = { type: "image", mimeType: "image/png", fileName: "b.png", content: Buffer.alloc(150, 1).toString("base64") };

@@ -100,7 +100,7 @@ export function validChatSendParams(p, config = WRITE_LINK_CONFIG) {
   if (typeof p.sessionKey !== "string" || !UNQUALIFIED_THREAD_KEY_RE.test(p.sessionKey)) return false;
   if (typeof p.idempotencyKey !== "string" || !CLIENT_MSG_ID_RE.test(p.idempotencyKey)) return false;
   if (typeof p.message !== "string" || p.message.length > MAX_SEND_CHARS) return false;
-  if (Object.hasOwn(p, "attachments") && !(Array.isArray(p.attachments) && p.attachments.length >= 1 && p.attachments.length <= MAX_ATTACHMENTS && p.attachments.every(validAttachment))) return false;
+  if (Object.hasOwn(p, "attachments") && !(Array.isArray(p.attachments) && Object.getPrototypeOf(p.attachments) === Array.prototype && p.attachments.length >= 1 && p.attachments.length <= MAX_ATTACHMENTS && p.attachments.every(validAttachment))) return false;
   if (!p.message.trim() && !Object.hasOwn(p, "attachments")) return false;
   return true;
 }
@@ -302,7 +302,7 @@ export function createGatewayWriteLink({ url, token, log, WebSocketImpl = global
       const params = { sessionKey, message, idempotencyKey,
         ...(config.suppressCommandInterpretation ? { suppressCommandInterpretation: true } : {}),
         // absent or [] = no images; anything else is validated (and refused unless it is 1..8 valid images)
-        ...(attachments === undefined || (Array.isArray(attachments) && attachments.length === 0) ? {} : { attachments }) };
+        ...(attachments === undefined || (Array.isArray(attachments) && Object.getPrototypeOf(attachments) === Array.prototype && attachments.length === 0) ? {} : { attachments }) };
       if (!validChatSendParams(params, config)) return Promise.reject(fail("bad_params"));
       const frame = { sessionKey, message, idempotencyKey,
         ...(config.suppressCommandInterpretation ? { suppressCommandInterpretation: true } : {}),
