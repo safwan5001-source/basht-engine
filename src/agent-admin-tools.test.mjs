@@ -7,7 +7,11 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { ADMIN_TOOLS, AGENT_ADMIN_TOOLS_ENV, adminToolsDenied, adminToolsMode, applyAgentAdminTools, parseConfigGet, planDeny } from "./agent-admin-tools.js";
+import { ADMIN_TOOLS, AGENT_ADMIN_TOOLS_ENV, STATE_FILE, adminToolsDenied, adminToolsMode, applyAgentAdminTools as apply0, parseConfigGet, planDeny, readState } from "./agent-admin-tools.js";
+
+const tmpState = () => fs.mkdtempSync(path.join(os.tmpdir(), "aat-state-"));
+let SD = tmpState();
+const applyAgentAdminTools = (run, e, l, o = { stateDir: SD }) => apply0(run, e, l, o);
 
 const UNSET = JSON.stringify({ ok: false, error: { type: "cli_error", message: "Config path is valid but unset: tools.deny. The runtime default applies until you set an authored value with openclaw config set tools.deny <value>." } }, null, 2);
 const quiet = { info() {}, warn() {} };
@@ -58,16 +62,99 @@ test("deny: unset -> the three are set; existing entries are kept; applying agai
   assert.deepEqual(c.value, ["gateway", "openclaw", "plugins"], "warning lines before the JSON are skipped");
 });
 
-test("allow (the rollback) removes exactly the three; an emptied list is unset; other entries stay", async () => {
-  const a = fakeCli(["gateway", "openclaw", "plugins"]);
-  assert.deepEqual(await applyAgentAdminTools(a.run, env("allow"), quiet), { mode: "allow", changed: true, denied: false });
-  assert.equal(a.value, undefined); assert.ok(a.calls.includes("config unset tools.deny"));
-  const b = fakeCli(["browser", "GATEWAY", "openclaw", "plugins", "canvas"]);
-  await applyAgentAdminTools(b.run, env("allow"), quiet);
-  assert.deepEqual(b.value, ["browser", "canvas"]);
-  const c = fakeCli(undefined);
-  assert.deepEqual(await applyAgentAdminTools(c.run, env("allow"), quiet), { mode: "allow", changed: false, denied: false });
-  assert.ok(!c.calls.some((x) => /config (set|unset)/.test(x)));
+test("review #2 exact rollback: deny records only what it ADDED; allow removes only that; pre-existing entries survive", async () => {
+  SD = tmpState();
+  const a = fakeCli(["browser", "gateway"]);
+  assert.equal((await applyAgentAdminTools(a.run, env("deny"), quiet)).denied, true);
+  assert.deepEqual(a.value, ["browser", "gateway", "openclaw", "plugins"]);
+  const st = readState(SD);
+  assert.deepEqual({ prior: st.prior, added: st.added }, { prior: ["browser", "gateway"], added: ["openclaw", "plugins"] });
+  const r = await applyAgentAdminTools(a.run, env("allow"), quiet);
+  assert.deepEqual(a.value, ["browser", "gateway"], "a pre-existing gateway deny survives deny -> allow");
+  assert.deepEqual(r.diff, { removed: ["openclaw", "plugins"], keptOwnerAdditions: [], ownerRemovedFromSnapshot: [], alreadyGone: [] });
+  assert.equal(fs.existsSync(path.join(SD, STATE_FILE)), false, "the record is gone after a complete rollback");
+  // case: a pre-existing "Plugins" is not recorded and stays
+  SD = tmpState(); const c = fakeCli(["Plugins"]);
+  await applyAgentAdminTools(c.run, env("deny"), quiet); assert.deepEqual(readState(SD).added, ["gateway", "openclaw"]);
+  await applyAgentAdminTools(c.run, env("allow"), quiet); assert.deepEqual(c.value, ["Plugins"]);
+});
+
+test("review #2: unset -> deny -> allow -> unset; repeated deny/allow; a second allow removes nothing", async () => {
+  SD = tmpState();
+  const a = fakeCli(undefined);
+  await applyAgentAdminTools(a.run, env("deny"), quiet);
+  assert.deepEqual(readState(SD).prior, null);
+  const rec = fs.readFileSync(path.join(SD, STATE_FILE), "utf8");
+  assert.equal((await applyAgentAdminTools(a.run, env("deny"), quiet)).changed, false);
+  assert.equal(fs.readFileSync(path.join(SD, STATE_FILE), "utf8"), rec, "a no-op deny keeps the first snapshot");
+  await applyAgentAdminTools(a.run, env("allow"), quiet);
+  assert.equal(a.value, undefined, "back to unset"); assert.ok(a.calls.includes("config unset tools.deny"));
+  const again = await applyAgentAdminTools(a.run, env("allow"), quiet);
+  assert.deepEqual(again, { mode: "allow", changed: false, denied: false, note: "no_state" });
+  a.value = ["gateway"]; // the owner adds a gateway deny of their own later
+  assert.equal((await applyAgentAdminTools(a.run, env("allow"), quiet)).changed, false);
+  assert.deepEqual(a.value, ["gateway"], "without a record nothing is ever removed");
+  await applyAgentAdminTools(a.run, env("deny"), quiet);
+  assert.deepEqual(readState(SD), { prior: ["gateway"], added: ["openclaw", "plugins"], at: readState(SD).at }, "a fresh activation takes a fresh snapshot");
+  // [] (not unset) before activation comes back as []
+  SD = tmpState(); const e = fakeCli([]);
+  await applyAgentAdminTools(e.run, env("deny"), quiet); await applyAgentAdminTools(e.run, env("allow"), quiet);
+  assert.deepEqual(e.value, []);
+});
+
+test("review #2: owner edits between deny and allow are kept and reported; a re-added entry stays recorded", async () => {
+  SD = tmpState();
+  const a = fakeCli(["browser"]);
+  await applyAgentAdminTools(a.run, env("deny"), quiet);
+  a.value = ["canvas", "gateway", "OpenClaw", "plugins"]; // owner: added canvas, removed browser (snapshot), kept the rest
+  const r = await applyAgentAdminTools(a.run, env("allow"), quiet);
+  assert.deepEqual(a.value, ["canvas"]);
+  assert.deepEqual(r.diff, { removed: ["gateway", "OpenClaw", "plugins"], keptOwnerAdditions: ["canvas"], ownerRemovedFromSnapshot: ["browser"], alreadyGone: [] });
+  // the owner removed "plugins" after deny; the next deny re-adds it and it stays recorded as ours
+  SD = tmpState(); const b = fakeCli(undefined);
+  await applyAgentAdminTools(b.run, env("deny"), quiet);
+  b.value = ["gateway", "openclaw"];
+  await applyAgentAdminTools(b.run, env("deny"), quiet);
+  assert.deepEqual(readState(SD).added, ["gateway", "openclaw", "plugins"]);
+  b.value = ["gateway", "plugins"]; // and removed openclaw by hand before the rollback
+  const r2 = await applyAgentAdminTools(b.run, env("allow"), quiet);
+  assert.equal(b.value, undefined); assert.deepEqual(r2.diff.alreadyGone, ["openclaw"]);
+});
+
+test("review #2: a missing or corrupt record removes nothing (reported); deny still protects and leaves a corrupt record untouched", async () => {
+  for (const bad of ["{", "[]", '{"version":2,"prior":null,"added":["plugins"]}', '{"version":1,"prior":null,"added":["browser"]}', '{"version":1,"prior":"x","added":[]}', '{"version":1,"added":["plugins"]}']) {
+    SD = tmpState(); fs.writeFileSync(path.join(SD, STATE_FILE), bad);
+    const a = fakeCli(["gateway", "openclaw", "plugins", "browser"]);
+    const r = await applyAgentAdminTools(a.run, env("allow"), quiet);
+    assert.equal(r.error, "state_corrupt", bad); assert.equal(r.changed, false);
+    assert.deepEqual(a.value, ["gateway", "openclaw", "plugins", "browser"], `${bad}: nothing removed`);
+    const d = fakeCli(undefined);
+    const rd = await applyAgentAdminTools(d.run, env("deny"), quiet);
+    assert.equal(rd.denied, true); assert.equal(rd.error, "state_corrupt");
+    assert.equal(fs.readFileSync(path.join(SD, STATE_FILE), "utf8"), bad, "left untouched");
+  }
+  SD = tmpState();
+  const none = fakeCli(["gateway", "openclaw", "plugins"]);
+  assert.equal((await applyAgentAdminTools(none.run, env("allow"), quiet)).note, "no_state");
+  assert.deepEqual(none.value, ["gateway", "openclaw", "plugins"], "no record: nothing removed");
+});
+
+test("review #2: the record is written atomically (no temp file left, mode 0600) and only after a successful write", async () => {
+  SD = tmpState();
+  const failing = fakeCli(undefined, { failSet: true });
+  await applyAgentAdminTools(failing.run, env("deny"), quiet);
+  assert.deepEqual(fs.readdirSync(SD), [], "no record when the config write failed");
+  const a = fakeCli(undefined);
+  await applyAgentAdminTools(a.run, env("deny"), quiet);
+  assert.deepEqual(fs.readdirSync(SD), [STATE_FILE]);
+  assert.equal(fs.statSync(path.join(SD, STATE_FILE)).mode & 0o777, 0o600);
+  const blocked = path.join(tmpState(), "not-a-dir"); fs.writeFileSync(blocked, "x");
+  const b = fakeCli(undefined);
+  const r = await apply0(b.run, env("deny"), quiet, { stateDir: blocked });
+  assert.equal(r.denied, true, "the protection is applied anyway");
+  assert.ok(["state_unreadable", "state_write_failed"].includes(r.error), `reported: ${r.error}`);
+  assert.equal((await apply0(b.run, env("allow"), quiet, { stateDir: blocked })).changed, false, "and allow then removes nothing");
+  assert.deepEqual(b.value, ["gateway", "openclaw", "plugins"]);
 });
 
 test("fail safe: an unreadable or unexpected current value is never overwritten", async () => {
@@ -97,7 +184,7 @@ test("parse and plan helpers", () => {
   assert.deepEqual(parseConfigGet(1, "Config path is valid but unset: tools.deny. text"), { state: "unset" });
   assert.deepEqual(parseConfigGet(0, '\u001b[33m[warn]\u001b[0m x\n["a"]\n'), { state: "value", value: ["a"] });
   assert.equal(parseConfigGet(1, "boom").state, "error");
-  assert.deepEqual(planDeny({ state: "unset" }, null), { write: false });
+  assert.deepEqual(planDeny({ state: "unset" }), { write: true, value: ["gateway", "openclaw", "plugins"], missing: ["gateway", "openclaw", "plugins"] });
   assert.equal(adminToolsDenied({ state: "value", value: ["*"] }), true);
   assert.equal(adminToolsDenied({ state: "value", value: ["plugins", "gateway"] }), false, "all three are required");
   assert.equal(adminToolsDenied({ state: "unset" }), false);
@@ -106,7 +193,7 @@ test("parse and plan helpers", () => {
 test("wiring: the wrapper applies it before every gateway start; nothing in the repo turns it on", () => {
   const server = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
   const fn = server.slice(server.indexOf("async function ensureGatewayRunning()"), server.indexOf("function isGatewayStarting()"));
-  const at = fn.indexOf("await applyAgentAdminTools((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log);");
+  const at = fn.indexOf("await applyAgentAdminTools((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { stateDir: STATE_DIR });");
   assert.ok(at > 0, "called in ensureGatewayRunning");
   assert.ok(at < fn.indexOf("await startGateway();"), "before the gateway starts");
   for (const f of ["Dockerfile", "railway.toml", "entrypoint.sh", "compose.dev.yml"]) {
@@ -126,12 +213,13 @@ if (a[1] === "get") { if (!has) { process.stdout.write(${JSON.stringify(UNSET)} 
 if (a[1] === "set") { fs.writeFileSync(${JSON.stringify(store)}, JSON.stringify(JSON.parse(a[3]), null, 2) + "\\n"); console.log("Updated tools.deny. Change will apply without restarting the gateway."); process.exit(0); }
 if (a[1] === "unset") { fs.rmSync(${JSON.stringify(store)}, { force: true }); console.log("Removed tools.deny."); process.exit(0); }
 process.exit(2);`, { mode: 0o755 });
-  const cli = (cmd) => spawnSync(process.execPath, [new URL("./agent-admin-tools.js", import.meta.url).pathname, cmd], { env: { ...process.env, OPENCLAW_BIN: stub }, encoding: "utf8" });
+  const sd = path.join(dir, "state");
+  const cli = (cmd) => spawnSync(process.execPath, [new URL("./agent-admin-tools.js", import.meta.url).pathname, cmd], { env: { ...process.env, OPENCLAW_BIN: stub, OPENCLAW_STATE_DIR: sd }, encoding: "utf8" });
   try {
-    let r = cli("status"); assert.equal(r.status, 0); assert.deepEqual(JSON.parse(r.stdout), { state: "unset", value: null, adminToolsDenied: false });
+    let r = cli("status"); assert.equal(r.status, 0); assert.deepEqual(JSON.parse(r.stdout), { state: "unset", value: null, adminToolsDenied: false, rollback: { error: "no_state" } });
     r = cli("deny"); assert.equal(r.status, 0, r.stderr); assert.equal(JSON.parse(r.stdout.trim().split("\n").at(-1)).denied, true);
     assert.deepEqual(JSON.parse(fs.readFileSync(store, "utf8")), ["gateway", "openclaw", "plugins"]);
-    r = cli("status"); assert.equal(JSON.parse(r.stdout).adminToolsDenied, true);
+    r = cli("status"); assert.equal(JSON.parse(r.stdout).adminToolsDenied, true); assert.deepEqual(JSON.parse(r.stdout).rollback.added, ["gateway", "openclaw", "plugins"]);
     r = cli("allow"); assert.equal(r.status, 0); assert.equal(fs.existsSync(store), false, "rolled back to unset");
     assert.equal(cli("bogus").status, 2);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }

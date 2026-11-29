@@ -129,7 +129,7 @@ if (a[0] === "config" && a[1] === "unset") { delete cfg[a[2]]; save(); process.e
 if (a[0] === "config" && a[1] === "validate") { console.log("Config valid"); process.exit(0); }
 if (a[0] === "plugins" && a[1] === "list") { console.log("plugins"); process.exit(0); }
 process.exit(2);`, { mode: 0o755 });
-    const r = spawnSync("bash", ["-c", block], { env: { PATH: `${dir}:${process.env.PATH}`, BASHT_APP_DIR: REPO }, encoding: "utf8" });
+    const r = spawnSync("bash", ["-c", block], { env: { PATH: `${dir}:${process.env.PATH}`, BASHT_APP_DIR: REPO, OPENCLAW_STATE_DIR: path.join(dir, "state") }, encoding: "utf8" });
     const out = { status: r.status, out: r.stdout + r.stderr, calls: fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "", cfg: JSON.parse(fs.readFileSync(store, "utf8")) };
     fs.rmSync(dir, { recursive: true, force: true });
     return out;
