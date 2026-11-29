@@ -203,7 +203,6 @@ test("C2: a sensitive call whose run state cannot be PROVEN fresh needs a fresh 
     ["only event.runId, unseen", (h) => h.before_tool_call({ toolName: "execute_tools", params: WRITE, runId: "unseen" }, { sessionKey: KEY })],
     ["sessionKey differs", (h) => call(h, "execute_tools", WRITE, K, { sessionKey: "agent:main:app:owner:ffffffffffffffffffffffffffffffff" })],
     ["sessionKey missing at tool time", (h) => h.before_tool_call({ toolName: "execute_tools", params: WRITE }, { runId: K })],
-    ["trigger differs at tool time", (h) => call(h, "execute_tools", WRITE, K, { trigger: "event" })],
     ["trigger garbage at tool time", (h) => call(h, "execute_tools", WRITE, K, { trigger: { x: 1 } })],
   ];
   for (const [label, run] of cases) {
@@ -218,6 +217,23 @@ test("C2: a sensitive call whose run state cannot be PROVEN fresh needs a fresh 
   assert.equal(call(h, "execute_tools", WRITE, K), undefined, "control: the consistent fresh record passes");
   assert.equal(call(h, "execute_tools", WRITE, K, { trigger: "user" }), undefined, "control: a matching tool-time trigger passes");
   assert.equal(h.before_tool_call({ toolName: "execute_tools", params: WRITE, runId: K }, { runId: K, sessionKey: KEY }), undefined, "control: equal ids pass");
+});
+
+test("C3 (claude-cli): where OpenClaw cannot deliver a plugin approval (tool-time trigger other than 'user'), a not-fresh run is BLOCKED", () => {
+  const h = harness(undefined);
+  resume(h, "ev"); // the restart-resumed run is trigger "event"; on the Claude CLI bridge its tool calls carry ctx.trigger "event"
+  const r = call(h, "daftra__execute_tools", WRITE, "ev", { trigger: "event" });
+  assert.equal(r.block, true); assert.match(r.blockReason, /resumed after a restart/);
+  assert.equal(r.requireApproval, undefined);
+  assert.equal(call(h, "daftra__execute_tools", READ, "ev", { trigger: "event" }), undefined, "an allowlisted read still passes");
+  fresh(h, K);
+  const u = call(h, "execute_tools", WRITE, K, { trigger: "event" }); // fresh record, inconsistent tool-time trigger
+  assert.equal(u.block, true); assert.match(u.blockReason, /could not be determined/);
+  for (const t of ["cron", "memory", "manual", "overflow", "x"]) assert.equal(call(h, "message", {}, "unseen", { trigger: t }).block, true, t);
+  assert.ok(call(h, "message", {}, "unseen", { trigger: "user" }).requireApproval, "a user-triggered run can still be asked");
+  assert.ok(call(h, "message", {}, "ev").requireApproval, "no tool-time trigger (embedded runner): ask, as the P2-B4-1 lab showed");
+  fresh(h, "c1", KEY, "cron");
+  assert.equal(call(h, "message", {}, "c1", { trigger: "cron" }), undefined, "a fresh cron run is not gated");
 });
 
 test("C2: before_agent_run records UNKNOWN for anything it cannot read or recognise; the later tool call is then treated as resumed", () => {

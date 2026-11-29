@@ -175,7 +175,12 @@ export function createGuard(config, log = () => {}) {
         const extra = config.injectIdempotencyKey && isPlain(params)
           ? { params: { ...params, idempotency_key: idempotencyKeyFor(ctx?.sessionKey, anchors.get(runId) ?? "no-anchor", toolName, params) } } : {};
         if (notFresh) log(`sensitive call in a ${state} run (${why})`);
-        if (config.mode === "block_on_resume" && notFresh) {
+        // Claude CLI (engine-cond lab, condition 3): bridged tool calls carry ctx.trigger, and OpenClaw refuses a plugin approval in
+        // any run whose trigger is not "user" ("Plugin approval unavailable: event runs have no approval-capable initiating
+        // surface."). A restart-resumed run is trigger "event", so asking cannot reach the owner there: block explicitly, with the
+        // resume reason, instead of relying on that refusal.
+        const cannotAsk = typeof ctx?.trigger === "string" && ctx.trigger !== "user";
+        if ((config.mode === "block_on_resume" || cannotAsk) && notFresh) {
           return { block: true, blockReason: state === STATE.RESUMED
             ? "Blocked: sensitive tool in a run the engine resumed after a restart. Ask the owner to confirm first; the earlier attempt's outcome is unknown."
             : "Blocked: sensitive tool in a run whose resume state could not be determined. Ask the owner to confirm first." };
