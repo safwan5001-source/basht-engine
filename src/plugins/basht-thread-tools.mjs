@@ -28,9 +28,24 @@ export const READ_MODES = Object.freeze(["deny", "approve", "allow"]);
 const SESSION_WRITE_TOOLS = new Set(["sessions_send", "sessions_spawn", "sessions_create"]);
 const SESSIONS_READ_ACTIONS = new Set(["cloud_profiles", "owner_profiles", "group_list"]);
 const CHANNEL_SEND_TOOLS = new Set(["message", "conversations_send", "conversations_turn"]);
+// review I-3: more cross-session surfaces
+const AUTOMATION_READ_ACTIONS = new Set(["status"]); // list/get/runs/scratch_get show other sessions' jobs: cross-session reads
+const AUTOMATION_LISTING = new Set(["list", "get", "runs", "scratch_get"]);
+const PLUGIN_READ_ACTIONS = new Set(["list", "inspect", "search"]);
+const MEMORY_LOCAL_CORPORA = new Set(["memory", "wiki"]); // MEMORY.md/USER.md/memory/*.md (+ wiki): the owner's shared memory, by design
+// File tools: the engine state dir holds every session's transcripts (agents/<id>/agent/openclaw-agent.sqlite) and config/secrets
+const FILE_TOOLS = new Set(["read", "ls", "memory_get", "write", "edit", "apply_patch"]);
+const STATE_DIRS = [process.env.OPENCLAW_STATE_DIR, "/data/.openclaw"].filter((d) => typeof d === "string" && d.length > 1).map((d) => d.replace(/\/+$/, ""));
+/** Does a file-tool path (or an apply_patch body) point into the engine state dir or at a session store? Lexical, fail closed. */
+function touchesEngineState(v) {
+  if (typeof v !== "string") return false;
+  const t = v.replace(/\\/g, "/");
+  return STATE_DIRS.some((d) => t === d || t.includes(`${d}/`)) || /(?:^|\/)\.openclaw(?:\/|$)/.test(t)
+    || /openclaw-agent\.sqlite|(?:^|\/)agents\/[^/]+\/(?:agent|sessions)(?:\/|$)|\.jsonl\.zst$/.test(t);
+}
 
 // Claude CLI bridges tools as OpenClaw names; a server prefix or the CLI's mcp__openclaw__ form is stripped, lowercased.
-const baseName = (n) => String(n).toLowerCase().replace(/^mcp__openclaw__/, "");
+const baseName = (n) => String(n).toLowerCase().replace(/^(?:mcp__)?openclaw__/, "");
 const isPlain = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 const own = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); if (d && !("value" in d)) throw new Error("accessor"); return d?.value; };
 
@@ -45,7 +60,7 @@ function isCurrent(target, sessionKey, absentMeansCurrent) {
 export function decide(policy, toolName, params, ctx) {
   const n = baseName(toolName);
   const p = params === undefined ? {} : params;
-  if (!isPlain(p)) return { d: "deny", why: "unreadable parameters" };
+  if (!isPlain(p) || Object.getOwnPropertySymbols(p).length || !Object.values(Object.getOwnPropertyDescriptors(p)).every((d) => "value" in d)) return { d: "deny", why: "unreadable parameters" };
   const key = ctx.sessionKey;
   const read = (why) => (policy.crossSessionReads === "allow" ? null : { d: policy.crossSessionReads === "approve" ? "approve" : "deny", why });
   if (SESSION_WRITE_TOOLS.has(n)) return policy.denySessionWrites ? { d: "deny", why: `${n} is not available in app conversations` } : null;
@@ -63,7 +78,45 @@ export function decide(policy, toolName, params, ctx) {
   if (n === "sessions_history") {
     const sid = own(p, "sessionId");
     if (sid !== undefined && sid !== ctx.sessionId) return read("another transcript");
-    return isCurrent(own(p, "sessionKey"), key, false) ? null : read("another conversation's history");
+    return isCurrent(own(p, "sessionKey"), key, true) ? null : read("another conversation's history"); // M-8: {} = this conversation
+  }
+  if (n === "conversations_list") return read("listing external conversations");
+  if (n === "subagents") {
+    const action = own(p, "action");
+    if (action === "cancel" || typeof action !== "string") return policy.denySessionWrites ? { d: "deny", why: "cancelling runs is not available in app conversations" } : null;
+    return read("other sessions' subagents"); // a thread cannot spawn (a), so any subagent belongs to another session
+  }
+  if (n === "automations") {
+    const action = own(p, "action");
+    if (typeof action === "string" && AUTOMATION_READ_ACTIONS.has(action)) return null;
+    if (typeof action === "string" && AUTOMATION_LISTING.has(action)) return read("other sessions' automations");
+    if (!policy.denySessionWrites) return null;
+    if (action === "add") {
+      const job = own(p, "job");
+      if (!isPlain(job)) return { d: "deny", why: "an automation without a readable job" };
+      const target = own(job, "sessionTarget"), jobKey = own(job, "sessionKey"), owner = own(job, "owner"), delivery = own(job, "delivery"), payload = own(job, "payload");
+      const kind = isPlain(payload) ? own(payload, "kind") : undefined;
+      const targetOk = target === "current" || (target === undefined && kind === "agentTurn");
+      const keyOk = jobKey === undefined || isCurrent(jobKey, key, false);
+      const ownerOk = owner === undefined || (isPlain(owner) && (own(owner, "sessionKey") === undefined || isCurrent(own(owner, "sessionKey"), key, false)));
+      const deliveryOk = delivery === undefined || (isPlain(delivery) && own(delivery, "channel") == null && own(delivery, "to") == null && own(delivery, "mode") !== "webhook");
+      return targetOk && keyOk && ownerOk && deliveryOk ? null : { d: "deny", why: "an automation aimed at another session or channel" };
+    }
+    if (action === "wake") return isCurrent(own(p, "sessionKey"), key, true) && own(p, "agentId") === undefined ? null : { d: "deny", why: "waking another session" };
+    return { d: "deny", why: "changing automations is not available in app conversations" }; // update/remove/run/bind/…: the job may target any session
+  }
+  if (n === "plugins") {
+    const action = own(p, "action");
+    return typeof action === "string" && PLUGIN_READ_ACTIONS.has(action) ? null : policy.denySessionWrites ? { d: "deny", why: "plugin changes are not available in app conversations" } : null;
+  }
+  if (n === "gateway") return policy.denySessionWrites ? { d: "deny", why: "gateway changes are not available in app conversations" } : null;
+  if (n === "memory_search") {
+    const corpus = own(p, "corpus");
+    return corpus === undefined || (typeof corpus === "string" && MEMORY_LOCAL_CORPORA.has(corpus)) ? null : read("searching session transcripts");
+  }
+  if (FILE_TOOLS.has(n)) {
+    for (const k of ["path", "file_path", "patch", "input", "cwd"]) if (touchesEngineState(own(p, k))) return read("engine state files (other conversations' transcripts)");
+    return null;
   }
   if (n === "sessions_search") return isCurrent(own(p, "sessionKey"), key, false) ? null : read("searching other conversations");
   if (n === "sessions_list") return read("listing other conversations");

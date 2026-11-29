@@ -19,10 +19,10 @@ const WRITES = [["sessions_send", { sessionKey: "agent:main:whatsapp:direct:x", 
   ["sessions", { action: "brand_new_action" }], ["sessions", {}], ["session_status", { sessionKey: "agent:main:app:owner", model: "x/y" }],
   ["mcp__openclaw__sessions_send", { sessionKey: "x", message: "y" }], ["SESSIONS_SPAWN", { task: "x" }]];
 const CROSS_READS = [["sessions_history", { sessionKey: `agent:main:app:owner:${OTHER}` }], ["sessions_history", { sessionKey: "agent:main:app:owner" }],
-  ["sessions_history", {}], ["sessions_history", { sessionKey: KEY, sessionId: "s-other", messageId: "m" }], ["sessions_history", { sessionKey: KEY.toUpperCase() }],
+  ["sessions_history", { sessionKey: KEY, sessionId: "s-other", messageId: "m" }], ["sessions_history", { sessionKey: KEY.toUpperCase() }],
   ["sessions_search", { query: "zebra" }], ["sessions_search", { query: "zebra", sessionKey: "agent:main:main" }], ["sessions_list", {}], ["sessions_list", { archived: "all" }],
   ["session_status", { sessionKey: "agent:main:whatsapp:direct:x" }], ["mcp__openclaw__sessions_history", { sessionKey: "agent:main:main" }]];
-const SELF_READS = [["sessions_history", { sessionKey: KEY }], ["sessions_history", { sessionKey: `app:owner:${TID}` }], ["sessions_history", { sessionKey: KEY, sessionId: "s-current", messageId: "m" }],
+const SELF_READS = [["sessions_history", {}], ["sessions_history", { sessionKey: KEY }], ["sessions_history", { sessionKey: `app:owner:${TID}` }], ["sessions_history", { sessionKey: KEY, sessionId: "s-current", messageId: "m" }],
   ["sessions_search", { query: "x", sessionKey: KEY }], ["session_status", {}], ["session_status", { sessionKey: "current" }], ["session_status", { sessionKey: KEY, model: "x/y" }],
   ["sessions", { action: "group_list" }], ["sessions", { action: "owner_profiles" }], ["sessions", { action: "cloud_profiles" }]];
 const UNRELATED = [["message", { action: "send", channel: "whatsapp", target: "x", message: "y" }], ["conversations_send", { conversationRef: "x", message: "y" }],
@@ -91,4 +91,64 @@ test("fail closed in thread sessions: unreadable params or context block; decide
   assert.ok(blocked(call(h, "session_status", { get sessionKey() { return "agent:main:main"; } })));
   assert.ok(blocked(call(h, "session_status", new (class P { constructor() { this.sessionKey = "agent:main:main"; } })())), "class instance");
   assert.ok(THREAD_KEY_RE.test(KEY) && !THREAD_KEY_RE.test("agent:main:app:owner"));
+});
+
+// ---- independent review of 9badabd (I-3, M-8) ----
+
+test("review I-3: automations writes aimed at another session or channel, plugin and gateway mutations are refused in threads", () => {
+  const h = on();
+  const deny = [
+    ["automations", { action: "add", job: { sessionTarget: "main", payload: { kind: "agentTurn", message: "x" } } }],
+    ["automations", { action: "add", job: { sessionTarget: "isolated", payload: { kind: "agentTurn", message: "x" } } }],
+    ["automations", { action: "add", job: { sessionTarget: `session:${OTHER}`, payload: { kind: "agentTurn", message: "x" } } }],
+    ["automations", { action: "add", job: { payload: { kind: "systemEvent", text: "x" } } }],
+    ["automations", { action: "add", job: { sessionTarget: "current", sessionKey: "agent:main:main" } }],
+    ["automations", { action: "add", job: { sessionTarget: "current", owner: { sessionKey: "agent:main:main" } } }],
+    ["automations", { action: "add", job: { sessionTarget: "current", delivery: { mode: "announce", channel: "whatsapp", to: "+15550001234" } } }],
+    ["automations", { action: "add", job: { sessionTarget: "current", delivery: { mode: "webhook" } } }],
+    ["automations", { action: "add" }], ["automations", { action: "add", job: "x" }],
+    ["automations", { action: "update", jobId: "j1", job: { enabled: true } }], ["automations", { action: "remove", jobId: "j1" }], ["automations", { action: "run", jobId: "j1" }],
+    ["automations", { action: "bind" }], ["automations", { action: "scratch_set" }], ["automations", { action: "brand_new" }], ["automations", {}],
+    ["automations", { action: "wake", sessionKey: "agent:main:main" }], ["automations", { action: "wake", agentId: "ops" }],
+    ["plugins", { action: "disable", pluginId: "basht-thread-tools" }], ["plugins", { action: "disable", pluginId: "basht-resume-guard" }], ["plugins", { action: "reload" }],
+    ["plugins", { action: "install", packageName: "x" }], ["plugins", { action: "uninstall" }], ["plugins", { action: "enable" }], ["plugins", { action: "reloadAndResume" }], ["plugins", {}],
+    ["gateway", { action: "restart" }], ["gateway", { action: "update.run" }], ["gateway", { action: "update.cleanup", dryRun: true }], ["gateway", {}],
+    ["subagents", { action: "cancel", runId: "x" }], ["subagents", {}],
+  ];
+  for (const [t, p] of deny) assert.ok(blocked(call(h, t, p)), `${t} ${JSON.stringify(p)}`);
+  const allow = [
+    ["automations", { action: "add", job: { sessionTarget: "current", payload: { kind: "agentTurn", message: "remind me" }, schedule: { kind: "at", at: "2026-12-01T09:00:00Z" } } }],
+    ["automations", { action: "add", job: { payload: { kind: "agentTurn", message: "x" } } }],
+    ["automations", { action: "add", job: { sessionTarget: "current", sessionKey: KEY, owner: { sessionKey: KEY }, delivery: { mode: "none" } } }],
+    ["automations", { action: "status" }], ["automations", { action: "wake" }], ["automations", { action: "wake", sessionKey: "current" }],
+    ["plugins", { action: "list" }], ["plugins", { action: "inspect", pluginId: "x" }], ["plugins", { action: "search", query: "x" }],
+  ];
+  for (const [t, p] of allow) assert.equal(call(h, t, p), undefined, `${t} ${JSON.stringify(p)}`);
+  // legacy unchanged
+  for (const [t, p] of deny) assert.equal(call(h, t, p, { ...CTX, sessionKey: "agent:main:app:owner" }), undefined, `legacy ${t}`);
+});
+
+test("review I-3: conversations_list, other sessions' automations/subagents, transcript searches and engine-state files are cross-session reads", () => {
+  const h = on();
+  const cross = [["conversations_list", {}], ["conversations_list", { channel: "whatsapp" }], ["automations", { action: "list" }], ["automations", { action: "get", jobId: "j" }],
+    ["automations", { action: "runs" }], ["subagents", { action: "list" }], ["subagents", { action: "wait", runIds: ["x"] }],
+    ["memory_search", { query: "x", corpus: "sessions" }], ["memory_search", { query: "x", corpus: "all" }], ["memory_search", { query: "x", corpus: "brand_new" }],
+    ["read", { path: "/data/.openclaw/agents/main/agent/openclaw-agent.sqlite" }], ["read", { path: "/data/.openclaw/openclaw.json" }],
+    ["read", { path: "../../.openclaw/agents/main/agent/openclaw-agent.sqlite-wal" }], ["read", { path: "agents/main/sessions/x.jsonl" }],
+    ["ls", { path: "/data/.openclaw" }], ["memory_get", { path: "/data/.openclaw/agents/main/agent/openclaw-agent.sqlite" }],
+    ["read", { path: "/home/x/archive/t.jsonl.zst" }], ["write", { path: "/data/.openclaw/openclaw.json", content: "{}" }],
+    ["edit", { path: "C:\\data\\.openclaw\\x" }], ["apply_patch", { input: "*** Update File: /data/.openclaw/openclaw.json" }]];
+  for (const [t, p] of cross) assert.ok(blocked(call(h, t, p)), `${t} ${JSON.stringify(p)}`);
+  const ok = [["memory_search", { query: "x" }], ["memory_search", { query: "x", corpus: "memory" }], ["memory_search", { query: "x", corpus: "wiki" }],
+    ["read", { path: "MEMORY.md" }], ["read", { path: "/data/workspace/notes.md" }], ["ls", { path: "." }], ["agents_wait", { ids: [] }]];
+  for (const [t, p] of ok) assert.equal(call(h, t, p), undefined, `${t} ${JSON.stringify(p)}`);
+  const approve = createThreadTools({ ...POLICY, crossSessionReads: "approve" });
+  assert.ok(approve.before_tool_call({ toolName: "conversations_list", params: {} }, CTX).requireApproval);
+});
+
+test("review: tool names with an openclaw__ prefix are normalised too; sessions_history {} is this conversation (M-8)", () => {
+  const h = on();
+  for (const t of ["openclaw__sessions_send", "mcp__openclaw__sessions_send", "OPENCLAW__SESSIONS_SPAWN"]) assert.ok(blocked(call(h, t, {})), t);
+  assert.equal(call(h, "sessions_history", {}), undefined);
+  assert.equal(call(h, "sessions_history", { limit: 5 }), undefined);
 });
