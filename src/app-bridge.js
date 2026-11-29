@@ -320,10 +320,11 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   // Owner review #3 (item 1): with the flag on, the thread capability ids and /threads/* exist ONLY while the readiness gate
   // (src/threads-protection.js) has verified every protection on the running gateway. No gate = closed. Legacy routes never look at it.
   const safe = (fn, dflt) => { try { return fn() ?? dflt; } catch { return dflt; } };
+  const [NO_GATE, VERIFY_FAILED] = ["no_gate", "verify_failed"]; // the gate's reason codes (not voice-contract reasons)
   const threadsOpen = () => threads && safe(() => threadsGate?.isOpen?.() === true, false);
-  const gateReason = () => safe(() => threadsGate?.reason?.(), threadsGate ? "verify_failed" : "no_gate");
-  const gateStatus = () => (threadsGate ? safe(() => threadsGate.status(), { state: "failed", verified: false, reason: "verify_failed", checks: [] })
-    : { state: "absent", verified: false, reason: "no_gate", checks: [] });
+  const gateReason = () => safe(() => threadsGate?.reason?.(), threadsGate ? VERIFY_FAILED : NO_GATE);
+  const gateStatus = () => (threadsGate ? safe(() => threadsGate.status(), { state: "failed", verified: false, reason: VERIFY_FAILED, checks: [] })
+    : { state: "absent", verified: false, reason: NO_GATE, checks: [] });
   const gatewayCall = rawGatewayCall ? capConcurrency(rawGatewayCall, GATEWAY_CONCURRENCY, GATEWAY_QUEUE_MAX) : undefined;
   const router = express.Router();
   const resetState = { active: false }; // B1: shared by /new and /send (see app-bridge-convo.js)

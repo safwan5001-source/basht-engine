@@ -131,7 +131,9 @@ export function protectedRoots(env = process.env, home = os.homedir()) {
   const stateDir = lcPath(env?.OPENCLAW_STATE_DIR?.trim() || path.join(home, ".openclaw"));
   const workspace = lcPath(env?.OPENCLAW_WORKSPACE_DIR?.trim() || path.join(stateDir, "workspace"));
   const config = lcPath(env?.OPENCLAW_CONFIG_PATH?.trim() || path.join(stateDir, "openclaw.json"));
-  const appRoot = lcPath(fileURLToPath(new URL("../..", import.meta.url))); // <app>/src/plugins/this-file -> <app>
+  // the wrapper passes its app dir to the gateway (BASHT_APP_DIR): the gateway runs a CAPTURED copy of this file under
+  // <state>/tmp/plugin-captures/…, so import.meta.url (the fallback, right for tests and the CLI) is not the app there
+  const appRoot = lcPath(env?.BASHT_APP_DIR?.trim() || fileURLToPath(new URL("../..", import.meta.url)));
   return { stateDir, workspace, config, appRoot, homeState: lcPath(path.join(home, ".openclaw")) };
 }
 const inside = (p, root) => p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep);

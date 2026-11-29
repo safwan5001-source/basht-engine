@@ -6,10 +6,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { ADMIN_TOOLS, AGENT_ADMIN_TOOLS_ENV, STATE_FILE, adminToolsDenied, adminToolsMode, applyAgentAdminTools as apply0, parseConfigGet, planDeny, readState } from "./agent-admin-tools.js";
 
-const tmpState = () => fs.mkdtempSync(path.join(os.tmpdir(), "aat-state-"));
+const made = [];
+const tmpState = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), "aat-state-")); made.push(d); return d; };
+after(() => { for (const d of made) { try { fs.chmodSync(d, 0o700); } catch { /* gone */ } fs.rmSync(d, { recursive: true, force: true }); } });
 let SD = tmpState();
 const applyAgentAdminTools = (run, e, l, o = { stateDir: SD }) => apply0(run, e, l, o);
 

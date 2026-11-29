@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import express from "express";
 import httpProxy from "http-proxy";
@@ -41,6 +41,8 @@ import { rebuildForwardedHeaders } from "./proxy-headers.js";
 import { startStorageDiagnostics } from "./storage-diagnostics.js";
 
 const PORT = Number.parseInt(process.env.PORT ?? "8080", 10);
+/** This wrapper's app dir (the repo root: /app in the image). */
+const APP_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const STATE_DIR =
   process.env.OPENCLAW_STATE_DIR?.trim() ||
   path.join(os.homedir(), ".openclaw");
@@ -484,6 +486,9 @@ async function startGateway() {
       ...process.env,
       OPENCLAW_STATE_DIR: STATE_DIR,
       OPENCLAW_WORKSPACE_DIR: WORKSPACE_DIR,
+      // the resume guard's tamper protection (review #3 item 3) protects this app dir; the gateway runs a CAPTURED copy of each
+      // plugin (<state>/tmp/plugin-captures/…), so the plugin cannot find the app from its own import.meta.url
+      BASHT_APP_DIR: APP_DIR,
     },
   });
   gatewayProc = proc;
@@ -750,7 +755,7 @@ async function appBridgeTranscribe(filePath) {
 // Flag off: no write link is created and the admin link behaves exactly as before.
 const BASHT_THREADS_ON = threadsEnabled(process.env);
 const pendingLink = createGatewayLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log, threads: BASHT_THREADS_ON });
-// Owner review #3 (item 1): the readiness gate. With the flag on, /threads/* and the thread capability ids exist only while every
+// Owner review #3 (item 1): the readiness gate. With the flag on, the thread routes and capability ids exist only while every
 // protection is verified on the running gateway (src/threads-protection.js). Its only gateway RPCs are config.get and plugins.inspect
 // (read-only), plus `openclaw plugins inspect <id> --runtime --json`. Flag off: never created, nothing runs.
 const threadsGate = BASHT_THREADS_ON && String(process.env.BASHT_APP_TOKEN ?? "").trim() ? createThreadsProtection({

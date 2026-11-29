@@ -266,4 +266,5 @@ test("item 3 detection: a plugin file or the allowlist edited after the wrapper 
   assert.match(src, /const exp = enabled \? \(expected \?\? expectedProtection\(\)\) : null;/);
   assert.match(src, /result = await verify\(\{ env, gatewayCall, runCli, expected: exp \}\);/);
   assert.match(EXP.sha.guard, /^[0-9a-f]{64}$/);
+  nfs.rmSync(d, { recursive: true, force: true });
 });

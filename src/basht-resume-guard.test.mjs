@@ -495,6 +495,19 @@ test("item 3: a symlink in the workspace pointing at the config is resolved (pro
   assert.equal(isProtectedPath("link/openclaw.json", roots), true);
   assert.equal(isProtectedPath("link/new-file.json", roots), true, "a new file under a linked protected dir");
   assert.equal(isProtectedPath("plain.md", roots), false);
+  nodeFs.rmSync(d, { recursive: true, force: true });
+});
+
+test("item 3: the app dir comes from BASHT_APP_DIR (the gateway runs a captured copy of the plugin); the server passes it to the gateway", () => {
+  const r = protectedRoots({ OPENCLAW_STATE_DIR: "/data/.openclaw", OPENCLAW_WORKSPACE_DIR: "/data/workspace", BASHT_APP_DIR: "/app" }, "/root");
+  assert.equal(r.appRoot, "/app");
+  assert.equal(isProtectedPath("/app/src/plugins/basht-resume-guard.mjs", r), true);
+  assert.equal(isProtectedPath("/app/src/agent-admin-tools.js", r), true);
+  // a captured copy lives in the state dir: protected as well
+  assert.equal(isProtectedPath("/data/.openclaw/tmp/plugin-captures/x/package-0/node_modules/plugins/basht-resume-guard.mjs", r), true);
+  const src = nodeFs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
+  assert.match(src, /const APP_DIR = path\.resolve\(fileURLToPath\(new URL\("\.\.", import\.meta\.url\)\)\);/);
+  assert.match(src, /OPENCLAW_WORKSPACE_DIR: WORKSPACE_DIR,\n(?: *\/\/[^\n]*\n)* *BASHT_APP_DIR: APP_DIR,\n *\},\n *\}\);\n *gatewayProc = proc;/);
 });
 
 test("item 3: write/edit/apply_patch into a protected path are BLOCKED in every run (owner turn included); unreadable targets too", () => {
