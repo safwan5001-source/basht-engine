@@ -235,3 +235,28 @@ process.exit(2);`, { mode: 0o755 });
     assert.equal(cli("bogus").status, 2);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("Codex P2: a read-back that fails after a successful set still records every addition; a later allow removes them exactly", async () => {
+  SD = tmpState();
+  const cli = fakeCli(["exec"]);
+  const run0 = cli.run;
+  let failNextGet = false;
+  cli.run = async (args) => {
+    if (args[0] === "config" && args[1] === "set") { const r = await run0(args); failNextGet = true; return r; }
+    if (args[0] === "config" && args[1] === "get" && failNextGet) { failNextGet = false; cli.calls.push(args.join(" ")); return { code: 1, output: "gateway busy\n" }; }
+    return run0(args);
+  };
+  const r = await applyAgentAdminTools(cli.run, env("deny"), quiet);
+  assert.equal(r.changed, true);
+  assert.deepEqual(cli.value, ["exec", "gateway", "openclaw", "plugins"], "the write itself happened");
+  const st = readState(SD);
+  assert.deepEqual(st.prior, ["exec"]);
+  assert.deepEqual([...st.added].sort(), ["gateway", "openclaw", "plugins"], "the additions are owned by the record, not lost");
+  const again = await applyAgentAdminTools(cli.run, env("deny"), quiet); // a later deny: nothing to add, record kept
+  assert.equal(again.changed, false);
+  assert.deepEqual([...readState(SD).added].sort(), ["gateway", "openclaw", "plugins"]);
+  const a = await applyAgentAdminTools(cli.run, env("allow"), quiet);
+  assert.deepEqual(cli.value, ["exec"], "exact rollback: back to the snapshot");
+  assert.deepEqual([...a.diff.removed].sort(), ["gateway", "openclaw", "plugins"]);
+  SD = tmpState();
+});

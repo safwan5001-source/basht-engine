@@ -22,6 +22,8 @@
 //       conversations_turn. Off, a thread can still send a channel message exactly as the legacy session can.
 // Anything this hook cannot inspect in a thread session is refused (fail closed).
 export const PLUGIN_ID = "basht-thread-tools";
+import path from "node:path";
+
 export const THREAD_KEY_RE = /^agent:main:app:owner:[0-9a-f]{32}$/;
 export const POLICY = Object.freeze({ denySessionWrites: true, crossSessionReads: "deny", denyChannelSends: false });
 export const READ_MODES = Object.freeze(["deny", "approve", "allow"]);
@@ -36,12 +38,36 @@ const MEMORY_LOCAL_CORPORA = new Set(["memory", "wiki"]); // MEMORY.md/USER.md/m
 // File tools: the engine state dir holds every session's transcripts (agents/<id>/agent/openclaw-agent.sqlite) and config/secrets
 const FILE_TOOLS = new Set(["read", "ls", "memory_get", "write", "edit", "apply_patch"]);
 const STATE_DIRS = [process.env.OPENCLAW_STATE_DIR, "/data/.openclaw"].filter((d) => typeof d === "string" && d.length > 1).map((d) => d.replace(/\/+$/, ""));
+// Codex P2: the agent workspace may live INSIDE the state dir (the wrapper's default <state>/workspace). Its files (MEMORY.md, memory/,
+// the owner's work) are the thread's own, by design; only <workspace>/.openclaw (workspace plugins) and a path that climbs out with
+// ".." stay engine state.
+const WORKSPACE = (() => {
+  const ws = process.env.OPENCLAW_WORKSPACE_DIR?.trim() || (STATE_DIRS[0] ? `${STATE_DIRS[0]}/workspace` : "");
+  return ws ? path.posix.normalize(ws.replace(/\\/g, "/")).replace(/\/+$/, "") : "";
+})();
+const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// "<workspace>/" not followed by ".openclaw" and with no ".." segment before the next blank or quote
+const WS_PREFIX_RE = WORKSPACE ? new RegExp(`${reEsc(WORKSPACE)}/(?!\\.openclaw(?:[/\\s"'\`]|$))(?!\\.\\.(?:[/\\s"'\`]|$))(?![^\\s"'\`]*/\\.\\.(?:[/\\s"'\`]|$))`, "g") : null;
+const inWorkspace = (abs) => WORKSPACE && (abs === WORKSPACE || abs.startsWith(`${WORKSPACE}/`)) && !/^\.openclaw(?:\/|$)/.test(abs.slice(WORKSPACE.length + 1));
+const SESSION_STORE_RE = /openclaw-agent\.sqlite|(?:^|\/)agents\/[^/]+\/(?:agent|sessions)(?:\/|$)|\.jsonl\.zst$/;
+/** A path argument: resolved against the workspace (relative paths are the agent's), then judged. */
+function pathTouchesEngineState(v) {
+  if (typeof v !== "string") return false;
+  const t = v.replace(/\\/g, "/");
+  if (WORKSPACE && !t.includes("\0") && !t.startsWith("~")) {
+    const abs = path.posix.resolve(WORKSPACE, t);
+    // inside the workspace: judge what is left below it (a session store's shape, a nested ".openclaw", a "C:\\…" path all stay denied)
+    if (inWorkspace(abs)) return touchesEngineState(abs.slice(WORKSPACE.length + 1));
+    return touchesEngineState(abs) || touchesEngineState(t);
+  }
+  return touchesEngineState(t);
+}
 /** Does a file-tool path (or an apply_patch body) point into the engine state dir or at a session store? Lexical, fail closed. */
 function touchesEngineState(v) {
   if (typeof v !== "string") return false;
-  const t = v.replace(/\\/g, "/");
+  const t = (WS_PREFIX_RE ? v.replace(/\\/g, "/").replace(WS_PREFIX_RE, "WORKSPACE/") : v.replace(/\\/g, "/"));
   return STATE_DIRS.some((d) => t === d || t.includes(`${d}/`)) || /(?:^|\/)\.openclaw(?:\/|$)/.test(t)
-    || /openclaw-agent\.sqlite|(?:^|\/)agents\/[^/]+\/(?:agent|sessions)(?:\/|$)|\.jsonl\.zst$/.test(t);
+    || SESSION_STORE_RE.test(t);
 }
 
 // Claude CLI bridges tools as OpenClaw names; a server prefix or the CLI's mcp__openclaw__ form is stripped, lowercased.
@@ -115,7 +141,8 @@ export function decide(policy, toolName, params, ctx) {
     return corpus === undefined || (typeof corpus === "string" && MEMORY_LOCAL_CORPORA.has(corpus)) ? null : read("searching session transcripts");
   }
   if (FILE_TOOLS.has(n)) {
-    for (const k of ["path", "file_path", "patch", "input", "cwd"]) if (touchesEngineState(own(p, k))) return read("engine state files (other conversations' transcripts)");
+    for (const k of ["path", "file_path", "cwd"]) if (pathTouchesEngineState(own(p, k))) return read("engine state files (other conversations' transcripts)");
+    for (const k of ["patch", "input"]) if (touchesEngineState(own(p, k))) return read("engine state files (other conversations' transcripts)");
     return null;
   }
   if (n === "sessions_search") return isCurrent(own(p, "sessionKey"), key, false) ? null : read("searching other conversations");

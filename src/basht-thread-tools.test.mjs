@@ -157,3 +157,20 @@ test("review: tool names with an openclaw__ prefix are normalised too; sessions_
   assert.equal(call(h, "sessions_history", {}), undefined);
   assert.equal(call(h, "sessions_history", { limit: 5 }), undefined);
 });
+
+test("Codex P2: with the default workspace (<state>/workspace) its absolute paths are the thread's own; climbing out or .openclaw stays denied", () => {
+  if (process.env.OPENCLAW_WORKSPACE_DIR || process.env.OPENCLAW_STATE_DIR) return; // the default layout only
+  const h = on();
+  for (const [t, p] of [["read", { path: "/data/.openclaw/workspace/MEMORY.md" }], ["write", { path: "/data/.openclaw/workspace/memory/today.md", content: "x" }],
+    ["ls", { path: "/data/.openclaw/workspace" }], ["edit", { file_path: "/data/.openclaw/workspace/notes/a..b.md" }],
+    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/a.md\n+hi" }], ["read", { path: "notes/x.md", cwd: "/data/.openclaw/workspace" }]]) {
+    assert.equal(call(h, t, p), undefined, `${t} ${JSON.stringify(p)}`);
+  }
+  for (const [t, p] of [["read", { path: "/data/.openclaw/workspace/../openclaw.json" }], ["read", { path: "../openclaw.json" }],
+    ["read", { path: "/data/.openclaw/workspace/.openclaw/extensions/x.js" }], ["read", { path: "/data/.openclaw/workspace/agents/main/sessions/s.jsonl" }],
+    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/../openclaw.json\n+{}" }],
+    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/x/../../agents/main/agent/openclaw-agent.sqlite\n+{}" }],
+    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/a.md\n+copy /data/.openclaw/openclaw.json" }]]) {
+    assert.ok(blocked(call(h, t, p)), `${t} ${JSON.stringify(p)}`);
+  }
+});

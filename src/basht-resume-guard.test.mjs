@@ -571,3 +571,25 @@ test("item 3: the registered plugin applies the tamper check (the real hooks, re
   const w = h.before_tool_call({ toolName: "write", params: { path: new URL("./plugins/basht-resume-guard.mjs", import.meta.url).pathname, content: "x" } }, { runId: K, sessionKey: KEY, trigger: "user" });
   assert.equal(w?.block, true, "its own file is protected");
 });
+
+test("Codex P2: with the workspace inside the state dir, ordinary workspace writes are not asked; content is still scanned", async () => {
+  const { tamperCheck, protectedRoots } = await import("./plugins/basht-resume-guard.mjs");
+  const roots = protectedRoots({ OPENCLAW_STATE_DIR: "/data/.openclaw" }, "/root");
+  assert.equal(roots.workspace, "/data/.openclaw/workspace");
+  for (const [t, p] of [["write", { path: "/data/.openclaw/workspace/memory/today.md", content: "notes" }],
+    ["edit", { file_path: "/data/.openclaw/workspace/MEMORY.md", old_string: "a", new_string: "b" }],
+    ["write", { filePath: "/data/.openclaw/workspace/x.md", content: "x" }],
+    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/a.md\n+hello\n*** Move to: /data/.openclaw/workspace/b.md" }]]) {
+    assert.equal(tamperCheck(t, p, roots), null, `${t} ${JSON.stringify(p)}`);
+  }
+  for (const [t, p] of [["write", { path: "/data/.openclaw/workspace/a.sh", content: "openclaw config set tools.deny []" }],
+    ["edit", { path: "/data/.openclaw/workspace/a.md", old_string: "x", new_string: "edit ~/.openclaw/openclaw.json" }],
+    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/a.md\n+openclaw plugins disable basht-resume-guard" }]]) {
+    assert.ok(tamperCheck(t, p, roots)?.ask, `content still scanned: ${t}`);
+  }
+  for (const [t, p] of [["write", { path: "/data/.openclaw/openclaw.json", content: "{}" }],
+    ["write", { path: "/data/.openclaw/workspace/.openclaw/extensions/x/index.js", content: "x" }],
+    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/../openclaw.json\n+{}" }]]) {
+    assert.ok(tamperCheck(t, p, roots)?.block, `still blocked: ${t} ${JSON.stringify(p)}`);
+  }
+});

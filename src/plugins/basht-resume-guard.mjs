@@ -189,6 +189,15 @@ export function fileTargets(tool, params) {
   const p = params.path ?? params.file_path ?? params.filePath;
   return typeof p === "string" ? [p] : null;
 }
+const PATH_KEYS = new Set(["path", "file_path", "filePath"]);
+const PATCH_HEADER_RE = /^\*\*\*\s*(?:(?:Add|Update|Delete)\s+File|Move\s+to)\s*:.*$/gim;
+/** A file tool call's params without its (already checked) target paths. */
+function contentOf(tool, params) {
+  const out = {};
+  for (const k of Object.keys(params)) if (!PATH_KEYS.has(k)) out[k] = params[k];
+  if (tool === "apply_patch" && typeof out.input === "string") out.input = out.input.replace(PATCH_HEADER_RE, "");
+  return out;
+}
 /**
  * The tamper decision for one call: null (not a tamper attempt), {block: reason} or {ask: reason}. Never throws (a failure = block).
  */
@@ -200,7 +209,9 @@ export function tamperCheck(toolName, params, roots = protectedRoots()) {
       const targets = fileTargets(n, params);
       if (!targets) return { block: "the guard could not read the target path of this file tool call" };
       if (targets.some((t) => isProtectedPath(t, roots))) return { block: "the target is OpenClaw's config, state, plugin or the BASHT app files (protected)" };
-      return stringsOf(params).some((x) => TAMPER_RE.test(x)) ? { ask: "the file content names the OpenClaw admin CLI or the protection files" } : null;
+      // Codex P2: the target paths were just checked above; scan the CONTENT only (a workspace under <state>/workspace has
+      // ".openclaw/" in every absolute path), i.e. without the path keys and without apply_patch's file header lines
+      return stringsOf(contentOf(n, params)).some((x) => TAMPER_RE.test(x)) ? { ask: "the file content names the OpenClaw admin CLI or the protection files" } : null;
     }
     if (EXEC_TOOL_RE.test(n)) return stringsOf(params).some((x) => TAMPER_RE.test(x)) ? { ask: "the command names the OpenClaw admin CLI, its config or the protection files" } : null;
     return null;

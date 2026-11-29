@@ -161,8 +161,11 @@ export async function applyAgentAdminTools(run, env = process.env, log = console
       }
       if (plan.write) {
         // record only what is there now and was missing before this write
-        const nowLower = after.state === "value" && isStringList(after.value) ? after.value.map(lc) : [];
-        const addedNow = plan.missing.filter((t) => nowLower.includes(t));
+        // Codex P2: a read-back that FAILS after a successful set proves nothing either way: record every entry this write added
+        // (allow then removes them, or finds them alreadyGone), never an empty set that would hand them to the owner for good.
+        const readable = after.state === "value" && isStringList(after.value);
+        const nowLower = readable ? after.value.map(lc) : null;
+        const addedNow = nowLower ? plan.missing.filter((t) => nowLower.includes(t)) : [...plan.missing];
         const rec = st.error === "no_state" ? { prior: before.state === "unset" ? null : [...before.value], added: addedNow }
           : { prior: st.prior, added: [...new Set([...st.added, ...addedNow.filter((t) => !(st.prior ?? []).map(lc).includes(t))])] };
         try { writeState(stateDir, { ...rec, at: new Date().toISOString() }); } catch (e) {

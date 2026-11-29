@@ -400,7 +400,8 @@ default) or any other value: **no change** (a merge or deploy changes nothing). 
 (other entries kept; idempotent; read back and logged `[agent-admin-tools] deny: applied (added …)|already in place`). If the current
 value cannot be read as "unset" or a JSON array of strings, nothing is written.
 
-**Exact rollback (owner review #3, item 2):** the first `deny` that changes `tools.deny` writes a rollback record,
+**Exact rollback (owner review #3, item 2):** (a `deny` whose `config set` succeeded but whose read-back then failed records every entry it
+added, so a transient read failure can never hand them to the owner; Codex P2 on `6f23b4a`) the first `deny` that changes `tools.deny` writes a rollback record,
 `<state dir>/basht-agent-admin-tools.json` (`/data/.openclaw/…` on Railway; atomic: temp file, fsync, rename; mode 0600), with the
 **snapshot** of the value before activation (`prior`: the list, or `null` when `tools.deny` was unset) and the entries `deny` itself
 **added** (`added`: only those that were missing and are present after the write). A later `deny` keeps the first snapshot and only
@@ -532,6 +533,9 @@ the owner CLI before the next):**
 
 **Mitigation (implemented, ships with the resume guard, i.e. loaded at W2 with the threads; no switch of its own):**
 `before_tool_call` in **every** session and run, before the resume logic:
+- (Codex P2 on `6f23b4a`) the content scan below leaves out the target paths already checked (the path keys and `apply_patch`'s
+  file header lines), so a workspace under `<state>/workspace` (every absolute path holds `.openclaw/`) is not asked about;
+  D-B4-11's engine-state check likewise treats `<workspace>/…` (outside `<workspace>/.openclaw`, without `..`) as the thread's own.
 - `write`/`edit`/`apply_patch` whose target (relative = workspace-relative, `~` expanded, symlinks of the deepest existing ancestor
   resolved; every `apply_patch` file line, `Move to:` included) is the config, the state dir outside the agent workspace,
   `<workspace>/.openclaw`, `~/.openclaw` or the wrapper app (`BASHT_APP_DIR`, which the wrapper now passes to the gateway: the
