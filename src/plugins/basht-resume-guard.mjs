@@ -22,6 +22,9 @@
 // (a write) is sensitive, both as an inner call and as the top-level tool. If the allowlist file cannot be read, NOTHING is a read.
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const PLUGIN_ID = "basht-resume-guard";
 // Resume-like prompts (review I-1, M-10), under ANY trigger:
@@ -110,6 +113,99 @@ export const SENSITIVE_CATALOG = Object.freeze({
   // the `sessions` management tool: patch/stop/reset/delete/assign_owner/group_* change other conversations
   "sessions.write": Object.freeze({ matches: (n) => /(?:^|__)sessions$/.test(n), sensitive: actionNotIn(new Set(["cloud_profiles", "owner_profiles", "group_list"])) }),
 });
+// ------------------------------------------------------------------------------------------------------------------------------------
+// Owner review #3, item 3: TAMPER PROTECTION. Under the current policy the owner's sessions run exec with no approval (tools.exec.mode
+// "full", the 2026.11.10 default too) and write/edit outside the workspace (tools.fs.workspaceOnly unset), so the agent could switch the
+// threads protections off with its general-purpose tools: `openclaw config set tools.deny []`, `openclaw plugins disable …`, an edit of
+// openclaw.json (hot-applied) or of this file. In EVERY session (legacy, threads, channels, cron), whatever the resume state:
+//   write / edit / apply_patch into the config, the state dir (outside the agent workspace), <workspace>/.openclaw (workspace plugins),
+//   ~/.openclaw or the wrapper app (its src/plugins and agent-admin-tools.js) -> BLOCKED. A path the guard cannot read -> BLOCKED.
+//   exec / process / terminal whose arguments, and write / edit / apply_patch whose content, name the OpenClaw admin CLI or the
+//   protection files -> owner approval in an owner turn (trigger "user", the only one that can ask), BLOCKED in any other run.
+// This is a speed bump, not a sandbox: a command that hides what it does (base64, a script fetched from elsewhere, an interpreter
+// that builds the path) is not recognised. The detection behind it is the wrapper's readiness gate (src/threads-protection.js), which
+// re-verifies the live gateway and these files every 5 minutes and closes the thread routes on drift.
+const lcPath = (p) => path.resolve(p);
+/** The protected roots and the agent workspace, from the gateway's own environment (the wrapper sets both dirs). */
+export function protectedRoots(env = process.env, home = os.homedir()) {
+  const stateDir = lcPath(env?.OPENCLAW_STATE_DIR?.trim() || path.join(home, ".openclaw"));
+  const workspace = lcPath(env?.OPENCLAW_WORKSPACE_DIR?.trim() || path.join(stateDir, "workspace"));
+  const config = lcPath(env?.OPENCLAW_CONFIG_PATH?.trim() || path.join(stateDir, "openclaw.json"));
+  const appRoot = lcPath(fileURLToPath(new URL("../..", import.meta.url))); // <app>/src/plugins/this-file -> <app>
+  return { stateDir, workspace, config, appRoot, homeState: lcPath(path.join(home, ".openclaw")) };
+}
+const inside = (p, root) => p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+/** The real path of p (symlinks of the deepest existing ancestor resolved), never throws. */
+function realish(p) {
+  let cur = p; const rest = [];
+  for (let i = 0; i < 64; i++) {
+    try { return path.join(fs.realpathSync(cur), ...rest.reverse()); } catch { /* not there yet */ }
+    const up = path.dirname(cur); if (up === cur) break;
+    rest.push(path.basename(cur)); cur = up;
+  }
+  return p;
+}
+/** Is this target path protected? Relative paths are the agent's (workspace-relative); "~" is the home dir. */
+export function isProtectedPath(target, roots = protectedRoots()) {
+  if (typeof target !== "string" || !target.trim() || target.includes("\0")) return true;
+  const t = target.trim();
+  const home = path.dirname(roots.homeState);
+  const abs = path.resolve(roots.workspace, t === "~" ? home : t.startsWith("~/") ? path.join(home, t.slice(2)) : t);
+  for (const p of new Set([abs, realish(abs)])) {
+    if (inside(p, path.join(roots.workspace, ".openclaw"))) return true;
+    if (inside(p, roots.workspace)) continue;
+    if (p === roots.config || inside(p, roots.stateDir) || inside(p, roots.homeState) || inside(p, roots.appRoot)) return true;
+  }
+  return false;
+}
+export const FILE_TOOL_RE = /^(?:write|edit|apply_patch)$/;
+export const EXEC_TOOL_RE = /^(?:exec|process|terminal)$/;
+/** The OpenClaw admin CLI, the gateway config RPCs, and the protection files, named anywhere in a command or a file's content. */
+export const TAMPER_RE = new RegExp([
+  String.raw`\bopenclaw(?:\.mjs)?["']?\s+(?:[-\w=]+\s+)*?(?:config|configure|plugins?|gateway|doctor|update|uninstall|reset|onboard|setup|approvals|exec-policy|hooks|daemon|service|skills)\b`,
+  String.raw`\b(?:config\.(?:set|patch|apply|unset)|plugins\.(?:enable|disable|install|uninstall|reload))\b`,
+  String.raw`openclaw\.json|\.openclaw[\/]|OPENCLAW_(?:STATE_DIR|CONFIG_PATH|GATEWAY_TOKEN)`,
+  String.raw`basht-resume-guard|basht-thread-tools|basht-agent-admin-tools|agent-admin-tools|daftra-read-allowlist|tools\.deny|plugins\.entries|plugins\.load`,
+].join("|"), "i");
+const MAX_SCAN = 200_000;
+/** All strings in a tool call's params (bounded), for TAMPER_RE. */
+function stringsOf(v, out = [], depth = 0) {
+  if (out.length > 1000 || depth > 8) return out;
+  if (typeof v === "string") out.push(v.slice(0, MAX_SCAN));
+  else if (Array.isArray(v)) for (const x of v) stringsOf(x, out, depth + 1);
+  else if (v && typeof v === "object") for (const k of Object.keys(v)) stringsOf(v[k], out, depth + 1);
+  return out;
+}
+/** The file paths a write/edit/apply_patch call targets, or null when they cannot be read. */
+export function fileTargets(tool, params) {
+  if (!isPlain(params)) return null;
+  if (tool === "apply_patch") {
+    if (typeof params.input !== "string") return null;
+    const ps = [...params.input.matchAll(/^\*\*\*\s*(?:(?:Add|Update|Delete)\s+File|Move\s+to)\s*:\s*(.+?)\s*$/gim)].map((m) => m[1]);
+    return ps.length ? ps : null;
+  }
+  const p = params.path ?? params.file_path ?? params.filePath;
+  return typeof p === "string" ? [p] : null;
+}
+/**
+ * The tamper decision for one call: null (not a tamper attempt), {block: reason} or {ask: reason}. Never throws (a failure = block).
+ */
+export function tamperCheck(toolName, params, roots = protectedRoots()) {
+  try {
+    if (typeof toolName !== "string") return null;
+    const n = baseToolName(toolName);
+    if (FILE_TOOL_RE.test(n)) {
+      const targets = fileTargets(n, params);
+      if (!targets) return { block: "the guard could not read the target path of this file tool call" };
+      if (targets.some((t) => isProtectedPath(t, roots))) return { block: "the target is OpenClaw's config, state, plugin or the BASHT app files (protected)" };
+      return stringsOf(params).some((x) => TAMPER_RE.test(x)) ? { ask: "the file content names the OpenClaw admin CLI or the protection files" } : null;
+    }
+    if (EXEC_TOOL_RE.test(n)) return stringsOf(params).some((x) => TAMPER_RE.test(x)) ? { ask: "the command names the OpenClaw admin CLI, its config or the protection files" } : null;
+    return null;
+  } catch { return { block: "the guard could not inspect this call" }; }
+}
+const ROOTS = protectedRoots();
+
 export const DEFAULT_CONFIG = Object.freeze({ mode: "approve_on_resume", sensitive: Object.freeze(Object.keys(SENSITIVE_CATALOG)), injectIdempotencyKey: false });
 
 /**
@@ -199,6 +295,17 @@ export function createGuard(config, log = () => {}) {
       try {
         const toolName = event?.toolName;
         const params = event?.params;
+        // item 3: tamper protection first, in every run (see TAMPER_RE above)
+        const tamper = config.tamper === false ? null : tamperCheck(toolName, params, config.roots ?? ROOTS);
+        if (tamper) {
+          const why = tamper.block ?? tamper.ask;
+          log(`protection tamper (${tamper.block ? "blocked" : "approval"}): ${String(toolName).slice(0, 40)}`);
+          if (tamper.block || ctx?.trigger !== "user") {
+            return { block: true, blockReason: `Blocked: ${why}. Changing the engine's protections is for the owner, from the setup page or the server CLI.` };
+          }
+          return { requireApproval: { title: "تغيير إعدادات الحماية", description: `This call may change the engine's protections (${why}). Allow ${String(toolName).slice(0, 80)}?`,
+            severity: "critical", timeoutMs: 30 * 60_000, allowedDecisions: ["allow-once", "deny"] } };
+        }
         // M-4: a Daftra execute_tools decision pins the exact params it judged (the guard runs last, GUARD_PRIORITY), so no other
         // handler's rewrite can turn a judged read into an unjudged write
         const pin = typeof toolName === "string" && DAFTRA_EXECUTE_RE.test(baseToolName(toolName)) && isPlain(params) ? { params: structuredClone(params) } : {};

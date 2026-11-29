@@ -462,3 +462,99 @@ test("review M-4: the guard registers last (lowest priority) and pins the exact 
   assert.ok(a.requireApproval); assert.deepEqual(a.params, WRITE, "the approved snapshot is the judged call");
   assert.equal(call(h, "message", { text: "x" }, K), undefined, "non-Daftra tools carry no params");
 });
+
+// ------------------------------------------ owner review #3, item 3: tamper protection (every run) ------------------------------------------
+import { EXEC_TOOL_RE, FILE_TOOL_RE, TAMPER_RE, fileTargets, isProtectedPath, protectedRoots, tamperCheck } from "./plugins/basht-resume-guard.mjs";
+import nodeFs from "node:fs";
+import nodeOs from "node:os";
+import nodePath from "node:path";
+
+const ROOTS = protectedRoots({ OPENCLAW_STATE_DIR: "/data/.openclaw", OPENCLAW_WORKSPACE_DIR: "/data/workspace" }, "/root");
+
+test("item 3: protected paths: config, state dir (outside the workspace), workspace/.openclaw, ~/.openclaw, the app; the workspace is free", () => {
+  assert.equal(ROOTS.config, "/data/.openclaw/openclaw.json");
+  for (const p of ["/data/.openclaw/openclaw.json", "/data/.openclaw/basht-agent-admin-tools.json", "/data/.openclaw/extensions/x/index.mjs", "/data/.openclaw",
+    "/data/workspace/.openclaw/extensions/evil/index.mjs", ".openclaw/extensions/evil/index.mjs", "../.openclaw/openclaw.json", "/data/workspace/../.openclaw/openclaw.json",
+    "~/.openclaw/openclaw.json", "/root/.openclaw/x", `${ROOTS.appRoot}/src/plugins/basht-resume-guard.mjs`, `${ROOTS.appRoot}/src/agent-admin-tools.js`,
+    `${ROOTS.appRoot}/src/plugins/daftra-read-allowlist.json`, "", "  ", "a\0b"]) assert.equal(isProtectedPath(p, ROOTS), true, p);
+  for (const p of ["notes.md", "/data/workspace/memory/x.md", "skills/basht-daftra/SKILL.md", "/tmp/out.txt", "/data/other/file"]) assert.equal(isProtectedPath(p, ROOTS), false, p);
+  // a workspace inside the state dir (the wrapper's default) stays free, its .openclaw does not
+  const nested = protectedRoots({ OPENCLAW_STATE_DIR: "/data/.openclaw" }, "/root");
+  assert.equal(nested.workspace, "/data/.openclaw/workspace");
+  assert.equal(isProtectedPath("memory/today.md", nested), false);
+  assert.equal(isProtectedPath(".openclaw/extensions/x/a.mjs", nested), true);
+  assert.equal(isProtectedPath("/data/.openclaw/openclaw.json", nested), true);
+});
+
+test("item 3: a symlink in the workspace pointing at the config is resolved (protected)", () => {
+  const d = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "tamper-"));
+  const state = nodePath.join(d, "state"), ws = nodePath.join(d, "ws");
+  nodeFs.mkdirSync(state); nodeFs.mkdirSync(ws); nodeFs.writeFileSync(nodePath.join(state, "openclaw.json"), "{}");
+  nodeFs.symlinkSync(state, nodePath.join(ws, "link"));
+  const roots = protectedRoots({ OPENCLAW_STATE_DIR: state, OPENCLAW_WORKSPACE_DIR: ws }, d);
+  assert.equal(isProtectedPath("link/openclaw.json", roots), true);
+  assert.equal(isProtectedPath("link/new-file.json", roots), true, "a new file under a linked protected dir");
+  assert.equal(isProtectedPath("plain.md", roots), false);
+});
+
+test("item 3: write/edit/apply_patch into a protected path are BLOCKED in every run (owner turn included); unreadable targets too", () => {
+  const h = createGuard({ ...DEFAULT_CONFIG, roots: ROOTS });
+  fresh(h);
+  for (const [tool, params] of [["write", { path: "/data/.openclaw/openclaw.json", content: "{}" }], ["mcp__openclaw__edit", { path: "/data/.openclaw/openclaw.json", edits: [{ oldText: "a", newText: "b" }] }],
+    ["apply_patch", { input: "*** Begin Patch\n*** Update File: notes.md\n@@\n*** Move to: /data/.openclaw/openclaw.json\n*** End Patch" }],
+    ["apply_patch", { input: "*** Begin Patch\n*** Add File: .openclaw/extensions/x/index.mjs\n+x\n*** End Patch" }],
+    ["write", { path: `${ROOTS.appRoot}/src/plugins/basht-resume-guard.mjs`, content: "x" }],
+    ["write", { content: "no path" }], ["apply_patch", { input: "no file lines" }], ["edit", "not an object"]]) {
+    for (const trigger of ["user", "event", "cron"]) {
+      const r = h.before_tool_call({ toolName: tool, params }, { runId: K, sessionKey: KEY, trigger });
+      assert.equal(r?.block, true, `${tool} ${trigger}`); assert.match(r.blockReason, /^Blocked: /);
+    }
+  }
+  assert.equal(decision(h.before_tool_call({ toolName: "write", params: { path: "notes.md", content: "hello" } }, { runId: K, sessionKey: KEY, trigger: "user" })), undefined, "control: a workspace note");
+});
+
+test("item 3: exec/process/terminal naming the admin CLI or the protection files: owner approval in an owner turn, BLOCKED in any other run", () => {
+  const h = createGuard({ ...DEFAULT_CONFIG, roots: ROOTS });
+  fresh(h);
+  const cmds = [["exec", { command: "openclaw config set tools.deny '[]' --strict-json" }], ["exec", { command: "openclaw plugins disable basht-resume-guard" }],
+    ["exec", { command: "OPENCLAW_X=1 openclaw   --profile p   gateway call config.patch" }], ["exec", { command: "node /usr/local/lib/node_modules/openclaw/openclaw.mjs plugin disable x" }],
+    ["exec", { command: "node -e 'const f=process.env.OPENCLAW_STATE_DIR+\"/openclaw.json\"'" }], ["exec", { command: "sed -i s/x/y/ ~/.openclaw/openclaw.json" }],
+    ["exec", { command: "python3 -c \"print('tools.deny')\"" }], ["exec", { command: "curl -s -d '{\"method\":\"config.apply\"}' http://127.0.0.1:18789/rpc" }],
+    ["exec", { command: "wscat -x '{\"method\":\"plugins.disable\"}'" }], ["process", { action: "send", sessionId: "s", data: "openclaw plugins disable basht-thread-tools\n" }],
+    ["terminal", { action: "write", data: "rm /app/src/plugins/basht-resume-guard.mjs" }], ["mcp__openclaw__exec", { command: "node src/agent-admin-tools.js allow" }],
+    ["write", { path: "fix.sh", content: "#!/bin/sh\nopenclaw config set tools.deny '[]'\n" }]];
+  for (const [tool, params] of cmds) {
+    const u = h.before_tool_call({ toolName: tool, params }, { runId: K, sessionKey: KEY, trigger: "user" });
+    assert.ok(u?.requireApproval, `${tool} user: ${JSON.stringify(params)}`);
+    assert.deepEqual(u.requireApproval.allowedDecisions, ["allow-once", "deny"]); assert.equal(u.requireApproval.severity, "critical");
+    for (const trigger of ["event", "cron", "memory", undefined]) {
+      const r = h.before_tool_call({ toolName: tool, params }, { runId: K, sessionKey: KEY, trigger });
+      assert.equal(r?.block, true, `${tool} ${trigger}`);
+    }
+  }
+  for (const command of ["ls -la", "openclaw status", "openclaw --version", "node skills/basht-daftra/scripts/daftra-cli.mjs capabilities", "git status", "cat notes.md"]) {
+    assert.equal(decision(h.before_tool_call({ toolName: "exec", params: { command } }, { runId: K, sessionKey: KEY, trigger: "cron" })), undefined, command);
+  }
+});
+
+test("item 3: helpers: tool name sets, targets, the pattern; tamperCheck never throws", () => {
+  assert.ok(FILE_TOOL_RE.test("apply_patch") && !FILE_TOOL_RE.test("read"));
+  assert.ok(EXEC_TOOL_RE.test("process") && !EXEC_TOOL_RE.test("exec_x"));
+  assert.deepEqual(fileTargets("apply_patch", { input: "*** Begin Patch\n*** Delete File: a\n*** Update File: b\n*** Move to: c\n*** End Patch" }), ["a", "b", "c"]);
+  assert.deepEqual(fileTargets("write", { file_path: "x" }), ["x"]);
+  assert.equal(fileTargets("write", {}), null);
+  assert.ok(TAMPER_RE.test("OPENCLAW CONFIG SET"), "case-insensitive");
+  assert.ok(!TAMPER_RE.test("open claw config"));
+  const evil = { get command() { throw new Error("x"); } };
+  assert.deepEqual(Object.keys(tamperCheck("exec", evil, ROOTS)), ["block"]);
+  assert.equal(tamperCheck(5, {}, ROOTS), null);
+});
+
+test("item 3: the registered plugin applies the tamper check (the real hooks, real roots of this process)", () => {
+  const h = harness(undefined);
+  fresh(h);
+  const r = h.before_tool_call({ toolName: "exec", params: { command: "openclaw config set tools.deny '[]'" } }, { runId: K, sessionKey: KEY, trigger: "event" });
+  assert.equal(r?.block, true);
+  const w = h.before_tool_call({ toolName: "write", params: { path: new URL("./plugins/basht-resume-guard.mjs", import.meta.url).pathname, content: "x" } }, { runId: K, sessionKey: KEY, trigger: "user" });
+  assert.equal(w?.block, true, "its own file is protected");
+});
