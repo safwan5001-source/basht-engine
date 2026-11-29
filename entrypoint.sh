@@ -36,6 +36,10 @@ SBX_ON=0
 if [ "${BASHT_MAIN_EXEC_SANDBOX:-0}" = "1" ]; then
   if SBX_WS="$(/app/main-exec-sandbox.sh migrate)" && [ -n "$SBX_WS" ]; then SBX_ON=1; export OPENCLAW_WORKSPACE_DIR="$SBX_WS"
   else echo "[entrypoint] main exec sandbox: migration refused (see above); sandbox NOT started, workspace untouched" >&2; fi
+elif [ -L /data/workspace ] && case "$(readlink /data/workspace)" in /data/.basht-sandbox/*) true;; *) false;; esac; then
+  # P2-R M3: the flag was turned off on a migrated volume without `unmigrate`. Files are intact (reached through the symlink), but the
+  # skill syncs below refuse a symlinked workspace. Nothing is changed automatically: the owner runs the documented rollback.
+  echo "[entrypoint] WARNING: /data/workspace is still the exec-sandbox symlink but the sandbox flag is off; skill sync will be skipped. Roll back with: /app/main-exec-sandbox.sh unmigrate (Gateway stopped)" >&2
 fi
 
 # BASHT Daftra skill: refresh the read-only reference copy inside the persistent workspace. A sync problem must

@@ -1,7 +1,7 @@
 {
   "id": "basht-hq",
   "name": "BASHT HQ governance",
-  "description": "before_tool_call governance (risk table, session binding, tasks, grants, kill switch, oversight holds, budget, egress/DLP), attested broker__* tools, after_tool_call audit export to the control plane; P2: broker__web_search + hq__egress_request, before_agent_run (hook-only sessions for new agents, budget precheck), llm_output usage meter, memory guard for new agents' workspaces. Enforces by default; observe-only only when chosen explicitly.",
+  "description": "before_tool_call governance (risk table, session binding, tasks, grants, kill switch, oversight holds, budget, egress/DLP), attested broker__* tools, after_tool_call audit export to the control plane; P2: broker__web_search + hq__egress_request, before_agent_run (hook-only sessions for new agents, budget precheck), llm_output usage meter, per-run ceiling for new agents, memory guard for new agents' workspaces. Enforces by default; observe-only only when chosen explicitly.",
   "categories": [
     "other"
   ],
@@ -299,6 +299,51 @@
           "includeMain": {
             "type": "boolean",
             "default": true
+          }
+        }
+      },
+      "runCeiling": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "P2-R H2: per-run ceiling (provider-reported calls/tokens) enforced at before_tool_call; a run over it can call no more tools and ends after one final answer. main defaults to off (Basht unchanged).",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "enforce",
+              "observe",
+              "off"
+            ],
+            "default": "enforce"
+          },
+          "main": {
+            "type": "string",
+            "enum": [
+              "enforce",
+              "observe",
+              "off"
+            ],
+            "default": "off"
+          },
+          "maxModelCalls": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 30
+          },
+          "maxInputTokens": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 800000
+          },
+          "maxOutputTokens": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 60000
+          },
+          "maxRuns": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 5000
           }
         }
       },

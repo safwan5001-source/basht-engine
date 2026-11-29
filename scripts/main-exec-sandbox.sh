@@ -65,13 +65,45 @@ layout_dirs() {   # root-owned, group-traversable: the sandbox user can reach th
   local r; r="$(rid)"
   install -d -m 0710 -o root -g "$SBX_GROUP" "$SBX_ROOT" "$SBX_ROOT/$r"
   [ ! -L "$SBX_ROOT" ] && [ ! -L "$SBX_ROOT/$r" ] || die "sandbox root must not be a symlink"
-  find "$SBX_ROOT" -mindepth 1 -maxdepth 1 ! -name "$r" -exec rm -rf -- {} +      # stale runtimes of another id
-  find "$SBX_ROOT/$r" -mindepth 1 -maxdepth 1 ! -name workspace -exec rm -rf -- {} +
+  # P2-R H1: NOTHING here is ever deleted. A runtime directory of another id that still holds a workspace means the runtime id
+  # changed under a live volume (e.g. an OpenClaw upgrade changed the helper's result): main's memory lives there, so refuse to
+  # start the sandbox (exec fails closed; the /data/workspace symlink still reaches the old files) until the owner resolves it.
+  # Anything else that is not ours is moved, never removed, into a root-only quarantine.
+  local e base
+  for e in "$SBX_ROOT"/* "$SBX_ROOT"/.[!.]* "$SBX_ROOT"/..?*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    base="$(basename "$e")"
+    case "$base" in "$r"|.quarantine) continue;; esac
+    if [ ! -L "$e" ] && { [ -e "$e/workspace" ] || [ -L "$e/workspace" ]; }; then
+      die "$e holds a workspace but the runtime id is now $r (id drift): refusing; nothing was moved or deleted. Restore the previous id or move $e/workspace to $SBX_ROOT/$r/workspace by hand"
+    fi
+    quarantine "$e"
+  done
+  for e in "$SBX_ROOT/$r"/* "$SBX_ROOT/$r"/.[!.]* "$SBX_ROOT/$r"/..?*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    [ "$(basename "$e")" = workspace ] && continue
+    quarantine "$e"
+  done
+}
+
+quarantine() {   # move (same filesystem, atomic) into $SBX_ROOT/.quarantine (root 0700): unreachable for both users, never deleted
+  local q="$SBX_ROOT/.quarantine"
+  install -d -m 0700 -o root -g root "$q"; [ ! -L "$q" ] || die "$q must not be a symlink"
+  mv -T -- "$1" "$q/$(date -u +%Y%m%dT%H%M%SZ)-$$-$(basename "$1")"
+  log "quarantined $1 (not deleted) under $q"
 }
 
 migrate() {
   check_users
   local ws; ws="$(real_ws)"
+  # P2-R M4: an existing /data/workspace symlink that does not point at the real workspace would be replaced below and orphan
+  # whatever it points to. Refuse instead.
+  if [ -L "$LEGACY_WS" ] && [ "$(readlink -- "$LEGACY_WS")" != "$ws" ]; then
+    case "$(readlink -- "$LEGACY_WS")" in
+      "$SBX_ROOT"/*) die "$LEGACY_WS points at $(readlink -- "$LEGACY_WS") but the runtime id is now $(rid) (id drift): refusing; nothing was moved or deleted. Restore the previous id or move that workspace to $ws by hand";;
+      *) die "$LEGACY_WS is a symlink to $(readlink -- "$LEGACY_WS"), not to $ws: refusing (resolve by hand; nothing was changed)";;
+    esac
+  fi
   layout_dirs
   if [ -d "$ws" ] && [ ! -L "$ws" ]; then
     if [ -d "$LEGACY_WS" ] && [ ! -L "$LEGACY_WS" ]; then die "both $LEGACY_WS and $ws exist: refusing to choose (merge by hand)"; fi

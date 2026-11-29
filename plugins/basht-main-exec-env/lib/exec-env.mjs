@@ -38,11 +38,20 @@ const HARD_DENY_PATTERNS = Object.freeze([
   /^(AWS|AZURE|GCP|CLOUDSDK|R2|S3|RAILWAY)_/,
   /(^|_)(SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|APIKEY|CREDENTIALS?|SESSION_KEY|COOKIE)(_|$)/,
   /^LAB_/,                 // lab tokens (never in production; keeps the lab honest)
+  // P2-R M9: generic credential-shaped names an owner might add to `allow` by mistake
+  /(^|_)(TOKEN|TOKENS|BEARER|DSN|PAT|AUTH|AUTHORIZATION|PASSPHRASE|SIGNING_KEY|ENCRYPTION_KEY|MASTER_KEY|ACCESS_KEY|SECRET_KEY)(_|$)/,
+  /(^|_)(DATABASE|DB|POSTGRES|PG|MYSQL|REDIS|MONGO|MONGODB|AMQP|RABBITMQ)_(URL|URI|DSN|PASSWORD)$/, /^DATABASE_URL$/, /^PG(PASSWORD|PASSFILE)$/,
 ]);
+// Vetted exceptions to the generic patterns above (never to HARD_DENY_NAMES): DAFTRA_BROKER_TOKEN is main's OWN per-agent bearer
+// for the Daftra broker (scoped to main, attested per call; the broker derives identity from it). Forwarding it keeps main's
+// Daftra capability inside the sandbox; it is NOT the broker's admin/agent-issuing token (BROKER_AGENT_TOKEN, hard-denied).
+const VETTED = new Set(['DAFTRA_BROKER_TOKEN']);
 
 export function isHardDenied(name) {
   const n = String(name).toUpperCase();
-  return HARD_DENY_NAMES.has(n) || HARD_DENY_PATTERNS.some((re) => re.test(n));
+  if (HARD_DENY_NAMES.has(n)) return true;
+  if (VETTED.has(n)) return false;
+  return HARD_DENY_PATTERNS.some((re) => re.test(n));
 }
 
 const NAME_RE = /^[A-Z_][A-Z0-9_]{0,127}$/;

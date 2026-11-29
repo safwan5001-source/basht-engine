@@ -75,6 +75,22 @@ export class EgressRefused extends Error {
   constructor(code, message, findings = []) { super(message); this.name = 'EgressRefused'; this.code = code; this.findings = findings; }
 }
 
+// P2-R M8: multi-tenant hosting suffixes (anyone can register a subdomain) and public second-level suffixes. An allowlist entry
+// includes its subdomains, so one of these as an owner-configured domain would open arbitrary third-party hosts: refused (with a
+// warning). Same curated list as the control plane (app/hq/egress.py SHARED_SUFFIXES); a specific host under one is fine.
+export const SHARED_SUFFIXES = Object.freeze(['github.io', 'githubusercontent.com', 'gitlab.io', 'bitbucket.io', 'codeberg.page', 'herokuapp.com',
+  'vercel.app', 'now.sh', 'netlify.app', 'netlify.com', 'pages.dev', 'workers.dev', 'r2.dev', 'web.app', 'firebaseapp.com', 'appspot.com',
+  'azurewebsites.net', 'cloudapp.net', 'blob.core.windows.net', 'cloudfront.net', 'amazonaws.com', 's3.amazonaws.com', 'storage.googleapis.com',
+  'run.app', 'blogspot.com', 'wordpress.com', 'wixsite.com', 'weebly.com', 'squarespace.com', 'notion.site', 'sharepoint.com', 'glitch.me',
+  'repl.co', 'replit.app', 'onrender.com', 'railway.app', 'up.railway.app', 'fly.dev', 'deno.dev', 'supabase.co', 'ngrok.io', 'ngrok-free.app',
+  'ngrok.app', 'trycloudflare.com', 'loca.lt', 'surge.sh', '000webhostapp.com', 'pythonanywhere.com', 'neocities.org', 'framer.website',
+  'webflow.io', 'carrd.co', 'translate.goog', 'duckdns.org', 'no-ip.org', 'dyndns.org']);
+const PUBLIC_2LD = new Set(['com', 'net', 'org', 'gov', 'edu', 'co', 'ac', 'med', 'sch', 'pub', 'mil', 'or', 'ne', 'go']);
+export function isSharedSuffix(d) {
+  const l = String(d).split('.');
+  return SHARED_SUFFIXES.includes(d) || l.length === 1 || (l.length === 2 && PUBLIC_2LD.has(l[0]));
+}
+
 function hostAllowed(host, domains) {
   return domains.some((d) => host === d || host.endsWith('.' + d));
 }
@@ -132,7 +148,8 @@ export function createEgressPolicy({ allowlists = DEFAULT_AGENT_ALLOWLISTS, agen
       if (c.domains !== undefined && !(Array.isArray(c.domains) && c.domains.every((d) => typeof d === 'string'))) { refuse(a, 'EGRESS_CONFIG_INVALID', 'domains must be an array of strings; keeping the allowlist'); continue; }
       if (Array.isArray(c.domains) && c.domains.includes(OPEN)) refuse(a, 'OPEN_REQUIRES_UNTIL', '"*" in domains is ignored (open-with-dlp needs mode + until)');
       const base = c.list !== undefined ? EGRESS_LISTS[c.list] : (lists.get(a) ?? DEFAULT_AGENT_ALLOWLISTS[a] ?? []);
-      lists.set(a, [...new Set([...norm(base), ...norm(c.domains ?? [])])]);
+      const own = norm(c.domains ?? []).filter((d) => { if (!isSharedSuffix(d)) return true; refuse(a, 'EGRESS_SHARED_SUFFIX', `${d} is a shared-hosting or public suffix (would open every site under it): ignored; list the exact host instead`); return false; });
+      lists.set(a, [...new Set([...norm(base), ...own])]);
     } else refuse(a, 'EGRESS_MODE_UNKNOWN', 'mode must be allowlist or open-with-dlp; keeping the allowlist');
   }
 

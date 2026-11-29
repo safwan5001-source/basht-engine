@@ -77,3 +77,11 @@ test('register wires resolve_exec_env, logs names only, warns on unsandboxed mai
   for (const v of Object.values(GW_ENV)) assert.ok(!text.includes(v), 'no value is ever logged');
   assert.equal(PLUGIN_ID, 'basht-main-exec-env');
 });
+
+test('P2-R M9: generic credential-shaped names are hard-denied; main\'s own DAFTRA_BROKER_TOKEN stays forwardable', async () => {
+  const { isHardDenied, DEFAULT_ALLOW } = await import('../lib/exec-env.mjs');
+  for (const n of ['SLACK_BOT_TOKEN', 'SENTRY_DSN', 'DATABASE_URL', 'REDIS_URL', 'PGPASSWORD', 'MY_AUTH', 'X_ACCESS_KEY', 'APP_SIGNING_KEY', 'GITHUB_PAT'])
+    assert.equal(isHardDenied(n), true, n);
+  for (const n of DEFAULT_ALLOW) assert.equal(isHardDenied(n), false, n);
+  for (const n of ['BROKER_AGENT_TOKEN', 'GH_TOKEN']) assert.equal(isHardDenied(n), true, n);
+});
