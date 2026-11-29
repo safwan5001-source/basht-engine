@@ -121,6 +121,15 @@ test("review #2: owner edits between deny and allow are kept and reported; a re-
   assert.equal(b.value, undefined); assert.deepEqual(r2.diff.alreadyGone, ["openclaw"]);
 });
 
+test("review #3: an entry that is in the snapshot is NEVER removed, even if a (hand-written) record also lists it as added", async () => {
+  SD = tmpState();
+  fs.writeFileSync(path.join(SD, STATE_FILE), JSON.stringify({ version: 1, prior: ["Gateway"], added: ["gateway", "openclaw", "plugins"], at: "x" }));
+  const a = fakeCli(["Gateway", "openclaw", "plugins"]);
+  const r = await applyAgentAdminTools(a.run, env("allow"), quiet);
+  assert.deepEqual(a.value, ["Gateway"], "the pre-activation entry survives the rollback");
+  assert.deepEqual(r.diff.removed, ["openclaw", "plugins"]);
+});
+
 test("review #2: a missing or corrupt record removes nothing (reported); deny still protects and leaves a corrupt record untouched", async () => {
   for (const bad of ["{", "[]", '{"version":2,"prior":null,"added":["plugins"]}', '{"version":1,"prior":null,"added":["browser"]}', '{"version":1,"prior":"x","added":[]}', '{"version":1,"added":["plugins"]}']) {
     SD = tmpState(); fs.writeFileSync(path.join(SD, STATE_FILE), bad);
