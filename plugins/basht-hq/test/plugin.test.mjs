@@ -60,8 +60,9 @@ test('manifest, package.json and entry agree with what register() actually regis
 
 test('inert: no boot path, image or CI deploy step installs or enables the plugin', () => {
   for (const f of ['entrypoint.sh', 'Dockerfile', 'Dockerfile.broker', 'src/server.js', 'railway.toml', 'skill-sync.sh'])
-    assert.ok(!/basht-hq|plugins\/basht/.test(readFileSync(join(repo, f), 'utf8')), f + ' must not reference the plugin');
-  assert.ok(!/^COPY\s+(\.|plugins)\b/m.test(readFileSync(join(repo, 'Dockerfile'), 'utf8')), 'the OpenClaw image does not copy plugins/');
+    assert.ok(!/basht-hq|plugins\/basht/.test(readFileSync(join(repo, f), 'utf8').replace(/basht-main-exec-env/g, 'X')), f + ' must not reference the plugin');
+  // Only the separate, inert main-exec-env plugin (DEC-05, docs/HQ-MAIN-EXEC-SANDBOX.md) is shipped in the image, by its exact directory.
+  assert.ok(!/^COPY\s+(\.|plugins)\b/m.test(readFileSync(join(repo, 'Dockerfile'), 'utf8').replace(/^COPY plugins\/basht-main-exec-env \.\/plugins\/basht-main-exec-env$/m, '')), 'the OpenClaw image does not copy plugins/ (basht-hq stays out)');
 });
 
 test('vendored modules are byte-identical to the broker copies (broker/hq/lib)', () => {
