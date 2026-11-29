@@ -110,18 +110,28 @@ startup_unexpected:false, disk{agent_db_bytes}, smoke_ok}`. Any missing answer i
 
 ## D-B4-9 plugin: `src/plugins/basht-resume-guard.mjs` (shipped disabled)
 
-**What:** when the engine itself resumes a turn after a restart (trigger `"event"` + the restart-resume note), a sensitive tool call
-in that run is stopped for the owner: a **fresh critical owner approval** where OpenClaw can ask (plugin kind, listed by
+**What:** when a run continues interrupted work (the engine's restart-resume note, the note OpenClaw prepends to the next user message
+after an aborted run, or the Claude CLI watchdog follow-up), a sensitive tool call in that run is stopped for the owner: a **fresh critical owner approval** where OpenClaw can ask (plugin kind, listed by
 `openclaw approvals pending`, resolvable from the app), and an explicit **block** where it cannot (see "Claude CLI" below). Since the
 2026-11-29 pre-enablement conditions the guard also treats a run whose resume state it **cannot prove** as resumed (condition 2).
 
 **Sensitive (closed catalog, `SENSITIVE_CATALOG`):**
-- Daftra `execute_tools` (any server prefix, matched case-insensitively) unless the call is a proven read: the params are exactly
+- Daftra `execute_tools` (the Daftra server's own names only: `daftra__`, `daftra-mcp__`, the bare name, optionally behind
+  `mcp__openclaw__`, matched case-insensitively) unless the call is a proven read: the params are exactly
   the Daftra MCP schema (`{calls}`, 1–10 items, each exactly `{name, arguments?}`, plain objects, own data properties) **and every
   inner name**, ASCII and lowercased, is on the committed allowlist `src/plugins/daftra-read-allowlist.json` (condition 1). Unknown,
   new, misspelled, lookalike or malformed names, extra keys and mixed read/write batches are sensitive.
 - `daftra_report_gap` (a write), as an inner call and as the top-level tool.
-- outbound `message` / `send_message` / `sessions_send` (including Claude CLI's `mcp__openclaw__message`).
+- any other server's `*execute_tools` / `*execute-tools` (never judged by the Daftra allowlist).
+- outbound `message` / `send_message` / `sessions_send` / `conversations_send` / `conversations_turn` (including Claude CLI's
+  `mcp__openclaw__…` names).
+- delegation and changes outside the turn (review I-2): `sessions_spawn`, `sessions_create`; `automations` except `status`, `list`,
+  `get`, `runs`, `scratch_get`; every `gateway` action; `plugins` except `list`, `inspect`, `search`; the `sessions` management tool
+  except `cloud_profiles`, `owner_profiles`, `group_list`. Actions are read as own data properties; anything else is sensitive.
+- **Not in the catalog (residual, owner acceptance):** `exec`/`process`/`terminal` input (governed by the exec approval policy, not by
+  this guard), file writes (`write`/`edit`/`apply_patch`), `browser`, `web_fetch`, `secrets`, `skill_library`/`skill_workshop`,
+  `dashboard`, `portal`, `subagents cancel`, and the Daftra skill's own CLI (it has its own per-operation approval broker). A resumed
+  run can still use these without a fresh approval.
 
 **The Daftra read allowlist (condition 1):** 463 exact names, dated 2026-11-29, derived from the production Daftra MCP catalog
 (`daftra_list_modules`: 36 modules, 27 enabled; `daftra_search_tools` swept read-only per module with read-oriented and generic
@@ -135,11 +145,37 @@ then `node scripts/daftra-read-allowlist.mjs check <dump.json>`; the dump (names
 is missing or malformed at load, the plugin logs a warning and **every** Daftra call is sensitive.
 
 **Fail closed on resume state (condition 2):** `before_agent_run` records every run as fresh, resumed or unknown (an unknown or
-missing trigger, an event run without a readable prompt, no sessionKey, any read error = unknown; resumed and unknown are sticky).
+missing trigger, a run without a readable prompt, no sessionKey, any read error = unknown; resumed and unknown are sticky). A
+resume-like prompt means **resumed under any trigger** (review I-1, M-10): the restart-resume note; OpenClaw's
+"Note: The previous agent run was interrupted. …" that `get-reply` (`applySessionHints`, `abortedLastRun`) prepends to the next **user**
+message after an aborted run; and the Claude CLI watchdog follow-up "CLI agent (…) produced no output for Ns and was terminated."
+(a session event enqueued after a killed turn). A user run is asked (critical approval), any other trigger is blocked. An owner who
+types that note text verbatim is asked too.
 `before_tool_call` lets a sensitive call through only for a complete, consistent fresh record: no or malformed runId, a run it never
 saw (or evicted after 500 runs, or recorded before a plugin reload), `ctx.runId` ≠ `event.runId`, a different sessionKey or a
 different tool-time trigger all count as resumed. Any exception in the hook returns `block` (and the engine also blocks a thrown hook).
 `before_agent_run` itself never throws (the engine would block every run).
+
+**Expected noise (fails safe; review M-1, M-5):**
+- After **any** aborted or watchdog-killed turn (not only a restart), the next run of that conversation continues "interrupted"
+  work: its sensitive calls are asked (user turn) or blocked (event runs such as a WhatsApp follow-up, cron wake or exec completion
+  notice). A WhatsApp follow-up that should send a `message` after an abort will therefore fail with the guard's reason; the owner
+  repeats the request in a new message.
+- The guard remembers the last **500** runs. A sensitive call of an older run (a very long turn during heavy WhatsApp/cron
+  activity, or a run that started before a plugin reload) is "never seen" and is asked or blocked like a resumed one.
+
+**Queued inputs after a restart (review I-1, checked):** `continueSessionQueuedInputs` (session-restart-resume) re-sends inputs that
+were QUEUED behind a busy run, as an in-process `chat.send` with `idempotencyKey` = the original run id, trigger `user`, `queueMode
+followup`. Nothing in the hook context distinguishes it from a new owner message (no trigger, provenance or flag reaches
+`before_agent_run`/`before_tool_call`), and the guard's memory does not survive the restart, so it **cannot be identified** and is
+treated as a fresh user turn. Such an input never ran before (it was waiting), so it is not a duplicate; and the bridge never queues an
+app turn (the one-run cap refuses a send to a busy conversation), so for app conversations it cannot arise.
+
+**Hook order and params (review M-4):** both hooks register at `GUARD_PRIORITY` (−1 000 000), so the guard runs **last**; OpenClaw's
+merge keeps the last returned `params` unless an earlier handler already requested an approval. Every Daftra `execute_tools` decision
+returns a copy of the exact params it judged, so a higher-priority plugin's rewrite cannot turn a judged read into an unjudged write.
+Constraint: do not load another plugin that both rewrites Daftra `execute_tools` params **and** requests an approval (its frozen
+snapshot would win over the guard's).
 
 **Claude CLI (condition 3, lab 2026-11-29, real 2026.11.10 gateway + a fake `claude` speaking Claude Code's stream-json control
 protocol):** on the production runtime tool calls do **not** run inside Claude Code: OpenClaw starts `claude` with
@@ -151,8 +187,13 @@ Because bridged calls carry a trigger, OpenClaw refuses any plugin approval in a
 event runs have no approval-capable initiating surface."), so in a restart-resumed run on claude-cli the guard **blocks** the
 sensitive call with its own reason ("Blocked: sensitive tool in a run the engine resumed after a restart…"); allowlisted reads pass.
 Lab result: Daftra write interrupted by `kill -9` and repeated by a worst-case model ⇒ ledger 1 start, 0 repeats (guard off: the
-repeat runs); read in the resumed run ⇒ ran, no prompt; `message` and a read+write batch ⇒ blocked. Evidence:
-`scratchpad/engine-cond/lab/ev/guard-*.jsonl`.
+repeat runs); read in the resumed run ⇒ ran, no prompt; `message` and a read+write batch ⇒ blocked **with the guard's own reason** on
+the current build (`guard-message-v2`, `guard-mixed-v2`). The approval path in a **user** turn on claude-cli was proven with the
+thread-tools "approve" variant (a critical plugin approval labelled with the thread, resolved from the app; deny ⇒ "Denied by user.
+The tool call did not run."). An aborted run could not be made to produce the interrupted note through the app paths: the write
+link's `chat.abort` does not set `abortedLastRun` (OpenClaw sets it from the stop command handler on command-capable channels), so the
+review I-1 case is covered by unit tests and the dist reading. Evidence: `scratchpad/engine-cond/lab/ev/guard-*.jsonl`,
+`abort-user-approval.jsonl`, `threadtools-approve.jsonl`.
 
 **Not loaded by anything:** no wrapper file adds it (tested). It is in the image at `/app/src/plugins/basht-resume-guard.mjs` with
 `/app/src/plugins/daftra-read-allowlist.json` next to it (the Dockerfile copies `src`), and inert until the operator enables it.
@@ -273,14 +314,44 @@ unchanged, so this is a separate plugin and changes no production default.
 **What it does when loaded** (for `agent:main:app:owner:<32 hex>` only; the legacy app session, WhatsApp, cron and every other
 session are untouched; policy is code, `POLICY`, because a standalone plugin takes no settings, BUG-4):
 - (a) `denySessionWrites` (on): refuse `sessions_send`, `sessions_spawn`, `sessions_create`, every writing action of `sessions`
-  (unknown actions too) and a `session_status` model override on another session;
+  (unknown actions too), a `session_status` model override on another session, `subagents cancel`, every `gateway` action,
+  `plugins` mutations (all but `list`/`inspect`/`search`: a thread cannot disable this plugin or the guard), and `automations`
+  writes except an `add` aimed at the current conversation (`sessionTarget:"current"`, or an `agentTurn` without one; no other
+  session key or owner; no channel or webhook delivery) and a `wake` of this conversation (`update`/`remove`/`run`/`bind`/… are
+  refused: the job may target any session);
 - (b) `crossSessionReads` (`"deny"`; alternatives `"approve"`, `"allow"`): `sessions_history`/`sessions_search`/`sessions_list` and
-  `session_status` aimed at anything but the current conversation. `"approve"` asks the owner in user turns; OpenClaw cannot ask in
+  `session_status` aimed at anything but the current conversation (`sessions_history {}` is this conversation), `conversations_list`,
+  `subagents list/wait`, `automations list/get/runs/scratch_get`, `memory_search` with a corpus other than `memory`/`wiki`, and file
+  tools (`read`, `ls`, `memory_get`, `write`, `edit`, `apply_patch`) whose path points into the engine state dir (`OPENCLAW_STATE_DIR`,
+  `/data/.openclaw`, any `.openclaw` segment, `openclaw-agent.sqlite*`, `agents/<id>/agent|sessions`, `*.jsonl.zst`). `"approve"` asks the owner in user turns; OpenClaw cannot ask in
   other runs, so there it blocks;
 - (c) `denyChannelSends` (off): optionally also refuse `message`, `conversations_send`, `conversations_turn`.
-Anything it cannot inspect in a thread is refused. Lab (real gateway, claude-cli): loaded ⇒ all six cross-session calls from a thread
-`Blocked in this app conversation: …`, `session_status` of itself still runs, and the same calls from the legacy session run unchanged;
-not loaded ⇒ thread and legacy behave identically (all run). Tests: `src/basht-thread-tools.test.mjs`.
+Anything it cannot inspect in a thread is refused (non-plain params, accessors, symbol keys). Lab (real gateway, claude-cli; current
+build): loaded ⇒ every cross-session call from a thread is `Blocked in this app conversation: …` (`threadtools-on-v2`,
+`threadtools2-on`: sessions_*, `sessions`, an automation aimed at `main`, `conversations_list`, `subagents`, `memory_search` over
+sessions, a `read` of the session store, a plugin disable, `gateway update.cleanup`), `session_status` and a memory-file search of
+itself still run, and the same calls from the legacy session run unchanged; not loaded ⇒ thread and legacy behave identically
+(`threadtools-off`, `threadtools2-off`). "approve" variant: `threadtools-approve.jsonl`. Tests: `src/basht-thread-tools.test.mjs`.
+
+**What `memory_search` and `read` can reach (review I-3, report):** `memory_search` without a corpus searches the owner's shared
+memory files (`MEMORY.md`, `USER.md`, `memory/*.md`), the same for every conversation by design (D-B4-1, D-B4-7); `corpus:"sessions"`
+is transcript search (in the lab: "Chat history search is not enabled", as in production where no session indexing is configured),
+and is refused in threads when loaded. Transcripts live in the agent's SQLite store; in the lab an owner-tier `read` of
+`…/agents/main/agent/openclaw-agent.sqlite` returned its raw bytes (`SQLite format 3…`, text rows readable) from a thread **and** from
+the legacy session; loaded, the plugin refuses that path in threads. **Still open:** `exec` (e.g. `sqlite3`/`cat` of the store) is
+governed only by the exec approval policy, not by this plugin, so a thread with exec still reaches other transcripts if exec runs
+without approval; a path that reaches the store through a symlink the plugin cannot see is not caught (the check is lexical).
+
+**Do plugin and gateway mutations already need the owner's approval in the engine? (review I-3)** In the lab (owner-tier turns, no
+plugin) `gateway {action:"update.cleanup", dryRun:true}` ran without any approval, from a thread and from the legacy session, and a
+`plugins disable` reached the plugin manager (an unknown id answered `plugin not installed`). A real
+`plugins {action:"disable", pluginId:"labobs"}` from a thread turn **ran without any approval** and disabled that plugin at once
+(hot, `restartRequired:false`; `engine-plugin-approval.jsonl`). OpenClaw has a delegated-change approval mechanism
+(`DelegatedChangeApprovalRequiredError`, `autoApproveChanges`), but it did not ask in these owner turns. **Consequence for D-B4-9:**
+any owner-tier turn (thread, legacy app, owner WhatsApp) that a prompt injection steers could disable `basht-resume-guard` with one
+tool call. The guard itself gates `plugins` mutations only in resumed runs; this plugin refuses them in threads; for the legacy and
+WhatsApp sessions the only mitigations are the release gate's `plugins list` check and the tool policy (`plugins` is denied to
+non-owners by the `"*"` list, not to the owner).
 
 **Trade-off for the owner:** with (a) on, a thread cannot hand work to another session (no `sessions_send` into WhatsApp or the
 legacy conversation), cannot start subagents (`sessions_spawn`) or new sessions, and cannot pin/rename/archive/reset sessions from
