@@ -62,7 +62,8 @@ function fakeWriteLink(link) {
 async function bridge(link, writeLink) {
   const router = createAppBridge({ token: APP_TOKEN, gatewayUrl: "http://gw.invalid", gatewayToken: "synthetic-gateway-token-0123456789abcdef",
     configPath: "/nonexistent/openclaw.json", fetchImpl: async () => { throw new Error("no http"); }, gatewayCall: async () => { throw new Error("no cli"); },
-    link, writeLink, env: { BASHT_THREADS: "on" }, recentAcceptMs: 1 });
+    link, writeLink, env: { BASHT_THREADS: "on" }, recentAcceptMs: 1,
+    threadsGate: { isOpen: () => true, reason: () => null, status: () => ({ state: "verified", verified: true, reason: null, checks: [] }) } });
   const app = express(); app.use("/app/v1", router);
   const server = http.createServer(app);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));

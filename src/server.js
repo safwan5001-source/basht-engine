@@ -29,6 +29,7 @@ import { createGatewayWriteLink } from "./gateway-write-link.js";
 import { applyAgentAdminTools } from "./agent-admin-tools.js";
 import { validateSessionRpc } from "./session-rpc-guard.js";
 import { threadsEnabled } from "./thread-keys.js";
+import { PROTECTION_RPC, RETRY_CLOSED_MS, createThreadsProtection, verifyEveryFromEnv } from "./threads-protection.js";
 import { signingConfigFromEnv } from "./app-bridge-signing.js";
 import { registerBackupRoute } from "./backup.js";
 import { recoverRestoredGatewayLock } from "./gateway-lock-recovery.js";
@@ -505,6 +506,7 @@ async function startGateway() {
     const uptime = Date.now() - gatewayLastStartTime;
     const wasCurrentProcess = gatewayProc === proc;
     if (wasCurrentProcess) gatewayProc = null;
+    if (wasCurrentProcess) threadsGate?.invalidate("gateway_exit"); // fail closed until the next pass verifies the new gateway
     if (
       wasCurrentProcess &&
       !shuttingDown &&
@@ -595,6 +597,8 @@ async function ensureGatewayRunning() {
           gatewayPausedFor ? `Gateway start cancelled: paused for ${gatewayPausedFor}` : "Gateway did not become ready in time",
         );
       }
+      // the threads readiness gate (flag on only): verify the protections on THIS gateway (boot, restart, auto-restart), then every 5 min
+      void threadsGate?.start("gateway_start");
     })().finally(() => {
       gatewayStarting = null;
     });
@@ -612,6 +616,7 @@ function isGatewayReady() {
 }
 
 async function restartGateway() {
+  threadsGate?.invalidate("gateway_restart");
   await stopGatewayProcess();
   gatewayRestartCount = 0;
   // Also after first-time onboarding / a raw config save: the app bridge needs the gateway's chat endpoint (no-op without the bridge).
@@ -745,6 +750,15 @@ async function appBridgeTranscribe(filePath) {
 // Flag off: no write link is created and the admin link behaves exactly as before.
 const BASHT_THREADS_ON = threadsEnabled(process.env);
 const pendingLink = createGatewayLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log, threads: BASHT_THREADS_ON });
+// Owner review #3 (item 1): the readiness gate. With the flag on, /threads/* and the thread capability ids exist only while every
+// protection is verified on the running gateway (src/threads-protection.js). Its only gateway RPCs are config.get and plugins.inspect
+// (read-only), plus `openclaw plugins inspect <id> --runtime --json`. Flag off: never created, nothing runs.
+const threadsGate = BASHT_THREADS_ON && String(process.env.BASHT_APP_TOKEN ?? "").trim() ? createThreadsProtection({
+  enabled: true, env: process.env, log,
+  everyMs: verifyEveryFromEnv(process.env), retryMs: Math.min(verifyEveryFromEnv(process.env), RETRY_CLOSED_MS),
+  gatewayCall: (method, params) => (PROTECTION_RPC.includes(method) ? appBridgeCliCall(method, params) : Promise.reject(new Error(`gateway call ${method} is not allowed`))),
+  runCli: (args) => runCmd(OPENCLAW_NODE, clawArgs(args)),
+}) : null;
 const pendingWriteLink = BASHT_THREADS_ON ? createGatewayWriteLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log }) : null;
 let gatewayWriteLink = null;
 const appBridge = createAppBridge({
@@ -756,6 +770,7 @@ const appBridge = createAppBridge({
   gatewayCall: appBridgeGatewayCall,
   link: pendingLink,
   writeLink: pendingWriteLink,
+  threadsGate,
   stateDir: STATE_DIR,
   workspaceDir: WORKSPACE_DIR,
   transcribe: appBridgeTranscribe,

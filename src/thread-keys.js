@@ -58,7 +58,7 @@ export const THREAD_FEATURES = Object.freeze(["sessions.multi.v1", "send.ws.v1",
  * no answer at all) is UNKNOWN and must never be retried automatically.
  */
 export const DEFINITE_REFUSALS = Object.freeze(["busy", "busy_unknown", "archived", "conflict", "cold", "engine_starting", "not_written",
-  "bad_request", "command_not_allowed", "too_large"]);
+  "bad_request", "command_not_allowed", "too_large", "threads_unavailable"]);
 
 // Leading characters the gateway trims before it looks for a command (JS whitespace, which includes NBSP U+00A0 and BOM U+FEFF),
 // plus every Unicode format character (\p{Cf}: RLM, LRM, ALM, ZWJ, ZWNJ, ZWSP, WJ, BOM…) as a conservative superset: the Arabic

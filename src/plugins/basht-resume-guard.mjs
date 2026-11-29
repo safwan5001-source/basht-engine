@@ -48,14 +48,23 @@ const ownDataKeys = (o) => Object.entries(Object.getOwnPropertyDescriptors(o)).e
 /** The committed allowlist (exact lowercased names). Never throws: an unreadable or malformed file gives an EMPTY set. */
 export function loadReadAllowlist(url = new URL("./daftra-read-allowlist.json", import.meta.url), read = fs.readFileSync) {
   try {
-    const j = JSON.parse(read(url, "utf8"));
+    const text = read(url, "utf8");
+    const j = JSON.parse(text);
     if (!Array.isArray(j?.names) || !j.names.every((n) => typeof n === "string" && n === n.toLowerCase() && NAME_RE.test(n))) return { names: new Set(), error: "malformed" };
-    return { names: new Set(j.names.filter((n) => n !== "daftra_report_gap" && n !== "execute_tools")), date: j.date, error: null };
+    const sha12 = crypto.createHash("sha256").update(String(text)).digest("hex").slice(0, 12);
+    return { names: new Set(j.names.filter((n) => n !== "daftra_report_gap" && n !== "execute_tools")), date: j.date, sha12, error: null };
   } catch (e) { return { names: new Set(), error: String(e?.code ?? "unreadable") }; }
 }
+/**
+ * The allowlist stamp (review #3, the threads readiness gate): "<names>#<sha256(file) 12 hex>" of the list THIS process loaded, or
+ * "unavailable:<why>". It is put in the plugin's description, which `openclaw plugins inspect --runtime` prints, so the wrapper can
+ * check that the guard runs with the committed allowlist (src/threads-protection.js). Nothing secret: a count and a file hash.
+ */
+export const allowlistStamp = (loaded) => (loaded?.error || !loaded?.sha12 ? `unavailable:${loaded?.error ?? "unknown"}` : `${loaded.names.size}#${loaded.sha12}`);
 const LOADED = loadReadAllowlist();
 export const DAFTRA_READ_ALLOWLIST = Object.freeze(LOADED.names);
 export const ALLOWLIST_ERROR = LOADED.error;
+export const ALLOWLIST_STAMP = allowlistStamp(LOADED);
 
 /** One execute_tools call list is a READ only when it is well formed and every inner name is on the allowlist. Never throws. */
 export function daftraCallsAreReadOnly(params, allow = DAFTRA_READ_ALLOWLIST) {
@@ -232,7 +241,7 @@ export function createGuard(config, log = () => {}) {
 export default {
   id: PLUGIN_ID,
   name: "BASHT resume guard",
-  description: "Fresh owner approval for sensitive tools in runs the engine resumed after a restart (D-B4-9).",
+  description: `Fresh owner approval for sensitive tools in runs the engine resumed after a restart (D-B4-9). allowlist=${ALLOWLIST_STAMP}`,
   register(api) {
     const config = DEFAULT_CONFIG; // never api.pluginConfig (see above)
     const log = (line) => api?.logger?.info?.(`[${PLUGIN_ID}] ${line}`);

@@ -102,7 +102,9 @@ function fakeHttp() {
 }
 
 const W = 40; // the accept window in these tests (the real default, RECENT_ACCEPT_MS = 3 s, is tested on its own)
-async function bridge({ threads = true, link = fakeLink(), writeLink = fakeWriteLink(), httpGw = fakeHttp(), gatewayCall, now, recentAcceptMs = W, stateDir, log } = {}) {
+// the readiness gate (src/threads-protection.js), verified open: these tests are about the thread routes, not the gate
+const OPEN_GATE = Object.freeze({ isOpen: () => true, reason: () => null, status: () => ({ state: "verified", verified: true, reason: null, checks: [] }) });
+async function bridge({ threads = true, link = fakeLink(), writeLink = fakeWriteLink(), httpGw = fakeHttp(), gatewayCall, now, recentAcceptMs = W, stateDir, log, threadsGate = OPEN_GATE } = {}) {
   const calls = [];
   const gc = gatewayCall ?? (async (method, params) => {
     calls.push({ method, params });
@@ -122,7 +124,7 @@ async function bridge({ threads = true, link = fakeLink(), writeLink = fakeWrite
     return ack;
   };
   const router = createAppBridge({ token: APP_TOKEN, gatewayUrl: "http://gw.invalid", gatewayToken: "synthetic-gateway-token-0123456789abcdef",
-    configPath: "/nonexistent/openclaw.json", fetchImpl: httpGw.fetch, gatewayCall: gc, link, writeLink, ...(stateDir ? { stateDir } : {}), ...(log ? { log } : {}), env: threads ? { BASHT_THREADS: "on" } : {}, ...(recentAcceptMs === null ? {} : { recentAcceptMs }), ...(now ? { now } : {}) });
+    configPath: "/nonexistent/openclaw.json", fetchImpl: httpGw.fetch, gatewayCall: gc, link, writeLink, ...(stateDir ? { stateDir } : {}), ...(log ? { log } : {}), env: threads ? { BASHT_THREADS: "on" } : {}, threadsGate, ...(recentAcceptMs === null ? {} : { recentAcceptMs }), ...(now ? { now } : {}) });
   const app = express(); app.use("/app/v1", router);
   const server = http.createServer(app);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -165,6 +167,72 @@ test("flag on: /status advertises exactly the plan's capability ids and the clos
     assert.deepEqual(s.json.threads.definiteRefusals, [...DEFINITE_REFUSALS]);
     assert.equal(s.json.threads.writeLink, "up");
   } finally { await b.close(); }
+});
+
+// ------------------------------------------------- readiness gate (owner review #3, item 1) -------------------------------------------
+const GATE_ROUTES = [["POST", `/threads/${A}/send`, { message: "x", clientMsgId: K1 }], ["GET", `/threads/${A}/history`], ["GET", `/threads/legacy/runs/${K1}`],
+  ["POST", "/threads/search", { q: "x", tids: [A] }], ["POST", `/threads/${A}/restore`, {}], ["GET", `/threads/${A}/model`], ["GET", "/threads/state"],
+  ["POST", "/threads/legacy/reset", {}], ["GET", `/threads/${A}/sends/${K1}`]];
+const closedGate = (reason, checks = []) => ({ isOpen: () => false, reason: () => reason,
+  status: () => ({ state: "failed", verified: false, reason, checks }) });
+
+for (const [label, gate, reason] of [
+  ["no gate at all", null, "no_gate"],
+  ["a gate that failed a check", closedGate("tools_deny:deny_missing_runtime", [{ id: "tools_deny", ok: false, reason: "deny_missing_runtime" }]), "tools_deny:deny_missing_runtime"],
+  ["a gate not verified yet", closedGate("not_verified_yet"), "not_verified_yet"],
+  ["a gate whose isOpen throws", { isOpen: () => { throw new Error("x"); }, reason: () => "verify_failed", status: () => ({ state: "failed", verified: false, reason: "verify_failed", checks: [] }) }, "verify_failed"],
+]) {
+  test(`gate closed (${label}): no capability ids, threadsProtection in /status, every /threads/* is 404 threads_unavailable + reason, legacy works`, async () => {
+    const b = await bridge({ threadsGate: gate });
+    try {
+      const s = await b.call("GET", "/status");
+      assert.equal(s.status, 200);
+      for (const f of THREAD_FEATURES) assert.ok(!s.json.features.includes(f), `${f} must be absent`);
+      assert.equal(s.json.threads, undefined); assert.equal(s.json.writeLinkProfile, undefined);
+      assert.equal(s.json.threadsProtection.verified, false);
+      assert.equal(s.json.threadsProtection.reason, reason);
+      for (const [m, p, body] of GATE_ROUTES) {
+        const r = await b.call(m, p, body);
+        assert.equal(r.status, 404, p); assert.deepEqual(r.json, { ok: false, error: "threads_unavailable", reason }, p);
+      }
+      assert.equal(b.writeLink.sends.length, 0, "nothing written");
+      assert.ok(DEFINITE_REFUSALS.includes("threads_unavailable"), "a definite refusal: nothing reached the engine");
+      // legacy is untouched: /send, /history, /sessions answer as before
+      const l = await b.call("POST", "/send", { message: "hi" });
+      assert.equal(l.status, 202, l.text);
+      assert.equal(b.httpGw.chats[0].headers["x-openclaw-session-key"], "app:owner");
+      assert.equal((await b.call("GET", "/sessions")).status, 200);
+    } finally { await b.close(); }
+  });
+}
+
+test("gate: the SAME bridge opens and closes with the gate (recovery and drift), no restart; flag off never shows threadsProtection", async () => {
+  let open = false;
+  const gate = { isOpen: () => open, reason: () => (open ? null : "resume_guard:guard_disabled"),
+    status: () => ({ state: open ? "verified" : "failed", verified: open, reason: open ? null : "resume_guard:guard_disabled", checks: [] }) };
+  const b = await bridge({ threadsGate: gate });
+  try {
+    assert.equal((await b.call("GET", `/threads/${A}/model`)).json.error, "threads_unavailable");
+    open = true; // recovery
+    let s = await b.call("GET", "/status");
+    assert.deepEqual(s.json.features.slice(-3), [...THREAD_FEATURES]);
+    assert.equal(s.json.threadsProtection.verified, true);
+    assert.equal((await send(b, A, K1)).status, 202);
+    open = false; // drift
+    s = await b.call("GET", "/status");
+    for (const f of THREAD_FEATURES) assert.ok(!s.json.features.includes(f));
+    const r = await send(b, A, K2);
+    assert.equal(r.status, 404); assert.equal(r.json.reason, "resume_guard:guard_disabled");
+    assert.equal(b.writeLink.sends.length, 1, "nothing written while closed");
+  } finally { await b.close(); }
+  const off = await bridge({ threads: false, threadsGate: gate });
+  try {
+    open = true;
+    const s = await off.call("GET", "/status");
+    assert.equal(s.json.threadsProtection, undefined, "flag off: exactly as before");
+    for (const f of THREAD_FEATURES) assert.ok(!s.json.features.includes(f), "an open gate never turns the flag on");
+    assert.deepEqual((await off.call("GET", `/threads/${A}/model`)).json, { ok: false, error: "not_found" });
+  } finally { await off.close(); }
 });
 
 test("flag off: legacy /send is byte-for-byte the old path (no cap read, no busyThread), app:owner over HTTP", async () => {
