@@ -69,10 +69,10 @@ test("C4: every method other than chat.send/chat.abort is refused locally, befor
 
 test("C4: the link object offers no generic sender: its surface is fixed, and calling every function with junk writes only chat.send/chat.abort", async () => {
   const { link, written } = await upLink();
-  assert.deepEqual(Object.keys(link).sort(), ["chatAbort", "chatSend", "config", "epoch", "isUp", "kick", "limits", "onEvent", "request", "start", "status", "stop"]);
+  assert.deepEqual(Object.keys(link).sort(), ["chatAbort", "chatSend", "config", "epoch", "isUp", "kick", "limits", "onEvent", "request", "start", "status", "stop", "watch"]);
   assert.ok(Object.isFrozen(link.config));
   const junk = [undefined, null, {}, [], "chat.send", { method: "sessions.patch", params: {} }, { sessionKey: KEY, message: "/model x", idempotencyKey: K }, { sessionKey: KEY, runId: K }];
-  for (const name of ["chatSend", "chatAbort", "request", "limits", "status", "isUp", "onEvent"]) {
+  for (const name of ["chatSend", "chatAbort", "request", "limits", "status", "isUp", "onEvent", "watch"]) {
     for (const a of junk) { try { const r = link[name](a, a); if (r?.then) await settle(r); } catch { /* a throw is fine: nothing written */ } }
   }
   for (const w of written()) assert.ok(["chat.send", "chat.abort"].includes(w.f.method), w.f.method);
@@ -267,8 +267,10 @@ test("C4 static: the write link module is imported only by src/server.js; the in
   const uses = [...server.matchAll(/\b(pendingWriteLink|gatewayWriteLink)\b[^\n]*/g)].map((m) => m[0].trim());
   for (const u of uses) {
     assert.ok(/^pendingWriteLink = BASHT_THREADS_ON \? createGatewayWriteLink\(/.test(u) || /^pendingWriteLink,$/.test(u) || /^gatewayWriteLink = null;$/.test(u)
-      || /^pendingWriteLink\) \{ gatewayWriteLink = pendingWriteLink; gatewayWriteLink\.start\(\); \}$/.test(u) || /^gatewayWriteLink\?\.(?:kick|stop)\(\);$/.test(u)
-      || /^gatewayWriteLink = pendingWriteLink; gatewayWriteLink\.start\(\); \}$/.test(u) || /^gatewayWriteLink\.start\(\); \}$/.test(u), `unexpected server.js use: ${u}`);
+      // review I3: the readiness gate only WATCHES the link's up/down (a read-only observer, no write method)
+      || /^pendingWriteLink\) \{ gatewayWriteLink = pendingWriteLink; (?:if \(threadsGate\) gatewayWriteLink\.watch\(onGatewayChange\); )?gatewayWriteLink\.start\(\); \}$/.test(u) || /^gatewayWriteLink\?\.(?:kick|stop)\(\);$/.test(u)
+      || /^gatewayWriteLink = pendingWriteLink; (?:if \(threadsGate\) gatewayWriteLink\.watch\(onGatewayChange\); )?gatewayWriteLink\.start\(\); \}$/.test(u)
+      || /^gatewayWriteLink\.watch\(onGatewayChange\); gatewayWriteLink\.start\(\); \}$/.test(u) || /^gatewayWriteLink\.start\(\); \}$/.test(u), `unexpected server.js use: ${u}`);
   }
   assert.match(server, /writeLink: pendingWriteLink,/, "handed to createAppBridge as writeLink");
 });

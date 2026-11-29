@@ -118,13 +118,18 @@ export const SENSITIVE_CATALOG = Object.freeze({
 // "full", the 2026.11.10 default too) and write/edit outside the workspace (tools.fs.workspaceOnly unset), so the agent could switch the
 // threads protections off with its general-purpose tools: `openclaw config set tools.deny []`, `openclaw plugins disable …`, an edit of
 // openclaw.json (hot-applied) or of this file. In EVERY session (legacy, threads, channels, cron), whatever the resume state:
-//   write / edit / apply_patch into the config, the state dir (outside the agent workspace), <workspace>/.openclaw (workspace plugins),
-//   ~/.openclaw or the wrapper app (its src/plugins and agent-admin-tools.js) -> BLOCKED. A path the guard cannot read -> BLOCKED.
+//   write / edit / apply_patch whose target, resolved exactly as OpenClaw's own file tools resolve it (a leading "@", "file://",
+//   "~", the param repairs; review B1, see pathCandidates) and with symlinks resolved, is the config, the state dir (outside the agent
+//   workspace), <workspace>/.openclaw (workspace plugins), ~/.openclaw or the wrapper app (its src/plugins and agent-admin-tools.js)
+//   -> BLOCKED. Every path key OpenClaw knows is a target (review M2). An apply_patch is parsed exactly as OpenClaw parses it (headers
+//   trimmed, review I1); a patch it cannot parse, or a stray "***" line, -> BLOCKED. A target the guard cannot read -> BLOCKED.
 //   exec / process / terminal whose arguments, and write / edit / apply_patch whose content, name the OpenClaw admin CLI or the
-//   protection files -> owner approval in an owner turn (trigger "user", the only one that can ask), BLOCKED in any other run.
+//   protection files -> owner approval in an owner turn (trigger "user", the only one that can ask), BLOCKED in any other run. A
+//   target's path string counts as content unless it resolves into the workspace (outside <workspace>/.openclaw).
 // This is a speed bump, not a sandbox: a command that hides what it does (base64, a script fetched from elsewhere, an interpreter
 // that builds the path) is not recognised. The detection behind it is the wrapper's readiness gate (src/threads-protection.js), which
-// re-verifies the live gateway and these files every 5 minutes and closes the thread routes on drift.
+// re-verifies these protections (what each pass reads is listed there) every 5 minutes and on gateway changes, and closes the thread
+// routes on drift.
 const lcPath = (p) => path.resolve(p);
 /** The protected roots and the agent workspace, from the gateway's own environment (the wrapper sets both dirs). */
 export function protectedRoots(env = process.env, home = os.homedir()) {
@@ -147,28 +152,89 @@ function realish(p) {
   }
   return p;
 }
-/** Is this target path protected? Relative paths are the agent's (workspace-relative); "~" is the home dir. */
-export function isProtectedPath(target, roots = protectedRoots()) {
-  if (typeof target !== "string" || !target.trim() || target.includes("\0")) return true;
-  const t = target.trim();
-  const home = path.dirname(roots.homeState);
-  const abs = path.resolve(roots.workspace, t === "~" ? home : t.startsWith("~/") ? path.join(home, t.slice(2)) : t);
-  for (const p of new Set([abs, realish(abs)])) {
-    if (inside(p, path.join(roots.workspace, ".openclaw"))) return true;
-    if (inside(p, roots.workspace)) continue;
-    if (p === roots.config || inside(p, roots.stateDir) || inside(p, roots.homeState) || inside(p, roots.appRoot)) return true;
+// ---- Review B1: OpenClaw 2026.11.10's OWN path resolution for its file tools, mirrored (a target is judged where the tool writes) ----
+// write / edit / read / ls (dist/tools-*.mjs createWriteTool, createEditTool, resolveLocalReadPath; core-coding-tools-*.mjs
+//   createLsTool): resolveLocalPathToCwd (dist/path-utils-*.mjs) = normalizeLocalWindowsDrivePath (win32 only) ->
+//   preserveAtPrefixedRelativePath (path-policy-*.mjs: an "@x" whose "./@x" exists stays the literal "./@x") -> resolveToCwd ->
+//   expandPath: normalizeFileReferencePrefix (sandbox-paths-*.mjs: ONE leading "@" dropped, "@@x" -> "./@x"), then a "file://" URL
+//   -> fileURLToPath (the string itself when that throws), else expandOsHomePrefix ("~", "~/…" -> the OS home); a relative result
+//   is resolved against the tool's cwd (the workspace). With custom operations the tools call resolveToCwd directly.
+// Before the tool runs, its param wrapper (agent-tools.params-*.mjs normalizeFileToolPathParam) strips a malformed "</arg_value>>"
+//   suffix and repairs a hallucinated office extension (".docodex" -> ".docx").
+// apply_patch (core-coding-tools-*.mjs resolvePatchFilePath / resolveLexicalPatchPath): preserveAtPrefixedRelativePath ->
+//   resolvePathFromInput = resolveSandboxInputPath: normalizeFileReferencePrefix, "~"/"~/" -> os.homedir(), NO file:// conversion.
+// Every form any of these can produce is a candidate (the "@" existence test is racy, so both forms count).
+const XML_ARG_SUFFIX_RE = /<\/arg_value>>+$/;
+const OFFICE_EXT_RE = /\.(doc|ppt|xls)(?:odex|codex|xodex|xcodex)$/i;
+const OFFICE_EXT = { doc: ".docx", ppt: ".pptx", xls: ".xlsx" };
+const dropAt = (e) => { const t = e.startsWith("@") ? e.slice(1) : e; return t.startsWith("@") ? `./${t}` : t; };
+const homeOf = (e, home) => (e === "~" || e.startsWith("~/") ? `${home}${e.slice(1)}` : e);
+/** Every absolute path OpenClaw's file tools may resolve `raw` to from `cwd` (lexical; the caller adds the real paths). */
+export function pathCandidates(raw, cwd, home) {
+  const out = new Set();
+  const a = raw.includes("</arg_value>") ? raw.replace(XML_ARG_SUFFIX_RE, "") : raw;
+  for (const v of new Set([raw, a, a.replace(OFFICE_EXT_RE, (m, f) => OFFICE_EXT[f.toLowerCase()] ?? m)])) {
+    for (const form of v.startsWith("@") ? [v, `./${v}`] : [v]) {
+      const t = dropAt(form);
+      let x = homeOf(t, home);
+      if (t.startsWith("file://")) { try { x = fileURLToPath(t); } catch { x = t; } }
+      out.add(path.resolve(cwd, x));
+      out.add(path.resolve(cwd, homeOf(t, home))); // apply_patch's resolver: no file:// conversion
+    }
   }
-  return false;
+  return [...out];
 }
+/** The lexical and the real (symlinks resolved) form of every root. */
+const rootForms = (roots) => [roots, Object.fromEntries(Object.entries(roots).map(([k, v]) => [k, typeof v === "string" ? realish(v) : v]))];
+/** "protected" | "workspace" (every form inside the workspace, outside <workspace>/.openclaw) | "other", for one absolute path. */
+function classify(abs, roots) {
+  const R = rootForms(roots);
+  let allWs = true;
+  for (const p of new Set([abs, realish(abs)])) {
+    if (R.some((r) => inside(p, path.join(r.workspace, ".openclaw")))) return "protected";
+    if (R.some((r) => inside(p, r.workspace))) continue;
+    allWs = false;
+    if (R.some((r) => p === r.config || inside(p, r.stateDir) || inside(p, r.homeState) || inside(p, r.appRoot))) return "protected";
+  }
+  return allWs ? "workspace" : "other";
+}
+/** The verdict for one raw target: "protected" if ANY candidate is, "workspace" if EVERY candidate is in the workspace, else "other". */
+export function targetClass(target, roots = protectedRoots(), cwds = []) {
+  if (typeof target !== "string" || !target.trim() || target.includes("\0")) return "protected";
+  const home = path.dirname(roots.homeState);
+  // relative targets: against the workspace (the tool's cwd) and against any cwd/workdir the call names (more candidates = stricter)
+  const bases = [roots.workspace, ...cwds.filter((c) => typeof c === "string" && c.trim() && !c.includes("\0"))
+    .flatMap((c) => pathCandidates(c.trim(), roots.workspace, home))];
+  let verdict = "workspace";
+  for (const base of new Set(bases)) {
+    // OpenClaw does not trim a path; the trimmed form is a candidate as well (stricter)
+    for (const c of new Set([target, target.trim()].flatMap((t) => pathCandidates(t, base, home)))) {
+      const k = classify(c, roots);
+      if (k === "protected") return "protected";
+      if (k === "other") verdict = "other";
+    }
+  }
+  return verdict;
+}
+/** Is this target path protected? (see targetClass; an unreadable target is protected) */
+export const isProtectedPath = (target, roots = protectedRoots(), cwds = []) => targetClass(target, roots, cwds) === "protected";
 export const FILE_TOOL_RE = /^(?:write|edit|apply_patch)$/;
 export const EXEC_TOOL_RE = /^(?:exec|process|terminal)$/;
 /** The OpenClaw admin CLI, the gateway config RPCs, and the protection files, named anywhere in a command or a file's content. */
+// M4: `openclaw plugins list|inspect|info` and `openclaw skills list|info` are read-only (dist plugins-cli: list --json/--enabled/
+// --verbose, inspect|info [id] --all/--runtime/--json; skills-cli: list --json/--eligible/--verbose/--agent, info <name> --json/--agent)
+// and are not matched as such; anything else on the line is still scanned (a plugin id like basht-resume-guard still matches).
+const RO_END = String.raw`(?![-\w.])`;
 export const TAMPER_RE = new RegExp([
-  String.raw`\bopenclaw(?:\.mjs)?["']?\s+(?:[-\w=]+\s+)*?(?:config|configure|plugins?|gateway|doctor|update|uninstall|reset|onboard|setup|approvals|exec-policy|hooks|daemon|service|skills)\b`,
+  String.raw`\bopenclaw(?:\.mjs)?["']?\s+(?:[-\w=]+\s+)*?(?:config|configure|plugin|gateway|doctor|update|uninstall|reset|onboard|setup|approvals|exec-policy|hooks|daemon|service|plugins\b(?!\s+(?:list|inspect|info)${RO_END})|skills\b(?!\s+(?:list|info)${RO_END}))\b`,
   String.raw`\b(?:config\.(?:set|patch|apply|unset)|plugins\.(?:enable|disable|install|uninstall|reload))\b`,
   String.raw`openclaw\.json|\.openclaw[\/]|OPENCLAW_(?:STATE_DIR|CONFIG_PATH|GATEWAY_TOKEN)`,
   String.raw`basht-resume-guard|basht-thread-tools|basht-agent-admin-tools|agent-admin-tools|daftra-read-allowlist|tools\.deny|plugins\.entries|plugins\.load`,
 ].join("|"), "i");
+// M4, NOT done (it would weaken the protection): leaving a `git commit -m` message or a grep/rg pattern out of the scan. Under exec
+// "full" (as the service user, root in the container) an innocuous earlier step can make such an argument run: a generic stand-in
+// for grep earlier on PATH (`sh -c "$1"`), or a later `git log -1 --format=%B | sh` replaying a commit message. Such a command
+// stays asked in an owner turn (docs/BASHT_THREADS_RELEASE.md, "What remains possible").
 const MAX_SCAN = 200_000;
 /** All strings in a tool call's params (bounded), for TAMPER_RE. */
 function stringsOf(v, out = [], depth = 0) {
@@ -178,25 +244,130 @@ function stringsOf(v, out = [], depth = 0) {
   else if (v && typeof v === "object") for (const k of Object.keys(v)) stringsOf(v[k], out, depth + 1);
   return out;
 }
-/** The file paths a write/edit/apply_patch call targets, or null when they cannot be read. */
+// ---- Review I1: OpenClaw 2026.11.10's apply_patch parser, mirrored line for line (core-coding-tools-*.mjs, src/agents/
+// apply-patch-parse.ts: parsePatchText, checkPatchBoundaries, parseOneHunk, parseUpdateFileChunk). Headers are TRIMMED there, so a
+// header with leading blanks is a real hunk. It returns every target and the lines it read as headers, or throws where OpenClaw
+// throws (OpenClaw then writes nothing; the guard blocks).
+const PM = Object.freeze({ begin: "*** Begin Patch", end: "*** End Patch", add: "*** Add File: ", del: "*** Delete File: ", upd: "*** Update File: ",
+  move: "*** Move to: ", eof: "*** End of File", ctx: "@@ ", ctxEmpty: "@@" });
+const patchError = (m) => Object.assign(new Error(m), { patch: true });
+function parseChunk(e, first) {
+  let i = 0;
+  const a = e[0];
+  if (a === PM.ctxEmpty || a?.startsWith(PM.ctx)) i = 1;
+  else if (!first) throw patchError("update hunk without @@");
+  if (i >= e.length || e[i] === PM.eof) throw patchError("empty update hunk");
+  let s = 0;
+  for (const l of e.slice(i)) {
+    if (l === PM.eof) { s += 1; break; }
+    const c = l[0];
+    if (!c || c === " " || c === "+" || c === "-") { s += 1; continue; }
+    if (s === 0) throw patchError("unexpected line in update hunk");
+    break;
+  }
+  return { consumed: s + i };
+}
+/** {targets:[{kind, path, line}], lines, understood:Set<line index>} for one patch text; throws {patch:true} where OpenClaw does. */
+export function parsePatch(text) {
+  const t = String(text).trim();
+  if (!t) throw patchError("empty patch");
+  const all = t.split(/\r?\n/);
+  let off = 0, r = all;
+  if (all.length >= 4 && all.at(-1) && ["<<EOF", "<<'EOF'", '<<"EOF"'].includes(all[0]) && all.at(-1).endsWith("EOF")) { r = all.slice(1, -1); off = 1; }
+  if (r[0]?.trim() !== PM.begin) throw patchError("no *** Begin Patch");
+  if (r.at(-1)?.trim() !== PM.end) throw patchError("no *** End Patch");
+  const understood = new Set([off, off + r.length - 1]);
+  const n = r.slice(1, -1), base = off + 1;
+  const targets = [];
+  for (let i = 0; i < n.length;) {
+    const e = n.slice(i);
+    const h = e[0].trim();
+    understood.add(base + i);
+    if (h.startsWith(PM.add)) {
+      targets.push({ kind: "add", path: h.slice(PM.add.length), line: base + i });
+      let c = 1; for (const l of e.slice(1)) { if (l.startsWith("+")) c += 1; else break; }
+      i += c; continue;
+    }
+    if (h.startsWith(PM.del)) { targets.push({ kind: "delete", path: h.slice(PM.del.length), line: base + i }); i += 1; continue; }
+    if (h.startsWith(PM.upd)) {
+      targets.push({ kind: "update", path: h.slice(PM.upd.length), line: base + i });
+      let k = 1;
+      const o = e[k]?.trim();
+      if (o?.startsWith(PM.move)) { targets.push({ kind: "move", path: o.slice(PM.move.length), line: base + i + k }); understood.add(base + i + k); k += 1; }
+      let chunks = 0;
+      while (k < e.length) {
+        const l = e[k];
+        if (l.trim() === "") { k += 1; continue; }
+        if (l.startsWith("***")) break;
+        const sub = e.slice(k);
+        const { consumed } = parseChunk(sub, chunks === 0);
+        // an EOF marker the chunk consumed is understood
+        for (let q = 0; q < consumed; q++) if (sub[q] === PM.eof) understood.add(base + i + k + q);
+        chunks += 1; k += consumed;
+      }
+      if (!chunks) throw patchError("empty update hunk");
+      i += k; continue;
+    }
+    throw patchError("not a valid hunk header");
+  }
+  return { targets, lines: all, understood };
+}
+/**
+ * Review M2: every path key OpenClaw knows for a file tool call: the tool-call repair's known argument keys (dist attempt-*.mjs
+ * TOOLCALL_REPAIR_KNOWN_ARG_KEYS: path, paths, file, file_path, filePath, filepath, from, to) and the ACP event mapper's location keys
+ * (server-*.mjs TOOL_LOCATION_PATH_KEYS). The tools themselves read `path` (Claude CLI's native `file_path` is mapped to it); any other
+ * key present is checked as well, so several keys = all of them checked. cwd / workdir are bases for relative paths.
+ */
+export const PATH_KEYS = Object.freeze(["path", "paths", "file", "file_path", "filePath", "filepath", "from", "to", "targetPath", "target_path",
+  "targetFile", "target_file", "sourcePath", "source_path", "destinationPath", "destination_path", "oldPath", "old_path", "newPath", "new_path",
+  "outputPath", "output_path", "inputPath", "input_path"]);
+export const CWD_KEYS = Object.freeze(["cwd", "workdir"]);
+const PATH_KEY_SET = new Set(PATH_KEYS);
+/** The file paths a write/edit/apply_patch call targets, or null when they cannot be read (a parse error included). */
 export function fileTargets(tool, params) {
   if (!isPlain(params)) return null;
   if (tool === "apply_patch") {
     if (typeof params.input !== "string") return null;
-    const ps = [...params.input.matchAll(/^\*\*\*\s*(?:(?:Add|Update|Delete)\s+File|Move\s+to)\s*:\s*(.+?)\s*$/gim)].map((m) => m[1]);
-    return ps.length ? ps : null;
+    let parsed;
+    try { parsed = parsePatch(params.input); } catch { return null; }
+    return parsed.targets.length ? parsed.targets.map((x) => x.path) : null;
   }
-  const p = params.path ?? params.file_path ?? params.filePath;
-  return typeof p === "string" ? [p] : null;
+  const out = [];
+  for (const k of PATH_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(params, k)) continue;
+    const v = params[k];
+    if (typeof v === "string") out.push(v);
+    else if (k === "paths" && Array.isArray(v) && v.every((x) => typeof x === "string")) out.push(...v);
+    else if (v !== undefined && v !== null) return null; // a path key the guard cannot read
+  }
+  return out.length ? out : null;
 }
-const PATH_KEYS = new Set(["path", "file_path", "filePath"]);
-const PATCH_HEADER_RE = /^\*\*\*\s*(?:(?:Add|Update|Delete)\s+File|Move\s+to)\s*:.*$/gim;
-/** A file tool call's params without its (already checked) target paths. */
-function contentOf(tool, params) {
+const cwdsOf = (params) => CWD_KEYS.map((k) => (isPlain(params) ? params[k] : undefined)).filter((v) => typeof v === "string");
+/**
+ * A file tool call's params for the content scan. A target's path string is left out ONLY when it resolves (every candidate, real
+ * path included) into the workspace outside <workspace>/.openclaw (a workspace under <state>/workspace has ".openclaw/" in every
+ * absolute path); any other target's path string stays in the scan. apply_patch: the same for each header line.
+ */
+function contentOf(tool, params, roots) {
+  const cwds = cwdsOf(params);
+  const inWs = (p) => targetClass(p, roots, cwds) === "workspace";
   const out = {};
-  for (const k of Object.keys(params)) if (!PATH_KEYS.has(k)) out[k] = params[k];
-  if (tool === "apply_patch" && typeof out.input === "string") out.input = out.input.replace(PATCH_HEADER_RE, "");
+  for (const k of Object.keys(params)) {
+    const v = params[k];
+    if (PATH_KEY_SET.has(k) && (typeof v === "string" ? inWs(v) : Array.isArray(v) && v.every((x) => typeof x === "string" && inWs(x)))) continue;
+    out[k] = v;
+  }
+  if (tool === "apply_patch" && typeof out.input === "string") {
+    const { targets, lines } = parsePatch(out.input);
+    const drop = new Set(targets.filter((x) => inWs(x.path)).map((x) => x.line));
+    out.input = lines.filter((_, i) => !drop.has(i)).join("\n");
+  }
   return out;
+}
+/** Review I1: a line that, trimmed, starts with "***" and that the parser did not read as a marker, a header or an EOF marker. */
+function strayHeader(input) {
+  const { lines, understood } = parsePatch(input);
+  return lines.some((l, i) => !understood.has(i) && l.trim().startsWith("***"));
 }
 /**
  * The tamper decision for one call: null (not a tamper attempt), {block: reason} or {ask: reason}. Never throws (a failure = block).
@@ -207,13 +378,19 @@ export function tamperCheck(toolName, params, roots = protectedRoots()) {
     const n = baseToolName(toolName);
     if (FILE_TOOL_RE.test(n)) {
       const targets = fileTargets(n, params);
-      if (!targets) return { block: "the guard could not read the target path of this file tool call" };
-      if (targets.some((t) => isProtectedPath(t, roots))) return { block: "the target is OpenClaw's config, state, plugin or the BASHT app files (protected)" };
-      // Codex P2: the target paths were just checked above; scan the CONTENT only (a workspace under <state>/workspace has
-      // ".openclaw/" in every absolute path), i.e. without the path keys and without apply_patch's file header lines
-      return stringsOf(contentOf(n, params)).some((x) => TAMPER_RE.test(x)) ? { ask: "the file content names the OpenClaw admin CLI or the protection files" } : null;
+      if (!targets) {
+        return { block: n === "apply_patch" && isPlain(params) && typeof params.input === "string"
+          ? "the guard could not parse this patch the way OpenClaw does (it must be '*** Begin Patch' … '*** End Patch' with valid hunks)"
+          : "the guard could not read the target path of this file tool call" };
+      }
+      if (n === "apply_patch" && strayHeader(params.input)) return { block: "the patch has a '***' line that is not a hunk header OpenClaw reads (a header in disguise)" };
+      const cwds = cwdsOf(params);
+      if (targets.some((t) => isProtectedPath(t, roots, cwds))) return { block: "the target is OpenClaw's config, state, plugin or the BASHT app files (protected)" };
+      return stringsOf(contentOf(n, params, roots)).some((x) => TAMPER_RE.test(x)) ? { ask: "the file content names the OpenClaw admin CLI or the protection files" } : null;
     }
-    if (EXEC_TOOL_RE.test(n)) return stringsOf(params).some((x) => TAMPER_RE.test(x)) ? { ask: "the command names the OpenClaw admin CLI, its config or the protection files" } : null;
+    if (EXEC_TOOL_RE.test(n)) {
+      return stringsOf(params).some((x) => TAMPER_RE.test(x)) ? { ask: "the command names the OpenClaw admin CLI, its config or the protection files" } : null;
+    }
     return null;
   } catch { return { block: "the guard could not inspect this call" }; }
 }

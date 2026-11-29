@@ -60,7 +60,8 @@ export function parseConfigGet(code, output) {
   return { state: "error", why: `config get exit ${code}` };
 }
 
-const readDeny = async (run) => { const g = await run(["config", "get", DENY_PATH, "--json"]); return parseConfigGet(g?.code, g?.output); };
+/** tools.deny as the CLI reads the config FILE now (also the threads readiness gate's file check, review M1). */
+export const readDeny = async (run) => { const g = await run(["config", "get", DENY_PATH, "--json"]); return parseConfigGet(g?.code, g?.output); };
 const listOf = (cur) => (cur.state === "unset" ? [] : cur.value);
 const isStringList = (v) => Array.isArray(v) && v.every((x) => typeof x === "string");
 
@@ -149,9 +150,22 @@ export async function applyAgentAdminTools(run, env = process.env, log = console
       // the snapshot of the FIRST activation is kept; a later deny only adds what it adds itself
       // a corrupt record is left untouched (allow will then remove nothing): the protection is still applied
       const st = readState(stateDir);
+      // review M6: the record of what this write WILL add goes first (then the write, then the exact record below), so a crash between
+      // the config write and the record can no longer leave additions that `allow` does not know about. A failed write restores it.
+      const recordFor = (added) => (st.error === "no_state" ? { prior: before.state === "unset" ? null : [...before.value], added }
+        : { prior: st.prior, added: [...new Set([...st.added, ...added.filter((t) => !(st.prior ?? []).map(lc).includes(t))])] });
+      let preRecorded = false;
+      if (plan.write && (!st.error || st.error === "no_state")) {
+        try { writeState(stateDir, { ...recordFor([...plan.missing]), at: new Date().toISOString() }); preRecorded = true; } catch { /* reported below */ }
+      }
       if (plan.write) {
         const r = await run(["config", "set", DENY_PATH, JSON.stringify(plan.value), "--strict-json"]);
-        if (r?.code !== 0) { log.warn?.("agent-admin-tools", `deny: config set failed (exit=${r?.code})`); return { mode, changed: false, error: `config set exit ${r?.code}` }; }
+        if (r?.code !== 0) {
+          if (preRecorded) {
+            try { if (st.error === "no_state") fs.rmSync(path.join(stateDir, STATE_FILE), { force: true }); else writeState(stateDir, { prior: st.prior, added: st.added, at: st.at }); } catch { /* the planned record stays: allow finds those entries alreadyGone */ }
+          }
+          log.warn?.("agent-admin-tools", `deny: config set failed (exit=${r?.code})`); return { mode, changed: false, error: `config set exit ${r?.code}` };
+        }
       }
       const after = await readDeny(run);
       const denied = adminToolsDenied(after);
@@ -166,8 +180,7 @@ export async function applyAgentAdminTools(run, env = process.env, log = console
         const readable = after.state === "value" && isStringList(after.value);
         const nowLower = readable ? after.value.map(lc) : null;
         const addedNow = nowLower ? plan.missing.filter((t) => nowLower.includes(t)) : [...plan.missing];
-        const rec = st.error === "no_state" ? { prior: before.state === "unset" ? null : [...before.value], added: addedNow }
-          : { prior: st.prior, added: [...new Set([...st.added, ...addedNow.filter((t) => !(st.prior ?? []).map(lc).includes(t))])] };
+        const rec = recordFor(addedNow);
         try { writeState(stateDir, { ...rec, at: new Date().toISOString() }); } catch (e) {
           log.warn?.("agent-admin-tools", `deny: applied but the rollback record could not be written (${e?.code ?? e}); allow will remove nothing`);
           return { mode, changed: true, denied, error: "state_write_failed" };

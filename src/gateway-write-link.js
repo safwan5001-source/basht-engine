@@ -164,6 +164,8 @@ export function createGatewayWriteLink({ url, token, log, WebSocketImpl = global
   let limits = { ...DEFAULT_LIMITS };
   const inflight = new Map(); // id -> { resolve, reject, t } : ONLY frames that were written
   const listeners = new Set();
+  const watchers = new Set(); // review I3: "up" / "down" for the threads readiness gate
+  const tell = (what) => { for (const fn of watchers) { try { fn(what); } catch { /* ignore */ } } };
 
   const setState = (s, err) => {
     if (state === s) return;
@@ -182,7 +184,9 @@ export function createGatewayWriteLink({ url, token, log, WebSocketImpl = global
     ws = null;
     loseInflight();
     if (stopped) { setState("off"); return; }
+    const wasUp = state === "up";
     setState("down", reason ?? "closed");
+    if (wasUp) tell("down");
     clearTimer(retryTimer);
     const base = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)]; attempt += 1;
     retryTimer = setTimer(connect, Math.round(base * (0.8 + random() * 0.4)));
@@ -251,6 +255,7 @@ export function createGatewayWriteLink({ url, token, log, WebSocketImpl = global
           attempt = 0; lastError = null;
           setState("up");
           armWatchdog();
+          tell("up");
         }).catch((err) => { why = str(err?.code, 60) ?? "connect_refused"; try { sock.close(); } catch { /* ignore */ } });
         return;
       }
@@ -288,6 +293,8 @@ export function createGatewayWriteLink({ url, token, log, WebSocketImpl = global
     isUp: () => state === "up",
     status: () => ({ state, since, lastError: state === "up" ? null : lastError }),
     limits: () => ({ ...limits }),
+    /** review I3: fn("up" | "down") on each (re)connect and drop. Returns an unsubscribe. */
+    watch(fn) { if (typeof fn === "function") watchers.add(fn); return () => watchers.delete(fn); },
     /** Gateway events seen on this connection (every operator link receives every session's chat events, lab L3). */
     onEvent(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /**

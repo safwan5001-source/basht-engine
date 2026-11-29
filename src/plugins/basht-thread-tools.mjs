@@ -22,7 +22,10 @@
 //       conversations_turn. Off, a thread can still send a channel message exactly as the legacy session can.
 // Anything this hook cannot inspect in a thread session is refused (fail closed).
 export const PLUGIN_ID = "basht-thread-tools";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const THREAD_KEY_RE = /^agent:main:app:owner:[0-9a-f]{32}$/;
 export const POLICY = Object.freeze({ denySessionWrites: true, crossSessionReads: "deny", denyChannelSends: false });
@@ -48,26 +51,175 @@ const WORKSPACE = (() => {
 const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // "<workspace>/" not followed by ".openclaw" and with no ".." segment before the next blank or quote
 const WS_PREFIX_RE = WORKSPACE ? new RegExp(`${reEsc(WORKSPACE)}/(?!\\.openclaw(?:[/\\s"'\`]|$))(?!\\.\\.(?:[/\\s"'\`]|$))(?![^\\s"'\`]*/\\.\\.(?:[/\\s"'\`]|$))`, "g") : null;
-const inWorkspace = (abs) => WORKSPACE && (abs === WORKSPACE || abs.startsWith(`${WORKSPACE}/`)) && !/^\.openclaw(?:\/|$)/.test(abs.slice(WORKSPACE.length + 1));
 const SESSION_STORE_RE = /openclaw-agent\.sqlite|(?:^|\/)agents\/[^/]+\/(?:agent|sessions)(?:\/|$)|\.jsonl\.zst$/;
-/** A path argument: resolved against the workspace (relative paths are the agent's), then judged. */
-function pathTouchesEngineState(v) {
-  if (typeof v !== "string") return false;
-  const t = v.replace(/\\/g, "/");
-  if (WORKSPACE && !t.includes("\0") && !t.startsWith("~")) {
-    const abs = path.posix.resolve(WORKSPACE, t);
-    // inside the workspace: judge what is left below it (a session store's shape, a nested ".openclaw", a "C:\\…" path all stay denied)
-    if (inWorkspace(abs)) return touchesEngineState(abs.slice(WORKSPACE.length + 1));
-    return touchesEngineState(abs) || touchesEngineState(t);
-  }
-  return touchesEngineState(t);
-}
 /** Does a file-tool path (or an apply_patch body) point into the engine state dir or at a session store? Lexical, fail closed. */
 function touchesEngineState(v) {
   if (typeof v !== "string") return false;
   const t = (WS_PREFIX_RE ? v.replace(/\\/g, "/").replace(WS_PREFIX_RE, "WORKSPACE/") : v.replace(/\\/g, "/"));
   return STATE_DIRS.some((d) => t === d || t.includes(`${d}/`)) || /(?:^|\/)\.openclaw(?:\/|$)/.test(t)
     || SESSION_STORE_RE.test(t);
+}
+
+/** The real path of p (symlinks of the deepest existing ancestor resolved), never throws. */
+function realish(p) {
+  let cur = p; const rest = [];
+  for (let i = 0; i < 64; i++) {
+    try { return path.join(fs.realpathSync(cur), ...rest.reverse()); } catch { /* not there yet */ }
+    const up = path.dirname(cur); if (up === cur) break;
+    rest.push(path.basename(cur)); cur = up;
+  }
+  return p;
+}
+// the workspace in its lexical and real form (a symlinked /data must not make the thread's own files look like engine state)
+const WS_FORMS = WORKSPACE ? [...new Set([WORKSPACE, realish(WORKSPACE)])] : [];
+/** The path below the workspace ("" for the workspace itself), or null when abs is outside it or inside <workspace>/.openclaw. */
+const belowWorkspace = (abs) => {
+  for (const ws of WS_FORMS) {
+    if (abs !== ws && !abs.startsWith(`${ws}/`)) continue;
+    const rel = abs.slice(ws.length + 1);
+    return /^\.openclaw(?:\/|$)/.test(rel) ? null : rel;
+  }
+  return null;
+};
+// ---- Review B1/M3 (the resume guard's pathCandidates, kept identical; basht-thread-tools.test.mjs compares the two): OpenClaw
+// 2026.11.10's own path resolution for its file tools: resolveLocalPathToCwd (dist/path-utils-*.mjs: preserveAtPrefixedRelativePath,
+// then expandPath = normalizeFileReferencePrefix drops ONE leading "@", a "file://" URL -> fileURLToPath, "~"/"~/" -> the OS home),
+// the param wrapper's "</arg_value>>" / office-extension repair (agent-tools.params-*.mjs), and apply_patch's resolvePathFromInput
+// (no file:// conversion). A relative path resolves against the workspace and against any cwd/workdir the call names.
+const XML_ARG_SUFFIX_RE = /<\/arg_value>>+$/;
+const OFFICE_EXT_RE = /\.(doc|ppt|xls)(?:odex|codex|xodex|xcodex)$/i;
+const OFFICE_EXT = { doc: ".docx", ppt: ".pptx", xls: ".xlsx" };
+const dropAt = (e) => { const t = e.startsWith("@") ? e.slice(1) : e; return t.startsWith("@") ? `./${t}` : t; };
+const homeOf = (e, home) => (e === "~" || e.startsWith("~/") ? `${home}${e.slice(1)}` : e);
+export function pathCandidates(raw, cwd, home) {
+  const out = new Set();
+  const a = raw.includes("</arg_value>") ? raw.replace(XML_ARG_SUFFIX_RE, "") : raw;
+  for (const v of new Set([raw, a, a.replace(OFFICE_EXT_RE, (m, f) => OFFICE_EXT[f.toLowerCase()] ?? m)])) {
+    for (const form of v.startsWith("@") ? [v, `./${v}`] : [v]) {
+      const t = dropAt(form);
+      let x = homeOf(t, home);
+      if (t.startsWith("file://")) { try { x = fileURLToPath(t); } catch { x = t; } }
+      out.add(path.resolve(cwd, x));
+      out.add(path.resolve(cwd, homeOf(t, home))); // apply_patch's resolver: no file:// conversion
+    }
+  }
+  return [...out];
+}
+/** A path argument: every form OpenClaw may resolve it to (and its real path), judged; outside the workspace the raw string too. */
+function pathTouchesEngineState(v, cwds = []) {
+  if (typeof v !== "string") return false;
+  const t = v.replace(/\\/g, "/");
+  if (t.includes("\0")) return touchesEngineState(t); // OpenClaw refuses such a path; judged lexically
+  const home = os.homedir();
+  const base = WORKSPACE || process.cwd();
+  const bases = [base, ...cwds.filter((c) => typeof c === "string" && c && !c.includes("\0")).flatMap((c) => pathCandidates(c.replace(/\\/g, "/"), base, home))];
+  for (const b of new Set(bases)) {
+    for (const c0 of pathCandidates(t, b, home)) {
+      for (const c of new Set([c0, realish(c0)])) {
+        const rel = belowWorkspace(c);
+        // inside the workspace: judge what is left below it (a session store's shape stays denied); elsewhere: the absolute path and
+        // the raw string (e.g. "C:\…\.openclaw\…")
+        if (rel !== null ? touchesEngineState(rel) : touchesEngineState(c) || touchesEngineState(t)) return true;
+      }
+    }
+  }
+  return false;
+}
+// ---- Review I1: OpenClaw 2026.11.10's apply_patch parser, mirrored line for line (the resume guard's parsePatch, kept identical;
+// core-coding-tools-*.mjs parsePatchText / checkPatchBoundaries / parseOneHunk / parseUpdateFileChunk: header lines are TRIMMED).
+const PM = Object.freeze({ begin: "*** Begin Patch", end: "*** End Patch", add: "*** Add File: ", del: "*** Delete File: ", upd: "*** Update File: ",
+  move: "*** Move to: ", eof: "*** End of File", ctx: "@@ ", ctxEmpty: "@@" });
+const patchError = (m) => Object.assign(new Error(m), { patch: true });
+function parseChunk(e, first) {
+  let i = 0;
+  const a = e[0];
+  if (a === PM.ctxEmpty || a?.startsWith(PM.ctx)) i = 1;
+  else if (!first) throw patchError("update hunk without @@");
+  if (i >= e.length || e[i] === PM.eof) throw patchError("empty update hunk");
+  let s = 0;
+  for (const l of e.slice(i)) {
+    if (l === PM.eof) { s += 1; break; }
+    const c = l[0];
+    if (!c || c === " " || c === "+" || c === "-") { s += 1; continue; }
+    if (s === 0) throw patchError("unexpected line in update hunk");
+    break;
+  }
+  return { consumed: s + i };
+}
+export function parsePatch(text) {
+  const t = String(text).trim();
+  if (!t) throw patchError("empty patch");
+  const all = t.split(/\r?\n/);
+  let off = 0, r = all;
+  if (all.length >= 4 && all.at(-1) && ["<<EOF", "<<'EOF'", '<<"EOF"'].includes(all[0]) && all.at(-1).endsWith("EOF")) { r = all.slice(1, -1); off = 1; }
+  if (r[0]?.trim() !== PM.begin) throw patchError("no *** Begin Patch");
+  if (r.at(-1)?.trim() !== PM.end) throw patchError("no *** End Patch");
+  const understood = new Set([off, off + r.length - 1]);
+  const n = r.slice(1, -1), base = off + 1;
+  const targets = [];
+  for (let i = 0; i < n.length;) {
+    const e = n.slice(i);
+    const h = e[0].trim();
+    understood.add(base + i);
+    if (h.startsWith(PM.add)) {
+      targets.push({ kind: "add", path: h.slice(PM.add.length), line: base + i });
+      let c = 1; for (const l of e.slice(1)) { if (l.startsWith("+")) c += 1; else break; }
+      i += c; continue;
+    }
+    if (h.startsWith(PM.del)) { targets.push({ kind: "delete", path: h.slice(PM.del.length), line: base + i }); i += 1; continue; }
+    if (h.startsWith(PM.upd)) {
+      targets.push({ kind: "update", path: h.slice(PM.upd.length), line: base + i });
+      let k = 1;
+      const o = e[k]?.trim();
+      if (o?.startsWith(PM.move)) { targets.push({ kind: "move", path: o.slice(PM.move.length), line: base + i + k }); understood.add(base + i + k); k += 1; }
+      let chunks = 0;
+      while (k < e.length) {
+        const l = e[k];
+        if (l.trim() === "") { k += 1; continue; }
+        if (l.startsWith("***")) break;
+        const sub = e.slice(k);
+        const { consumed } = parseChunk(sub, chunks === 0);
+        for (let q = 0; q < consumed; q++) if (sub[q] === PM.eof) understood.add(base + i + k + q);
+        chunks += 1; k += consumed;
+      }
+      if (!chunks) throw patchError("empty update hunk");
+      i += k; continue;
+    }
+    throw patchError("not a valid hunk header");
+  }
+  return { targets, lines: all, understood };
+}
+/** Review M2: every path key OpenClaw knows (the resume guard's PATH_KEYS); cwd / workdir are checked and are bases for relative paths. */
+export const PATH_KEYS = Object.freeze(["path", "paths", "file", "file_path", "filePath", "filepath", "from", "to", "targetPath", "target_path",
+  "targetFile", "target_file", "sourcePath", "source_path", "destinationPath", "destination_path", "oldPath", "old_path", "newPath", "new_path",
+  "outputPath", "output_path", "inputPath", "input_path"]);
+const CWD_KEYS = ["cwd", "workdir"];
+/** The file-tool decision for engine state: null (fine) or a reason. Unreadable path keys and unparseable patches: refused. */
+function fileToolEngineState(n, p) {
+  const cwds = CWD_KEYS.map((k) => own(p, k));
+  if (cwds.some((c) => c !== undefined && c !== null && typeof c !== "string")) return "unreadable";
+  const paths = [];
+  for (const k of PATH_KEYS) {
+    const v = own(p, k);
+    if (v === undefined || v === null) continue;
+    if (typeof v === "string") paths.push(v);
+    else if (k === "paths" && Array.isArray(v) && v.every((x) => typeof x === "string")) paths.push(...v);
+    else return "unreadable";
+  }
+  const strs = cwds.filter((c) => typeof c === "string");
+  if (paths.some((v) => pathTouchesEngineState(v, strs)) || strs.some((c) => pathTouchesEngineState(c))) return "state";
+  for (const k of ["patch", "input"]) {
+    const body = own(p, k);
+    if (body === undefined || body === null) continue;
+    if (typeof body !== "string") return "unreadable";
+    if (touchesEngineState(body)) return "state";
+    if (n !== "apply_patch") continue;
+    let parsed;
+    try { parsed = parsePatch(body); } catch { return "unreadable"; }
+    if (parsed.lines.some((l, i) => !parsed.understood.has(i) && l.trim().startsWith("***"))) return "unreadable";
+    if (parsed.targets.some((x) => pathTouchesEngineState(x.path, strs))) return "state";
+  }
+  return null;
 }
 
 // Claude CLI bridges tools as OpenClaw names; a server prefix or the CLI's mcp__openclaw__ form is stripped, lowercased.
@@ -141,9 +293,9 @@ export function decide(policy, toolName, params, ctx) {
     return corpus === undefined || (typeof corpus === "string" && MEMORY_LOCAL_CORPORA.has(corpus)) ? null : read("searching session transcripts");
   }
   if (FILE_TOOLS.has(n)) {
-    for (const k of ["path", "file_path", "cwd"]) if (pathTouchesEngineState(own(p, k))) return read("engine state files (other conversations' transcripts)");
-    for (const k of ["patch", "input"]) if (touchesEngineState(own(p, k))) return read("engine state files (other conversations' transcripts)");
-    return null;
+    const r = fileToolEngineState(n, p);
+    if (r === "unreadable") return { d: "deny", why: "a file tool call this policy cannot read (path or patch)" };
+    return r ? read("engine state files (other conversations' transcripts)") : null;
   }
   if (n === "sessions_search") return isCurrent(own(p, "sessionKey"), key, false) ? null : read("searching other conversations");
   if (n === "sessions_list") return read("listing other conversations");

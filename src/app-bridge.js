@@ -318,7 +318,8 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   // B4: independent conversations. OFF unless BASHT_THREADS=on: then nothing below behaves differently from before batch 4.
   const threads = threadsEnabled(env);
   // Owner review #3 (item 1): with the flag on, the thread capability ids and /threads/* exist ONLY while the readiness gate
-  // (src/threads-protection.js) has verified every protection on the running gateway. No gate = closed. Legacy routes never look at it.
+  // (src/threads-protection.js, which lists what a pass reads) has verified every protection. No gate = closed. Legacy routes never
+  // look at it; /events and /approvals follow the flag, not the gate (docs/BASHT_THREADS_RELEASE.md, "Readiness gate").
   const safe = (fn, dflt) => { try { return fn() ?? dflt; } catch { return dflt; } };
   const [NO_GATE, VERIFY_FAILED] = ["no_gate", "verify_failed"]; // the gate's reason codes (not voice-contract reasons)
   const threadsOpen = () => threads && safe(() => threadsGate?.isOpen?.() === true, false);

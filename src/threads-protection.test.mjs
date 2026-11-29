@@ -18,11 +18,14 @@ function world() {
     runtime: {
       [GUARD_ID]: { plugin: { id: GUARD_ID, enabled: true, status: "loaded", activated: true, source: EXP.guardSource,
         description: `Fresh owner approval … (D-B4-9). allowlist=${EXP.stamp}` },
-      typedHooks: [{ name: "before_agent_run", priority: GUARD_PRIORITY }, { name: "before_tool_call", priority: GUARD_PRIORITY }] },
+      typedHooks: [{ name: "before_agent_run", priority: GUARD_PRIORITY }, { name: "before_tool_call", priority: GUARD_PRIORITY }],
+      inspectionScope: "cli", gatewayRuntime: { state: "active" } },
       [THREAD_TOOLS_ID]: { plugin: { id: THREAD_TOOLS_ID, enabled: true, status: "loaded", activated: true, source: EXP.threadToolsSource, description: "Narrows…" },
-        typedHooks: [{ name: "before_tool_call" }] },
+        typedHooks: [{ name: "before_tool_call" }], inspectionScope: "cli", gatewayRuntime: { state: "active" } },
     },
-    throws: new Set(), // "config.get" | "inspect:<id>" | "runtime:<id>"
+    // `openclaw config get tools.deny --json` (the file, review M1): undefined = unset (exit 1 + the unset message)
+    fileDeny: [...deny],
+    throws: new Set(), // "config.get" | "inspect:<id>" | "runtime:<id>" | "config-file"
     calls: [],
   };
 }
@@ -38,6 +41,13 @@ function deps(w) {
     },
     runCli: async (args) => {
       w.calls.push(args.join(" "));
+      if (args[0] === "config") {
+        assert.deepEqual(args, ["config", "get", "tools.deny", "--json"], "the only config read: tools.deny from the file");
+        if (w.throws.has("config-file")) throw new Error("spawn failed");
+        if (w.fileDeny === "garbage") return { code: 1, output: "Gateway token missing\n" };
+        return w.fileDeny === undefined ? { code: 1, output: "Config path is valid but unset: tools.deny. Run …\n" }
+          : { code: 0, output: `[warn] x\n${JSON.stringify(w.fileDeny, null, 2)}\n` };
+      }
       assert.deepEqual([args[0], args[1], args[3], args[4]], ["plugins", "inspect", "--runtime", "--json"]);
       if (w.throws.has(`runtime:${args[2]}`)) throw new Error("spawn failed");
       const r = w.runtime[args[2]];
@@ -67,6 +77,11 @@ const BREAKS = [
   ["tools_deny", "config_file_unreadable", (w) => { delete w.config.resolved; }],
   ["tools_deny", "config_unreadable", (w) => { delete w.config.runtimeConfig; }],
   ["tools_deny", "config_read_failed", (w) => { w.throws.add("config.get"); }],
+  // review M1: the config FILE read by the CLI (config.get's file view may be cached)
+  ["tools_deny", "deny_missing_file", (w) => { w.fileDeny = ["gateway", "openclaw"]; }],
+  ["tools_deny", "deny_missing_file", (w) => { w.fileDeny = undefined; }],
+  ["tools_deny", "config_file_unreadable", (w) => { w.fileDeny = "garbage"; }],
+  ["tools_deny", "config_file_read_failed", (w) => { w.throws.add("config-file"); }],
   ["resume_guard", "guard_live_read_failed", (w) => { w.throws.add(`inspect:${GUARD_ID}`); }],
   ["resume_guard", "guard_live_unreadable", (w) => { delete w.live[GUARD_ID]; }],
   ["resume_guard", "guard_disabled", (w) => { w.live[GUARD_ID].plugin.enabled = false; }],
@@ -89,12 +104,22 @@ const BREAKS = [
   ["thread_tools", "thread_tools_not_loaded", (w) => { w.runtime[THREAD_TOOLS_ID].plugin.status = "disabled"; }],
   ["thread_tools", "thread_tools_hook_missing", (w) => { w.runtime[THREAD_TOOLS_ID].typedHooks = []; }],
   ["thread_tools", "thread_tools_source_mismatch", (w) => { w.runtime[THREAD_TOOLS_ID].plugin.source = "/nonexistent/basht-thread-tools.mjs"; }],
+  // review I2: the RUNNING gateway's registry (gatewayRuntime from plugins.list), not only the CLI process's load
+  ["resume_guard", "guard_gateway_unavailable", (w) => { w.runtime[GUARD_ID].gatewayRuntime = null; }],
+  ["resume_guard", "guard_gateway_unavailable", (w) => { delete w.runtime[GUARD_ID].gatewayRuntime; }],
+  ["resume_guard", "guard_gateway_inactive", (w) => { w.runtime[GUARD_ID].gatewayRuntime = { state: "unloaded" }; }],
+  ["resume_guard", "guard_gateway_inactive", (w) => { w.runtime[GUARD_ID].gatewayRuntime = { state: "service-failed", error: "x" }; }],
+  ["thread_tools", "thread_tools_gateway_inactive", (w) => { w.runtime[THREAD_TOOLS_ID].gatewayRuntime = { state: "disabled" }; }],
+  ["thread_tools", "thread_tools_gateway_unavailable", (w) => { w.runtime[THREAD_TOOLS_ID].gatewayRuntime = "active"; }],
 ];
+// review I4: without the admin-tools deny nothing else is read (closed anyway): the other checks say "not_checked", no CLI ran
+const NOT_CHECKED = Object.fromEntries(CHECK_IDS.map((id) => [id, "not_checked"]));
 for (const [id, reason, mutate] of BREAKS) {
   test(`one failure alone: ${id} -> ${reason}; the gate stays closed, the other checks ok`, async () => {
     const w = world(); mutate(w);
     const checks = await verifyProtection(deps(w));
-    assert.deepEqual(verdict(checks), { ...ALL_OK, [id]: reason });
+    if (id === "admin_tools_mode") { assert.deepEqual(verdict(checks), { ...NOT_CHECKED, [id]: reason }); assert.deepEqual(w.calls, [], "no read at all"); }
+    else assert.deepEqual(verdict(checks), { ...ALL_OK, [id]: reason });
     const g = createThreadsProtection({ enabled: true, ...deps(w), setTimer: () => null, clearTimer: () => {} });
     await g.kick();
     assert.equal(g.isOpen(), false);
@@ -210,17 +235,26 @@ test("/status view: ids and reason codes only (no config value, no token, no pat
   for (const c of g.status().checks) assert.match(String(c.reason ?? "ok"), /^[a-z_:]{1,64}$/);
 });
 
-test("wiring (server.js): gate created only with the flag on, passed to the bridge, verified after every gateway start, closed on exit/restart", async () => {
+test("wiring (server.js): gate created only with the flag on AND the bridge, passed to the bridge, verified after every gateway start, closed on exit/restart", async () => {
   const src = (await import("node:fs")).readFileSync(new URL("./server.js", import.meta.url), "utf8");
-  assert.match(src, /const threadsGate = BASHT_THREADS_ON && [^\n]*\? createThreadsProtection\(\{/);
+  // review I4: the bridge's own token test (MIN_TOKEN_LENGTH), and the gate dropped when the bridge was not created
+  assert.match(src, /import \{ MIN_TOKEN_LENGTH as APP_MIN_TOKEN_LENGTH, createAppBridge/);
+  assert.match(src, /const appTokenOk = String\(process\.env\.BASHT_APP_TOKEN \?\? ""\)\.trim\(\)\.length >= APP_MIN_TOKEN_LENGTH;/);
+  assert.match(src, /const threadsGateCandidate = BASHT_THREADS_ON && appTokenOk \? createThreadsProtection\(\{/);
+  assert.match(src, /const threadsGate = appBridge \? threadsGateCandidate : null;/);
   assert.match(src, /gatewayCall: \(method, params\) => \(PROTECTION_RPC\.includes\(method\) \? appBridgeCliCall\(method, params\) : Promise\.reject/);
-  assert.match(src, /createAppBridge\(\{[\s\S]{0,400}\n  threadsGate,\n/);
+  assert.match(src, /createAppBridge\(\{[\s\S]{0,400}\n  threadsGate: threadsGateCandidate,\n/);
   const ready = src.indexOf("const ready = await waitForGatewayReady({ timeoutMs: 60_000 });");
   const startAt = src.indexOf('void threadsGate?.start("gateway_start");');
   assert.ok(ready > 0 && startAt > ready && startAt - ready < 700, "start/kick right after the gateway is ready (boot, restart, auto-restart)");
   assert.match(src, /if \(wasCurrentProcess\) threadsGate\?\.invalidate\("gateway_exit"\);/);
   assert.match(src, /async function restartGateway\(\) \{\n  threadsGate\?\.invalidate\("gateway_restart"\);/);
-  assert.deepEqual([...PROTECTION_RPC], ["config.get", "plugins.inspect"]);
+  // review I3: OpenClaw restarting itself, an in-process restart or reload, a config or plugin change: re-verified (or closed) at once
+  assert.match(src, /assuming OpenClaw restarted itself`,\n {10}\);\n {10}gatewayRestartCount = 0;\n(?: *\/\/[^\n]*\n)* *void threadsGate\?\.kick\("gateway_self_restart"\);/);
+  assert.match(src, /const onGatewayChange = \(what\) => \(what === "down" \? threadsGate\?\.invalidate\("gateway_link_down"\) : threadsGate\?\.nudge\(/);
+  assert.match(src, /gatewayLink = pendingLink; if \(threadsGate\) gatewayLink\.watch\(onGatewayChange\); gatewayLink\.start\(\);/);
+  assert.match(src, /gatewayWriteLink = pendingWriteLink; if \(threadsGate\) gatewayWriteLink\.watch\(onGatewayChange\); gatewayWriteLink\.start\(\);/);
+  assert.deepEqual([...PROTECTION_RPC], ["config.get", "plugins.inspect"], "no new RPC: the gateway's plugins.list view comes inside the CLI inspection");
 });
 
 test("BASHT_THREADS_VERIFY_EVERY_MS: integer ms clamped to [30 s, 1 h]; unset/garbage = 5 min", async () => {
@@ -310,4 +344,126 @@ test("Codex P2: an open state without a fresh pass reads as closed (verification
   assert.equal(s.state, "stale"); assert.equal(s.verified, false); assert.equal(s.reason, "verification_stale");
   await g.kick("periodic");
   assert.equal(g.isOpen(), true); assert.equal(g.status().state, "verified");
+});
+
+// ------------------------------------------ review round 5 (I3, I4, M7) ------------------------------------------
+import { NUDGE_COALESCE_MS } from "./threads-protection.js";
+const fakeTimers = () => {
+  const timers = [];
+  return { timers, setTimer: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; }, clearTimer: (t) => { if (t) t.cleared = true; },
+    live: () => timers.filter((t) => !t.cleared && !t.fired), fire: async (t) => { t.fired = true; await t.fn(); for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); } };
+};
+
+test("I4: closed: back off 1 -> 2 -> 4 … minutes, capped at the open interval; a pass that verifies or a kick resets it", async () => {
+  const w = world(); w.runtime[GUARD_ID].gatewayRuntime = { state: "unloaded" };
+  const T = fakeTimers();
+  const g = createThreadsProtection({ enabled: true, ...deps(w), setTimer: T.setTimer, clearTimer: T.clearTimer, everyMs: 300_000, retryMs: 60_000 });
+  await g.start("boot");
+  const delays = [T.timers.at(-1).ms];
+  for (let i = 0; i < 5; i++) { await T.fire(T.timers.at(-1)); delays.push(T.timers.at(-1).ms); }
+  assert.deepEqual(delays, [60_000, 120_000, 240_000, 300_000, 300_000, 300_000]);
+  await g.kick("manual");
+  assert.equal(T.timers.at(-1).ms, 60_000, "a kick resets the backoff");
+  await T.fire(T.timers.at(-1)); assert.equal(T.timers.at(-1).ms, 120_000);
+  w.runtime[GUARD_ID].gatewayRuntime = { state: "active" };
+  await T.fire(T.timers.at(-1));
+  assert.equal(g.isOpen(), true); assert.equal(T.timers.at(-1).ms, 300_000);
+  w.runtime[GUARD_ID].gatewayRuntime = null;
+  await T.fire(T.timers.at(-1));
+  assert.equal(g.isOpen(), false); assert.equal(T.timers.at(-1).ms, 60_000, "after a success the backoff starts again at 1 min");
+  g.invalidate("gateway_exit"); assert.equal(T.timers.at(-1).ms, 60_000);
+  g.stop();
+});
+
+test("I4: the documented rollback state (BASHT_AGENT_ADMIN_TOOLS=allow, threads on): no CLI process and no RPC per pass, backing off", async () => {
+  const w = world(); w.env.BASHT_AGENT_ADMIN_TOOLS = "allow";
+  const T = fakeTimers();
+  const g = createThreadsProtection({ enabled: true, ...deps(w), setTimer: T.setTimer, clearTimer: T.clearTimer, everyMs: 300_000, retryMs: 60_000 });
+  await g.start("boot");
+  for (let i = 0; i < 4; i++) await T.fire(T.timers.at(-1));
+  assert.deepEqual(w.calls, [], "nothing read at all");
+  assert.equal(g.reason(), "admin_tools_mode:admin_tools_allow");
+  assert.deepEqual(g.status().checks.map((c) => c.reason), ["admin_tools_allow", "not_checked", "not_checked", "not_checked"]);
+  assert.equal(T.timers.at(-1).ms, 300_000);
+  g.stop();
+});
+
+test("I3: nudge() (a link reconnected, config.changed, plugins.changed) re-verifies soon; a burst is ONE pass; a pass already started after it covers it", async () => {
+  const w = world();
+  const T = fakeTimers();
+  let passes = 0;
+  const d = deps(w);
+  const counted = { ...d, gatewayCall: async (m, p) => { if (m === "config.get") passes += 1; return d.gatewayCall(m, p); } };
+  let t = 1_000;
+  const g = createThreadsProtection({ enabled: true, ...counted, now: () => t, setTimer: T.setTimer, clearTimer: T.clearTimer });
+  await g.start("boot"); assert.equal(passes, 1); assert.equal(g.isOpen(), true);
+  w.config.runtimeConfig.tools.deny = ["gateway"]; // what an in-process reload could leave
+  t += 10; g.nudge("gateway_link_up"); g.nudge("gateway_config_changed"); g.nudge("gateway_plugins_changed");
+  const nudges = T.live().filter((x) => x.ms === NUDGE_COALESCE_MS);
+  assert.equal(nudges.length, 1, "coalesced into one timer");
+  t += NUDGE_COALESCE_MS; await T.fire(nudges[0]);
+  assert.equal(passes, 2, "one pass for the burst");
+  assert.equal(g.isOpen(), false, "the change is seen at once, not at the next 5-min pass");
+  assert.match(g.reason(), /^tools_deny:deny_missing_runtime$/);
+  // a pass that started AFTER the nudge (the wrapper's own gateway_start) already covers it
+  w.config.runtimeConfig.tools.deny = ["gateway", "openclaw", "plugins"];
+  t += 10; g.nudge("gateway_link_up");
+  const n2 = T.live().filter((x) => x.ms === NUDGE_COALESCE_MS).at(-1);
+  t += 5; await g.kick("gateway_start"); assert.equal(passes, 3);
+  t += NUDGE_COALESCE_MS; await T.fire(n2);
+  assert.equal(passes, 3, "not repeated"); assert.equal(g.isOpen(), true);
+  g.stop();
+});
+
+test("I3: invalidate on a link drop closes at once; flag off: nudge does nothing", async () => {
+  const w = world();
+  const g = createThreadsProtection({ enabled: true, ...deps(w), setTimer: () => null, clearTimer: () => {} });
+  await g.kick(); assert.equal(g.isOpen(), true);
+  g.invalidate("gateway_link_down"); assert.equal(g.isOpen(), false); assert.equal(g.reason(), "gateway_link_down");
+  const off = createThreadsProtection({ enabled: false, ...deps(w), setTimer: () => { throw new Error("no timer"); } });
+  off.nudge("x"); off.start(); assert.equal(off.status().state, "off");
+});
+
+test("M7: a throwing log (or setState) never becomes an unhandled rejection; the gate stays closed and keeps its schedule", async () => {
+  const w = world();
+  const T = fakeTimers();
+  const boom = { info: () => { throw new Error("log down"); }, warn: () => { throw new Error("log down"); } };
+  const unhandled = [];
+  const onU = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onU);
+  try {
+    const g = createThreadsProtection({ enabled: true, ...deps(w), log: boom, setTimer: T.setTimer, clearTimer: T.clearTimer });
+    await g.start("boot");
+    assert.equal(g.isOpen(), true, "a log that throws does not undo a verified pass");
+    w.live[GUARD_ID].plugin.enabled = false;
+    await T.fire(T.timers.at(-1));
+    assert.equal(g.isOpen(), false);
+    const bad = createThreadsProtection({ enabled: true, ...deps(w), verify: () => { throw new Error("sync throw"); }, setTimer: T.setTimer, clearTimer: T.clearTimer });
+    await bad.start(); assert.equal(bad.isOpen(), false);
+    assert.ok(T.live().length >= 1, "still scheduled");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(unhandled, []);
+    g.stop(); bad.stop();
+  } finally { process.off("unhandledRejection", onU); }
+});
+
+test("M7: a pass that throws outside its own reads (here: clearing its deadline) closes an OPEN gate at once, never keeps it open", async () => {
+  const w = world();
+  let throwClear = false;
+  const g = createThreadsProtection({ enabled: true, ...deps(w), setTimer: () => null, clearTimer: () => {},
+    clearDeadline: () => { if (throwClear) throw new Error("timer api broken"); } });
+  await g.kick("boot"); assert.equal(g.isOpen(), true);
+  throwClear = true;
+  await g.kick("periodic");
+  assert.equal(g.isOpen(), false); assert.equal(g.status().state, "failed"); assert.equal(g.reason(), "verify_failed");
+  assert.ok(g.status().checks.every((c) => !c.ok && c.reason === "verify_failed"));
+});
+
+test("I2: the CLI inspection's gatewayRuntime is the running gateway's own registry view; only `active` passes", () => {
+  const w = world();
+  for (const [gr, reason] of [[{ state: "active" }, null], [{ state: "disabled" }, "guard_gateway_inactive"], [{ state: "unloaded" }, "guard_gateway_inactive"],
+    [{ state: "service-failed" }, "guard_gateway_inactive"], [null, "guard_gateway_unavailable"], [undefined, "guard_gateway_unavailable"], [{}, "guard_gateway_inactive"]]) {
+    const rt = { ...w.runtime[GUARD_ID], gatewayRuntime: gr };
+    assert.equal(checkPlugin("guard", w.live[GUARD_ID], rt, {}).reason, reason, JSON.stringify(gr));
+  }
 });

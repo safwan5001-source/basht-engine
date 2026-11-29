@@ -22,7 +22,7 @@ import {
   isGatewayStartupReady,
 } from "./gateway-readiness.js";
 import { applyAgentDefaults, seedPersonaFiles } from "./agent-persona.js";
-import { createAppBridge, parseTranscribeOutput } from "./app-bridge.js";
+import { MIN_TOKEN_LENGTH as APP_MIN_TOKEN_LENGTH, createAppBridge, parseTranscribeOutput } from "./app-bridge.js";
 import { CONTROL_READ_RPC, CONTROL_WRITE_RPC, validateControlRpc } from "./app-control.js";
 import { createGatewayLink } from "./gateway-link.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
@@ -537,6 +537,8 @@ async function startGateway() {
             `gateway still reachable at ${probe.endpoint}; assuming OpenClaw restarted itself`,
           );
           gatewayRestartCount = 0;
+          // review I3: a gateway this wrapper did not start: verify the protections on it now (the gate closed at the exit above)
+          void threadsGate?.kick("gateway_self_restart");
           return;
         }
 
@@ -755,10 +757,13 @@ async function appBridgeTranscribe(filePath) {
 // Flag off: no write link is created and the admin link behaves exactly as before.
 const BASHT_THREADS_ON = threadsEnabled(process.env);
 const pendingLink = createGatewayLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log, threads: BASHT_THREADS_ON });
-// Owner review #3 (item 1): the readiness gate. With the flag on, the thread routes and capability ids exist only while every
-// protection is verified on the running gateway (src/threads-protection.js). Its only gateway RPCs are config.get and plugins.inspect
-// (read-only), plus `openclaw plugins inspect <id> --runtime --json`. Flag off: never created, nothing runs.
-const threadsGate = BASHT_THREADS_ON && String(process.env.BASHT_APP_TOKEN ?? "").trim() ? createThreadsProtection({
+// Owner review #3 (item 1): the readiness gate. With the flag on, the thread routes and capability ids exist only while the last pass
+// verified every protection (src/threads-protection.js says exactly what a pass reads). Its only gateway RPCs are config.get and
+// plugins.inspect (read-only), plus the CLI reads `openclaw plugins inspect <id> --runtime --json` (which carries the running gateway's
+// plugins.list view) and `openclaw config get tools.deny --json`. Flag off: never created, nothing runs. Review I4: created only when
+// the bridge itself will be (the same MIN_TOKEN_LENGTH test as createAppBridge; checked again below once the bridge exists).
+const appTokenOk = String(process.env.BASHT_APP_TOKEN ?? "").trim().length >= APP_MIN_TOKEN_LENGTH;
+const threadsGateCandidate = BASHT_THREADS_ON && appTokenOk ? createThreadsProtection({
   enabled: true, env: process.env, log,
   everyMs: verifyEveryFromEnv(process.env), retryMs: Math.min(verifyEveryFromEnv(process.env), RETRY_CLOSED_MS),
   gatewayCall: (method, params) => (PROTECTION_RPC.includes(method) ? appBridgeCliCall(method, params) : Promise.reject(new Error(`gateway call ${method} is not allowed`))),
@@ -780,15 +785,19 @@ const appBridge = createAppBridge({
   gatewayCall: appBridgeGatewayCall,
   link: pendingLink,
   writeLink: pendingWriteLink,
-  threadsGate,
+  threadsGate: threadsGateCandidate,
   stateDir: STATE_DIR,
   workspaceDir: WORKSPACE_DIR,
   transcribe: appBridgeTranscribe,
   // Optional request signing ("basht-bridge-v1"): unset mode = `optional` (a signed request is verified, an unsigned one still passes; no secret = nothing to verify). See docs/BASHT_APP_BRIDGE.md ("Signing").
   signing: signingConfigFromEnv(process.env, (msg) => log.warn("app-bridge", msg)),
 });
-if (appBridge) { gatewayLink = pendingLink; gatewayLink.start(); }
-if (appBridge && pendingWriteLink) { gatewayWriteLink = pendingWriteLink; gatewayWriteLink.start(); }
+const threadsGate = appBridge ? threadsGateCandidate : null; // review I4: no bridge, no gate (nothing verifies, nothing is spawned)
+// review I3: an in-process gateway restart or plugin reload is not a process exit: a link that drops closes the gate at once, a link
+// that (re)connects and the gateway's config.changed / plugins.changed events re-verify soon (coalesced: one pass for a burst)
+const onGatewayChange = (what) => (what === "down" ? threadsGate?.invalidate("gateway_link_down") : threadsGate?.nudge(`gateway_${String(what).replace(".", "_")}`));
+if (appBridge) { gatewayLink = pendingLink; if (threadsGate) gatewayLink.watch(onGatewayChange); gatewayLink.start(); }
+if (appBridge && pendingWriteLink) { gatewayWriteLink = pendingWriteLink; if (threadsGate) gatewayWriteLink.watch(onGatewayChange); gatewayWriteLink.start(); }
 delete process.env.BASHT_APP_TOKEN; // like SETUP_PASSWORD: never inherited by the gateway, its tools or CLI children
 delete process.env.BASHT_BRIDGE_SIGNING_SECRET; // same for the signing secrets
 delete process.env.BASHT_BRIDGE_SIGNING_SECRET_PREVIOUS;

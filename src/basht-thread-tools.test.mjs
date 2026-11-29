@@ -163,7 +163,7 @@ test("Codex P2: with the default workspace (<state>/workspace) its absolute path
   const h = on();
   for (const [t, p] of [["read", { path: "/data/.openclaw/workspace/MEMORY.md" }], ["write", { path: "/data/.openclaw/workspace/memory/today.md", content: "x" }],
     ["ls", { path: "/data/.openclaw/workspace" }], ["edit", { file_path: "/data/.openclaw/workspace/notes/a..b.md" }],
-    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/a.md\n+hi" }], ["read", { path: "notes/x.md", cwd: "/data/.openclaw/workspace" }]]) {
+    ["apply_patch", { input: "*** Begin Patch\n*** Add File: /data/.openclaw/workspace/a.md\n+hi\n*** End Patch" }], ["read", { path: "notes/x.md", cwd: "/data/.openclaw/workspace" }]]) {
     assert.equal(call(h, t, p), undefined, `${t} ${JSON.stringify(p)}`);
   }
   for (const [t, p] of [["read", { path: "/data/.openclaw/workspace/../openclaw.json" }], ["read", { path: "../openclaw.json" }],
@@ -172,5 +172,44 @@ test("Codex P2: with the default workspace (<state>/workspace) its absolute path
     ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/x/../../agents/main/agent/openclaw-agent.sqlite\n+{}" }],
     ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/a.md\n+copy /data/.openclaw/openclaw.json" }]]) {
     assert.ok(blocked(call(h, t, p)), `${t} ${JSON.stringify(p)}`);
+  }
+});
+
+// ------------------------------------------ review round 5 (B1, I1, M2, M3) ------------------------------------------
+import * as guard from "./plugins/basht-resume-guard.mjs";
+import { PATH_KEYS, parsePatch, pathCandidates } from "./plugins/basht-thread-tools.mjs";
+
+test("round 5: the thread tools use the guard's exact path resolution, patch parser and path keys (kept identical, both standalone)", () => {
+  assert.deepEqual([...PATH_KEYS], [...guard.PATH_KEYS]);
+  for (const raw of ["@/data/.openclaw/x", "@@x", "@~/a", "~", "~/b", "file:///data/x", "file://localhost/a/b", "file://h/x", "x</arg_value>>", "a.doccodex", "./@q", "rel/p", "/abs/../p", " sp"]) {
+    for (const cwd of ["/data/.openclaw/workspace", "/w"]) assert.deepEqual(pathCandidates(raw, cwd, "/root"), guard.pathCandidates(raw, cwd, "/root"), raw);
+  }
+  for (const text of ["*** Begin Patch\n*** Add File: a\n+x\n *** Add File: b\n+y\n*** End Patch", "*** Begin Patch\n*** Update File: a\n\t*** Move to: b\n@@\n-x\n+y\n*** End of File\n*** End Patch",
+    "<<EOF\n*** Begin Patch\n*** Delete File: c\n*** End Patch\nEOF"]) assert.deepEqual(parsePatch(text), guard.parsePatch(text));
+  for (const text of ["*** Add File: a\n+x", "*** Begin Patch\n*** Update File: a\n*** End Patch", "*** Begin Patch\nfoo\n*** End Patch"]) {
+    assert.throws(() => parsePatch(text)); assert.throws(() => guard.parsePatch(text));
+  }
+});
+
+test("round 5 B1/M2/M3: '@', 'file://', '~' forms, every path key, and a relative path against the call's cwd reach the same engine-state check", () => {
+  if (process.env.OPENCLAW_WORKSPACE_DIR || process.env.OPENCLAW_STATE_DIR) return; // the default layout only
+  const h = on();
+  for (const [t, p] of [["read", { path: "@/data/.openclaw/agents/main/agent/openclaw-agent.sqlite" }], ["read", { path: "file:///data/.openclaw/openclaw.json" }],
+    ["read", { path: "@../openclaw.json" }], ["read", { path: "@~/.openclaw/openclaw.json" }], ["ls", { path: "file:///data/.openclaw" }],
+    ["read", { path: "/data/.openclaw/openclaw.json</arg_value>>" }], ["read", { file: "/data/.openclaw/openclaw.json" }], ["read", { filepath: "../openclaw.json" }],
+    ["read", { path: "MEMORY.md", file_path: "../openclaw.json" }], ["read", { paths: ["MEMORY.md", "../agents/main/sessions/s.jsonl"] }],
+    ["read", { path: "openclaw.json", cwd: ".." }], ["read", { path: "s.jsonl", cwd: "/data/.openclaw/agents/main/sessions" }], ["read", { path: "x", workdir: "@.." }],
+    // M3: the cwd itself is the thread's own, the path relative to it is not (against the workspace it would be /data/openclaw.json)
+    ["read", { path: "../../openclaw.json", cwd: "memory" }], ["ls", { path: "../../agents", workdir: "/data/.openclaw/workspace/notes" }],
+    ["read", { path: 5 }], ["read", { path: "a.md", file: ["x"] }], ["read", { path: "a.md", cwd: {} }],
+    ["apply_patch", { input: "*** Begin Patch\n*** Add File: a.md\n+x\n *** Add File: ../openclaw.json\n+{}\n*** End Patch" }],
+    ["apply_patch", { input: "*** Begin Patch\n*** Update File: a.md\n\t*** Move to: @../agents/main/sessions/x.jsonl\n@@\n-a\n+b\n*** End Patch" }],
+    ["apply_patch", { input: "*** Begin Patch\n*** Update File: a.md\n@@\n-a\n+b\n *** Add File: ../openclaw.json\n*** End Patch" }],
+    ["apply_patch", { input: "*** Add File: a.md\n+no markers" }]]) {
+    assert.ok(blocked(call(h, t, p)), `${t} ${JSON.stringify(p)}`);
+  }
+  for (const [t, p] of [["read", { path: "@MEMORY.md" }], ["read", { path: "file:///data/.openclaw/workspace/MEMORY.md" }], ["read", { path: "notes.md", cwd: "memory" }],
+    ["read", { path: "MEMORY.md", file_path: "MEMORY.md" }], ["apply_patch", { input: "*** Begin Patch\n*** Add File: notes/a.md\n+hello\n*** End Patch" }]]) {
+    assert.equal(call(h, t, p), undefined, `${t} ${JSON.stringify(p)}`);
   }
 });

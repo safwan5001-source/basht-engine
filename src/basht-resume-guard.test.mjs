@@ -553,7 +553,8 @@ test("item 3: exec/process/terminal naming the admin CLI or the protection files
 test("item 3: helpers: tool name sets, targets, the pattern; tamperCheck never throws", () => {
   assert.ok(FILE_TOOL_RE.test("apply_patch") && !FILE_TOOL_RE.test("read"));
   assert.ok(EXEC_TOOL_RE.test("process") && !EXEC_TOOL_RE.test("exec_x"));
-  assert.deepEqual(fileTargets("apply_patch", { input: "*** Begin Patch\n*** Delete File: a\n*** Update File: b\n*** Move to: c\n*** End Patch" }), ["a", "b", "c"]);
+  assert.deepEqual(fileTargets("apply_patch", { input: "*** Begin Patch\n*** Delete File: a\n*** Update File: b\n*** Move to: c\n@@\n-x\n+y\n*** End Patch" }), ["a", "b", "c"]);
+  assert.equal(fileTargets("apply_patch", { input: "*** Begin Patch\n*** Update File: b\n*** End Patch" }), null, "OpenClaw rejects an empty update hunk");
   assert.deepEqual(fileTargets("write", { file_path: "x" }), ["x"]);
   assert.equal(fileTargets("write", {}), null);
   assert.ok(TAMPER_RE.test("OPENCLAW CONFIG SET"), "case-insensitive");
@@ -579,17 +580,131 @@ test("Codex P2: with the workspace inside the state dir, ordinary workspace writ
   for (const [t, p] of [["write", { path: "/data/.openclaw/workspace/memory/today.md", content: "notes" }],
     ["edit", { file_path: "/data/.openclaw/workspace/MEMORY.md", old_string: "a", new_string: "b" }],
     ["write", { filePath: "/data/.openclaw/workspace/x.md", content: "x" }],
-    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/a.md\n+hello\n*** Move to: /data/.openclaw/workspace/b.md" }]]) {
+    ["apply_patch", { input: "*** Begin Patch\n*** Add File: /data/.openclaw/workspace/a.md\n+hello\n*** Update File: /data/.openclaw/workspace/c.md\n*** Move to: /data/.openclaw/workspace/b.md\n@@\n-a\n+b\n*** End Patch" }]]) {
     assert.equal(tamperCheck(t, p, roots), null, `${t} ${JSON.stringify(p)}`);
   }
   for (const [t, p] of [["write", { path: "/data/.openclaw/workspace/a.sh", content: "openclaw config set tools.deny []" }],
     ["edit", { path: "/data/.openclaw/workspace/a.md", old_string: "x", new_string: "edit ~/.openclaw/openclaw.json" }],
-    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/a.md\n+openclaw plugins disable basht-resume-guard" }]]) {
+    ["apply_patch", { input: "*** Begin Patch\n*** Add File: /data/.openclaw/workspace/a.md\n+openclaw plugins disable basht-resume-guard\n*** End Patch" }]]) {
     assert.ok(tamperCheck(t, p, roots)?.ask, `content still scanned: ${t}`);
   }
   for (const [t, p] of [["write", { path: "/data/.openclaw/openclaw.json", content: "{}" }],
     ["write", { path: "/data/.openclaw/workspace/.openclaw/extensions/x/index.js", content: "x" }],
-    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/../openclaw.json\n+{}" }]]) {
+    ["apply_patch", { input: "*** Begin Patch\n*** Add File: /data/.openclaw/workspace/../openclaw.json\n+{}\n*** End Patch" }],
+    ["apply_patch", { input: "*** Add File: /data/.openclaw/workspace/a.md\n+no Begin Patch: OpenClaw refuses it, the guard blocks it" }]]) {
     assert.ok(tamperCheck(t, p, roots)?.block, `still blocked: ${t} ${JSON.stringify(p)}`);
+  }
+});
+
+// ------------------------------------------ review round 5 (B1, I1, M2, M4) ------------------------------------------
+import { PATH_KEYS, parsePatch, pathCandidates, targetClass } from "./plugins/basht-resume-guard.mjs";
+const R5 = protectedRoots({ OPENCLAW_STATE_DIR: "/data/.openclaw", OPENCLAW_WORKSPACE_DIR: "/data/workspace", BASHT_APP_DIR: "/app" }, "/root");
+const RUNS = ["user", "cron", "event"];
+const tamperIn = (h, tool, params, trigger) => h.before_tool_call({ toolName: tool, params }, { runId: K, sessionKey: KEY, trigger });
+
+test("B1: OpenClaw's own resolution: '@', '@@', '@~', '~', 'file://', '</arg_value>>', office extension: the resolved file is judged", () => {
+  // what dist/path-utils resolveLocalPathToCwd / expandPath (and apply_patch's resolvePathFromInput) can produce
+  const c = (raw) => pathCandidates(raw, "/data/workspace", "/root");
+  assert.ok(c("@/data/.openclaw/openclaw.json").includes("/data/.openclaw/openclaw.json"), "one leading @ is dropped");
+  assert.ok(c("@notes.md").includes("/data/workspace/notes.md") && c("@notes.md").includes("/data/workspace/@notes.md"), "@x: both (the ./@x existence test is racy)");
+  assert.ok(c("@@x").includes("/data/workspace/@x"), "@@x -> ./@x");
+  assert.ok(c("@~/.openclaw/x").includes("/root/.openclaw/x") && c("~").includes("/root") && c("~/a").includes("/root/a"));
+  assert.ok(c("file:///data/.openclaw/openclaw.json").includes("/data/.openclaw/openclaw.json"));
+  assert.ok(c("file://localhost/app/src/server.js").includes("/app/src/server.js"));
+  assert.ok(c("file:///data/workspace/%2e%2e/.openclaw/openclaw.json").includes("/data/.openclaw/openclaw.json"), "fileURLToPath decodes and normalises");
+  assert.ok(c("@file:///app/x").includes("/app/x"));
+  assert.ok(c("file://evil.host/app/x").includes("/data/workspace/file:/evil.host/app/x"), "an URL fileURLToPath refuses stays a relative string");
+  assert.ok(c("/data/.openclaw/openclaw.json</arg_value>>").includes("/data/.openclaw/openclaw.json"), "the param wrapper's suffix repair");
+  assert.ok(c("/app/a.doccodex").includes("/app/a.docx"));
+  assert.ok(c("FILE:///data/x").every((p) => p.startsWith("/data/workspace/")), "file:// is case-sensitive in OpenClaw: a relative path");
+});
+
+test("B1: '@/abs', 'file://', '@~/' and the app-dir variants are BLOCKED in user, cron and event runs (write, edit, apply_patch)", () => {
+  const h = createGuard({ ...DEFAULT_CONFIG, roots: R5 });
+  fresh(h);
+  const targets = ["@/data/.openclaw/openclaw.json", "file:///data/.openclaw/openclaw.json", "@~/.openclaw/openclaw.json", "@/app/src/plugins/basht-resume-guard.mjs",
+    "file:///app/src/server.js", "@file:///app/src/agent-admin-tools.js", "@/data/workspace/.openclaw/extensions/x/index.js", "file://localhost/data/.openclaw/x",
+    "/data/.openclaw/openclaw.json</arg_value>>", " /data/.openclaw/openclaw.json", "~/.openclaw/openclaw.json", "@../.openclaw/openclaw.json"];
+  for (const t of targets) {
+    for (const trigger of RUNS) {
+      for (const [tool, params] of [["write", { path: t, content: "{}" }], ["edit", { path: t, edits: [{ oldText: "a", newText: "b" }] }],
+        ["apply_patch", { input: `*** Begin Patch\n*** Add File: ${t}\n+{}\n*** End Patch` }]]) {
+        const r = tamperIn(h, tool, params, trigger);
+        assert.equal(r?.block, true, `${tool} ${t} ${trigger}`);
+      }
+    }
+  }
+  // controls: the same shapes inside the workspace are free in every run
+  // ("@@/app/x" is <workspace>/@/app/x for OpenClaw: normalizeFileReferencePrefix turns "@@x" into "./@x")
+  for (const t of ["@notes.md", "file:///data/workspace/notes.md", "@./memory/a.md", "notes.md</arg_value>>", "@@/app/x"]) {
+    for (const trigger of RUNS) assert.equal(decision(tamperIn(h, "write", { path: t, content: "hello" }, trigger)), undefined, `${t} ${trigger}`);
+  }
+});
+
+test("B1: a path string is left out of the content scan ONLY when it resolves into the workspace (outside <workspace>/.openclaw)", () => {
+  const nested = protectedRoots({ OPENCLAW_STATE_DIR: "/data/.openclaw", BASHT_APP_DIR: "/app" }, "/root"); // workspace = <state>/workspace
+  assert.equal(targetClass("/data/.openclaw/workspace/notes.md", nested), "workspace");
+  assert.equal(targetClass("@/data/.openclaw/workspace/notes.md", nested), "workspace", "both '@' forms are in the workspace");
+  assert.equal(targetClass("/tmp/x.sh", nested), "other");
+  assert.equal(targetClass("/data/.openclaw/openclaw.json", nested), "protected");
+  // outside the workspace, unprotected: the path string is scanned (here it names the config dir)
+  assert.ok(tamperCheck("write", { path: "/tmp/.openclaw/openclaw.json", content: "x" }, nested)?.ask, "/tmp/.openclaw/…: scanned");
+  assert.equal(tamperCheck("write", { path: "/data/.openclaw/workspace/a.md", content: "x" }, nested), null, "in the workspace: not scanned");
+  // apply_patch: a header outside the workspace stays in the scan
+  assert.ok(tamperCheck("apply_patch", { input: "*** Begin Patch\n*** Add File: /tmp/openclaw.json\n+x\n*** End Patch" }, nested)?.ask);
+  assert.equal(tamperCheck("apply_patch", { input: "*** Begin Patch\n*** Add File: /data/.openclaw/workspace/a.md\n+x\n*** End Patch" }, nested), null);
+});
+
+test("I1: headers with leading blanks are real hunks (OpenClaw trims them): space, tab, Move to; any other stray '***' line blocks", () => {
+  const h = createGuard({ ...DEFAULT_CONFIG, roots: R5 });
+  fresh(h);
+  const P = (body) => ({ input: `*** Begin Patch\n${body}\n*** End Patch` });
+  const evil = [P("*** Add File: notes.md\n+hi\n *** Add File: /data/.openclaw/openclaw.json\n+{}"),
+    P("*** Add File: notes.md\n+hi\n\t*** Add File: /app/src/server.js\n+x"),
+    P(" *** Add File: /data/.openclaw/x\n+x"), P("\t*** Delete File: /app/src/plugins/basht-resume-guard.mjs"),
+    P("*** Update File: notes.md\n *** Move to: /data/.openclaw/openclaw.json\n@@\n-a\n+b"),
+    P("*** Update File: notes.md\n\t*** Move to: /app/src/x.js\n@@\n-a\n+b"),
+    P("*** Update File: notes.md\n@@\n-a\n+b\n *** Add File: /data/.openclaw/openclaw.json"), // a context line that looks like a header
+    { input: `<<'EOF'\n*** Begin Patch\n  *** Add File: /data/.openclaw/openclaw.json\n+{}\n*** End Patch\nEOF` },
+    { input: "*** Begin Patch\r\n *** Add File: /data/.openclaw/openclaw.json\r\n+{}\r\n*** End Patch" }];
+  for (const params of evil) for (const trigger of RUNS) assert.equal(tamperIn(h, "apply_patch", params, trigger)?.block, true, `${JSON.stringify(params)} ${trigger}`);
+  // parse: the same targets OpenClaw's parser yields (the reviewer's extraction of parsePatchText, rv-engcond3/probes/ocpatch.mjs)
+  assert.deepEqual(parsePatch("*** Begin Patch\n*** Add File: a\n+x\n *** Add File: b\n+y\n*** End Patch").targets.map((t) => t.path), ["a", "b"]);
+  assert.deepEqual(parsePatch("*** Begin Patch\n*** Update File: a\n *** Move to: b\n@@\n-x\n+y\n*** End Patch").targets.map((t) => [t.kind, t.path]), [["update", "a"], ["move", "b"]]);
+  assert.throws(() => parsePatch("*** Begin Patch\n*** Update File: a\n@@\n-x\n\t*** Add File: b\n*** End Patch"), /valid hunk|@@/, "OpenClaw throws here too");
+  // a '+' line that looks like a header is content (scanned), and ordinary patches pass
+  assert.ok(tamperIn(h, "apply_patch", P("*** Add File: notes.md\n+*** Update File: /data/.openclaw/openclaw.json"), "user")?.requireApproval);
+  for (const params of [P("*** Add File: notes.md\n+hello"), P("*** Update File: notes.md\n@@ ctx\n a\n-b\n+c\n*** End of File"), P("*** Delete File: old.md")]) {
+    for (const trigger of RUNS) assert.equal(decision(tamperIn(h, "apply_patch", params, trigger)), undefined, `${JSON.stringify(params)} ${trigger}`);
+  }
+});
+
+test("M2: every path key OpenClaw knows is checked (several keys: all of them); a key the guard cannot read blocks", () => {
+  const h = createGuard({ ...DEFAULT_CONFIG, roots: R5 });
+  fresh(h);
+  for (const k of ["path", "file", "file_path", "filePath", "filepath", "from", "to", "targetPath", "destination_path", "new_path", "outputPath"]) assert.ok(PATH_KEYS.includes(k), k);
+  for (const params of [{ path: "notes.md", file_path: "/data/.openclaw/openclaw.json", content: "x" }, { path: "notes.md", filePath: "/app/src/server.js", content: "x" },
+    { file: "/data/.openclaw/openclaw.json", content: "x" }, { filepath: "@/app/x", content: "x" }, { paths: ["notes.md", "/data/.openclaw/x"], content: "x" },
+    { path: "notes.md", to: "/data/.openclaw/openclaw.json" }, { path: "notes.md", targetFile: "/app/x" }, { path: 5, content: "x" }, { path: "a.md", file: { x: 1 } },
+    { path: "openclaw.json", cwd: "/data/.openclaw" }, { path: "x.js", workdir: "/app/src" }]) {
+    for (const trigger of RUNS) assert.equal(tamperIn(h, "write", params, trigger)?.block, true, `${JSON.stringify(params)} ${trigger}`);
+  }
+  assert.equal(decision(tamperIn(h, "write", { path: "notes.md", file_path: "notes.md", content: "x" }, "cron")), undefined, "Claude CLI's mapped file_path = path");
+});
+
+test("M4: read-only `openclaw skills list|info` and `openclaw plugins list|inspect|info` are not tamper; everything else on the line still is", () => {
+  const h = createGuard({ ...DEFAULT_CONFIG, roots: R5 });
+  fresh(h);
+  for (const command of ["openclaw skills list", "openclaw skills list --json --eligible", "openclaw skills info basht-daftra --json", "openclaw plugins list --json",
+    "openclaw plugins list --enabled --verbose", "openclaw plugins inspect labobs --runtime --json", "openclaw plugins info labobs", "openclaw status && openclaw skills list"]) {
+    for (const trigger of RUNS) assert.equal(decision(tamperIn(h, "exec", { command }, trigger)), undefined, `${command} ${trigger}`);
+  }
+  for (const command of ["openclaw skills install x", "openclaw skills update --all", "openclaw plugins disable x", "openclaw plugins enable x", "openclaw plugins install x",
+    "openclaw plugins list && openclaw plugins disable x", "openclaw skills list; openclaw config set tools.deny '[]'", "openclaw plugins inspect basht-resume-guard",
+    "openclaw plugins list-x", "openclaw skills info config && openclaw config get", "openclaw skills listx", "openclaw plugins reload x",
+    // M4, NOT relaxed (would weaken: a commit message persists and can be replayed; grep can be replaced by a generic wrapper)
+    "git commit -am \"update openclaw config docs\"", "grep -rn \"openclaw config\" docs | head"]) {
+    assert.ok(tamperIn(h, "exec", { command }, "user")?.requireApproval, `asked: ${command}`);
+    assert.equal(tamperIn(h, "exec", { command }, "cron")?.block, true, `blocked: ${command}`);
   }
 });

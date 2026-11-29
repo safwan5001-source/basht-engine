@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
-import { ADMIN_TOOLS, AGENT_ADMIN_TOOLS_ENV, STATE_FILE, adminToolsDenied, adminToolsMode, applyAgentAdminTools as apply0, parseConfigGet, planDeny, readState } from "./agent-admin-tools.js";
+import { ADMIN_TOOLS, AGENT_ADMIN_TOOLS_ENV, STATE_FILE, adminToolsDenied, adminToolsMode, applyAgentAdminTools as apply0, parseConfigGet, planDeny, readState, writeState } from "./agent-admin-tools.js";
 
 const made = [];
 const tmpState = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), "aat-state-")); made.push(d); return d; };
@@ -258,5 +258,33 @@ test("Codex P2: a read-back that fails after a successful set still records ever
   const a = await applyAgentAdminTools(cli.run, env("allow"), quiet);
   assert.deepEqual(cli.value, ["exec"], "exact rollback: back to the snapshot");
   assert.deepEqual([...a.diff.removed].sort(), ["gateway", "openclaw", "plugins"]);
+  SD = tmpState();
+});
+
+test("review M6: the record is written BEFORE the config write: a crash right after the write leaves additions that allow still removes exactly", async () => {
+  SD = tmpState();
+  const cli = fakeCli(["exec"]);
+  const run0 = cli.run;
+  let crash = true;
+  // the "crash": the config write lands, then the wrapper dies before it reads back or records anything
+  cli.run = async (args) => { const r = await run0(args); if (crash && args[0] === "config" && args[1] === "set") { crash = false; throw new Error("SIGKILL"); } return r; };
+  const r = await applyAgentAdminTools(cli.run, env("deny"), quiet);
+  assert.equal(r.error, "exception");
+  assert.deepEqual(cli.value, ["exec", "gateway", "openclaw", "plugins"], "the write happened");
+  const st = readState(SD);
+  assert.deepEqual(st.prior, ["exec"]); assert.deepEqual([...st.added].sort(), ["gateway", "openclaw", "plugins"], "recorded before the write");
+  const a = await applyAgentAdminTools(cli.run, env("allow"), quiet);
+  assert.deepEqual(cli.value, ["exec"], "exact rollback");
+  assert.deepEqual([...a.diff.removed].sort(), ["gateway", "openclaw", "plugins"]);
+  // a write that FAILS restores the previous record (here: none)
+  SD = tmpState();
+  const failing = fakeCli(["exec"], { failSet: true });
+  await applyAgentAdminTools(failing.run, env("deny"), quiet);
+  assert.deepEqual(fs.readdirSync(SD), [], "no record left by a failed write");
+  // … and an existing record is put back exactly as it was (here the planned one would have recorded all three)
+  writeState(SD, { prior: [], added: ["gateway"], at: "2026-11-29T00:00:00.000Z" });
+  const ok = fakeCli([], { failSet: true });
+  await applyAgentAdminTools(ok.run, env("deny"), quiet);
+  assert.deepEqual(readState(SD), { prior: [], added: ["gateway"], at: "2026-11-29T00:00:00.000Z" });
   SD = tmpState();
 });

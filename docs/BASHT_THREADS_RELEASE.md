@@ -391,7 +391,10 @@ or update the engine.
 `alsoAllow`, profile, owner and sender policy; it applies to every session and to model-invoked tools only) with `gateway`,
 `openclaw` (the CLI-like tool that can run `config set`) and `plugins`. The tool policy has no per-action rule
 (`tools.gatewayPolicy` would need a complete concrete allowlist of every other tool, MCP tools included, and a restart): the
-read-only actions of these three go too. `automations`, `message`, channel tools, skills, MCP tools and `exec` are not touched.
+read-only actions of these three go too. `automations`, `message`, channel tools, skills, MCP tools and `exec` are not touched by
+this deny. (The resume guard's tamper check, "Bypass paths" below, is separate: through `exec` it asks for `openclaw skills
+install|update|…` and every other OpenClaw admin command, and not for the read-only `openclaw skills list|info` and `openclaw plugins
+list|inspect|info`.)
 Direct human administration is unaffected: the operator's `openclaw plugins …`, `openclaw config …`, `openclaw cron …`, the setup
 wizard and the deployment procedure do not go through agent tools.
 
@@ -448,42 +451,64 @@ readiness gate detects what gets through). Owner turns lose the agent-side
 
 ## Readiness gate (owner review #3, item 1): failure blocks threads, never the service
 
-`src/threads-protection.js`, created by the wrapper only when `BASHT_THREADS=on` (and the bridge is on). The thread capability ids,
-`/app/v1/threads/*` and the `threads` block of `/status` exist **only while** the last pass verified, on the **running** gateway:
+`src/threads-protection.js`, created by the wrapper only when `BASHT_THREADS=on` **and** the app bridge itself is created (a
+`BASHT_APP_TOKEN` of at least `MIN_TOKEN_LENGTH` = 32 characters; review round 5, I4: no bridge, no gate, nothing spawned). The
+thread capability ids, `/app/v1/threads/*` and the `threads` block of `/status` exist **only while** the last pass verified every
+check below. A pass reads exactly this (review round 5, I2: it is **not** "the running gateway" in general):
 
-| Check | Source | Fails (reason code) when |
+| Check | What is read | Fails (reason code) when |
 |---|---|---|
-| `admin_tools_mode` | the wrapper's environment | `BASHT_AGENT_ADMIN_TOOLS` is not exactly `deny` (`admin_tools_unset`, `admin_tools_allow`) |
-| `tools_deny` | `gateway call config.get` (read-only): `runtimeConfig` (what the gateway applies now) and the file it will load next | `gateway`, `openclaw`, `plugins` not all denied in the runtime config (`deny_missing_runtime`) or in the file (`deny_missing_file`); `*` or `group:automation` count |
-| `resume_guard` | `gateway call plugins.inspect` (live) + `openclaw plugins inspect basht-resume-guard --runtime --json` | not installed/enabled live (`guard_disabled`, `guard_not_installed`); not `loaded`+`activated` (`guard_not_loaded`); loaded from another file than the wrapper's own `src/plugins/basht-resume-guard.mjs` (`guard_source_mismatch`); `before_agent_run`/`before_tool_call` missing or not at `GUARD_PRIORITY` (`guard_hook_missing`, `guard_hook_priority`); its description's `allowlist=<names>#<sha256 12>` stamp is missing or is not the committed allowlist's (`guard_stamp_missing`, `guard_stamp_mismatch`; `unavailable:*` never passes); the plugin file or the allowlist differs from what it was when the wrapper started (`guard_file_changed`) |
+| `admin_tools_mode` | the wrapper's environment | `BASHT_AGENT_ADMIN_TOOLS` is not exactly `deny` (`admin_tools_unset`, `admin_tools_allow`); the pass then reads **nothing else** (the other checks say `not_checked`) |
+| `tools_deny` | the gateway's `config.get` RPC (read-only): `runtimeConfig` (what the gateway applies now) and its view of the file; **and** the config file as the CLI reads it now, `openclaw config get tools.deny --json` (round 5, M1: `config.get`'s file view may be cached) | `gateway`, `openclaw`, `plugins` not all denied in the runtime config (`deny_missing_runtime`), in `config.get`'s file view or in the CLI's file read (`deny_missing_file`); either file read unreadable (`config_file_unreadable`) or failing (`config_file_read_failed`); `*` or `group:automation` count |
+| `resume_guard` | (1) the gateway's `plugins.inspect` RPC: **config enablement only** (installed, enabled); (2) `openclaw plugins inspect basht-resume-guard --runtime --json`: a **separate CLI process** that loads the plugin from the configured path (its JSON says `"inspectionScope":"cli"`): loaded + activated, source, hooks, description; (3) that same JSON's `gatewayRuntime`, which the CLI fetched with the `plugins.list` RPC from the **running gateway's own plugin registry**; (4) the files on disk | not installed/enabled (`guard_disabled`, `guard_not_installed`); not `loaded`+`activated` in the CLI (`guard_not_loaded`); loaded from another file than the wrapper's own `src/plugins/basht-resume-guard.mjs` (`guard_source_mismatch`); `before_agent_run`/`before_tool_call` missing or not at `GUARD_PRIORITY` in the CLI load (`guard_hook_missing`, `guard_hook_priority`); its `allowlist=<names>#<sha256 12>` stamp missing or not the committed allowlist's (`guard_stamp_missing`, `guard_stamp_mismatch`; `unavailable:*` never passes); the gateway registry's state is not `active` (`guard_gateway_inactive`: `disabled`, `unloaded`, `service-failed`) or the CLI could not get it (`guard_gateway_unavailable`); the plugin file or the allowlist differs from what it was when the wrapper started (`guard_file_changed`) |
 | `thread_tools` | the same for `basht-thread-tools` | the same reasons with the `thread_tools_` prefix; its hook is `before_tool_call` |
 
+**What this proves, and what it cannot.** The gateway's own answers are `config.get` (applied config), `plugins.inspect` (config
+enablement) and the registry state `gatewayRuntime.state` (`plugins.list`: `active` only for a plugin the gateway registry has
+`loaded`). The hooks, priorities and stamp come from the CLI's load of the **configured file**, not from inside the gateway: no
+2026.11.10 interface lists the hooks a running gateway registered, or the code of its captured plugin copy. The boot-time file
+hashes cover edits of the source files; a gateway that runs a different copy of the same path (an edit, then a reload, then the edit
+undone) is not detectable.
+
 A read that fails fails only its check (`config_read_failed`, `guard_live_read_failed`, `guard_runtime_read_failed`, …); a verifier
-that throws or answers garbage closes everything (`verify_failed`). The gate starts closed (`not_verified_yet`) and closes **at
-once** when the gateway exits (`gateway_exit`) or the wrapper restarts it (`gateway_restart`); a pass that started before that can
-never reopen it. Passes: at every gateway start the wrapper does (boot, restart, auto-restart), then every 5 minutes while open
-(`BASHT_THREADS_VERIFY_EVERY_MS`), every minute while closed. Each pass costs one `config.get`, two `plugins.inspect` calls and two
-CLI runtime inspections (about 5 s of CPU each). **Bounded (Codex P2 on `7cd9e08`):** every pass has a 120 s deadline (`verify_timeout`: closed, and the next pass can run); the
-`gateway call` reads are killed at 30 s and each runtime inspection at 60 s (`SIGKILL`, a failed read); and an open state whose last
-pass is older than the interval + 150 s reads as closed (`/status` `state:"stale"`, reason `verification_stale`), so a hung pass or a
-timer that never fires can never keep the threads open. State changes are logged: `[threads-protection] threads protection verified (…)`,
-`… DRIFT (…): <check>:<reason>; thread routes closed, legacy unaffected` (warn), `… not verified (…)` (warn).
+that throws or answers garbage closes everything (`verify_failed`), and so does a pass that throws anywhere (round 5, M7: never an
+unhandled rejection; a log that throws is ignored). The gate starts closed (`not_verified_yet`) and closes **at once** when the
+gateway exits (`gateway_exit`), when the wrapper restarts it (`gateway_restart`), or when the admin or write link to it drops
+(`gateway_link_down`, round 5, I3); a pass that started before that can never reopen it.
+
+**When a pass runs** (round 5, I3/I4): at every gateway start the wrapper does (boot, restart, auto-restart); when OpenClaw restarted
+itself and the wrapper finds it still reachable (`gateway_self_restart`); when either gateway link (re)connects (a new hello: an
+in-process restart or a reload drops and re-opens it) and on the gateway's `config.changed` and `plugins.changed` events
+(`gateway_link_up`, `gateway_config_changed`, `gateway_plugins_changed`: coalesced, one pass for a burst within 2 s, none when a pass
+started after the first of them); then every 5 minutes while open (`BASHT_THREADS_VERIFY_EVERY_MS`). While closed: after 1 minute,
+then 2, 4, … capped at the open interval; a pass that verifies, or any kick above, resets it to 1 minute. Each open pass costs one
+`config.get`, two `plugins.inspect` calls, two CLI runtime inspections (about 5 s of CPU each) and one `config get`; a closed pass
+with `BASHT_AGENT_ADMIN_TOOLS` not `deny` (e.g. the documented rollback state) costs nothing (no process, no RPC). **Bounded (Codex P2
+on `7cd9e08`):** every pass has a 120 s deadline (`verify_timeout`: closed, and the next pass can run); the `gateway call` reads are
+killed at 30 s and each CLI read at 60 s (`SIGKILL`, a failed read); and an open state whose last pass is older than the interval +
+150 s reads as closed (`/status` `state:"stale"`, reason `verification_stale`), so a hung pass or a timer that never fires can never
+keep the threads open. State changes are logged: `[threads-protection] threads protection verified (…)`, `… DRIFT (…):
+<check>:<reason>; thread routes closed, legacy unaffected` (warn), `… not verified (…)` (warn).
 
 **Closed:** every `/threads/*` answers `404 {"ok":false,"error":"threads_unavailable","reason":"<check>:<reason>"}` (the API's own
 "no independent conversations" answer; `threads_unavailable` is now in the closed list of definite refusals: nothing reached the
 engine); the three capability ids and the `threads` block are absent; `/status` still answers, with
 `threadsProtection: {state, verified, reason, checkedAt, changedAt, checks:[{id, ok, reason}], everyMs}` (ids and reason codes only:
 no config value, path, token or error text). Legacy `/send`, `/history`, `/sessions`, `/new`, media, voice, approvals, events,
-WhatsApp and cron never consult the gate. The write link stays up (it carries nothing while the routes are closed).
+WhatsApp and cron never consult the gate. The write link stays up (it carries nothing new while the routes are closed).
+
+**What closing does NOT do (round 5, M8, stated precisely):** a thread turn already accepted before the gate closed is **not**
+aborted: it runs to its end in the engine (its tool calls still pass the resume guard and the thread tools, if loaded), and its
+reply reaches the thread's history. `/events` and `/approvals` (list, history, resolve) follow the `BASHT_THREADS` **flag**, not the
+gate: with the flag on and the gate closed they keep the flag-on shape, including `chat.final`/`chat.error` records and pending
+approvals of thread sessions (`thread: "<tid>"`), so such an approval can still be answered from the app. This was kept on purpose:
+hiding them would strand an in-flight turn's approval until it times out, and changing their shape with the gate would change the
+legacy app's contract while the flag is on. The closed gate stops **new** thread work (every `/threads/*` route, including send and
+resend) and the capability ids.
 
 **`BASHT_AGENT_ADMIN_TOOLS` decision:** required. With threads on, only `deny` opens the gate, so the wrapper re-applies the deny at
 every gateway start; an operator `allow` (or removing the variable) closes the threads until it is `deny` again. The live
 `tools.deny` is checked as well, so a deny removed by hand (or by a bypass) closes them too.
-
-**What the runtime inspection proves:** `plugins inspect --runtime` loads the plugin in a CLI process from the configured path (it
-shows what the gateway's config and file would load, with the real hooks); the live gateway answers come from `plugins.inspect` and
-`config.get`. There is no RPC that lists the live gateway's registered hooks; the boot-time file hashes close that gap for edits of
-the files themselves.
 
 **Lab (real 2026.11.10 gateway and wrapper, `scratchpad/engine-cond/lab/ev/gate-lab.jsonl`, `gate-lab-wrapper-log.txt`, 30 s
 interval):** boot → verified, every check `ok`, a thread route 200, legacy `/send` 202. Each drift on its own, by the owner CLI
@@ -495,6 +520,35 @@ basht-thread-tools` → `thread_tools:thread_tools_disabled` (legacy 202) → en
 (`gate-file-lab.jsonl`). Unit tests: each check failing on its own (31 cases), the verifier throwing, recovery, drift,
 invalidate-during-a-pass, the timers, flag off (nothing runs), the `/status` view, and the bridge: no gate / failed / pending / a
 throwing gate → closed with legacy working; the same bridge opening and closing without a restart.
+
+**Lab, round 5 (real 2026.11.10 gateway and wrapper, 30 s interval, exec `full`, both plugins, deny on;
+`scratchpad/engine-cond/lab/ev/r5-*`, driver `tools/runall-r5.sh`; the lab ran the committed code, comments aside:
+`r5-lab-vs-commit.txt`):**
+- What 2026.11.10 returns (`r5-inspect-guard.json`, `r5-inspect-thread-tools.json`, `r5-plugins-list.json`): the runtime inspection
+  says `"inspectionScope":"cli"` and carries `"gatewayRuntime":{"state":"active"}`; `gateway call plugins.list` lists both plugins
+  with `runtime.state` `active` (registry generation 2).
+- Boot → verified, every check `ok`, a thread route 200, legacy `/send` 202 (`r5-gate-lab.jsonl`). `tools.deny` without `plugins`
+  (hot-applied) → closed in 9.8 s (`tools_deny:deny_missing_file`, the CLI's file read), the thread route 404 with that reason,
+  legacy 202; restored → verified in 15.8 s by the `gateway_config_changed` kick (before: 33 s, the next periodic pass).
+  `plugins disable basht-thread-tools` → closed by the `gateway_plugins_changed` kick (`thread_tools_disabled`; the gateway view
+  `unloaded`), legacy 202; enable → verified (gateway view `active`).
+- **A load failure in the gateway only** (`r5-quarantine-lab.jsonl`; a lab-only copy of the thread tools whose `register()` throws
+  in the `gateway run` process while a flag file exists): the CLI inspection says `loaded`/enabled and `plugins.inspect` says
+  enabled + installed, i.e. every check of the previous gate passed, but `gatewayRuntime` is `{"state":"unloaded","error":"Error: lab:
+  gateway-only load failure"}`: closed, `thread_tools:thread_tools_gateway_inactive`, legacy 202. Flag removed + `openclaw plugins
+  reload basht-thread-tools` (an in-gateway reload, no restart) → verified in 13 s by the `plugins.changed` kick. A reload that fails
+  in the gateway ("replacement not applied") dropped the link: closed at once (`gateway_link_down`), verified again after the
+  wrapper's auto-restart.
+- **OpenClaw's own restart** (`r5-inprocess-restart.jsonl`, `r5-inprocess-restart-wrapper-log.txt`): `openclaw gateway restart`
+  refuses in the lab (no service manager), so the lab sent the gateway's restart signal itself (SIGUSR2; SIGUSR1 is ignored by
+  2026.11.10 in the lab). The gateway logged `received SIGUSR2; restarting`, the link dropped and the gate closed 117 ms later
+  (`gateway_link_down`), a second before the process exited (under the wrapper OpenClaw chose `full process restart (supervisor
+  restart)`, so a true in-process restart was **not observed**; it drops the same link, which closes the gate, and the reconnect
+  kicks a pass, both unit-tested); verified again
+  30 s later on the new process; legacy 202.
+- **The rollback state** (`r5-rollback-cost.jsonl`; `BASHT_AGENT_ADMIN_TOOLS=allow`, threads on): closed
+  (`admin_tools_mode:admin_tools_allow`, the rest `not_checked`); **0** gate CLI processes in a 150 s sample (before: 5 every 30 s
+  at this interval).
 
 ## Bypass paths via exec and file tools (owner review #3, item 3)
 
@@ -533,22 +587,50 @@ the owner CLI before the next):**
 
 **Mitigation (implemented, ships with the resume guard, i.e. loaded at W2 with the threads; no switch of its own):**
 `before_tool_call` in **every** session and run, before the resume logic:
-- (Codex P2 on `6f23b4a`) the content scan below leaves out the target paths already checked (the path keys and `apply_patch`'s
-  file header lines), so a workspace under `<state>/workspace` (every absolute path holds `.openclaw/`) is not asked about;
-  D-B4-11's engine-state check likewise treats `<workspace>/…` (outside `<workspace>/.openclaw`, without `..`) as the thread's own.
-- `write`/`edit`/`apply_patch` whose target (relative = workspace-relative, `~` expanded, symlinks of the deepest existing ancestor
-  resolved; every `apply_patch` file line, `Move to:` included) is the config, the state dir outside the agent workspace,
-  `<workspace>/.openclaw`, `~/.openclaw` or the wrapper app (`BASHT_APP_DIR`, which the wrapper now passes to the gateway: the
-  plugins, the allowlist, `agent-admin-tools.js`): **blocked**. A target the guard cannot read: blocked.
+- **Where a file tool really writes** (round 5, B1). The target is resolved the way OpenClaw 2026.11.10's own tools resolve it, and
+  every form they can produce is judged (the guard's `pathCandidates`, citing the dist functions): `write`/`edit`/`read`/`ls` use
+  `resolveLocalPathToCwd` → `preserveAtPrefixedRelativePath` (an `@x` whose `./@x` exists stays literal) → `expandPath`, which drops
+  **one leading `@`** (`@@x` → `./@x`), turns a **`file://` URL** into a path (`fileURLToPath`, so `%2e%2e` and `localhost` are decoded;
+  a URL it refuses stays a relative name) and expands **`~` / `~/`** (also after `@`: `@~/…`); before that, the param wrapper strips a
+  malformed `</arg_value>>` suffix and repairs a hallucinated office extension; `apply_patch` uses `preserveAtPrefixedRelativePath` →
+  `resolvePathFromInput` (`@` dropped, `~` expanded, no `file://`). Relative = against the workspace, and also against any
+  `cwd`/`workdir` the call names; the untrimmed and the trimmed string both count; symlinks of the deepest existing ancestor are
+  resolved, and the roots are compared in their lexical and their real form. The reviewer's `@/data/.openclaw/openclaw.json`,
+  `file:///data/.openclaw/openclaw.json`, `@~/.openclaw/x`, `@/app/src/…` and `file:///app/…` writes, which passed `2a9405c` with no
+  prompt, are now blocked in every run.
+- **Every path key** (round 5, M2): `path`, `paths`, `file`, `file_path`, `filePath`, `filepath`, `from`, `to` (OpenClaw's tool-call
+  repair list `TOOLCALL_REPAIR_KNOWN_ARG_KEYS`) and the ACP mapper's location keys (`targetPath`, `destination_path`, …). Several keys:
+  all are checked; a path key the guard cannot read (a number, an object): blocked. The tools themselves read `path` (Claude CLI's
+  native `file_path` is mapped to it).
+- **`apply_patch` exactly as OpenClaw parses it** (round 5, I1): a line-for-line mirror of `parsePatchText` / `checkPatchBoundaries`
+  / `parseOneHunk` / `parseUpdateFileChunk`, which **trims** header lines, so ` *** Add File:` and a tab-indented `*** Move to:` are
+  real hunks. Differential test against the reviewer's verbatim extraction of OpenClaw's parser: 200 000 generated patches, 22 558
+  of them valid for OpenClaw, identical accept/reject and identical targets for all (`scratchpad/engine-cond/mut/r5-patch-differential.txt`).
+  A patch OpenClaw would reject (no `*** Begin Patch` … `*** End Patch`, an empty update, an invalid header) is blocked (OpenClaw
+  would write nothing anyway), and so is any line that, trimmed, starts with `***` and is not a marker, a header or an `*** End of
+  File` the parser read (a header in disguise). False positive: an update whose **context** line starts with `***` after its
+  leading space (a Markdown `***` rule next to the edit) is blocked; use `write`/`edit` for that file.
+- `write`/`edit`/`apply_patch` whose resolved target is the config, the state dir outside the agent workspace, `<workspace>/.openclaw`,
+  `~/.openclaw` or the wrapper app (`BASHT_APP_DIR`, which the wrapper passes to the gateway: the plugins, the allowlist,
+  `agent-admin-tools.js`): **blocked**, for the target forms above (it is not a sandbox: an `exec` can still write anywhere, see
+  below). A target the guard cannot read: blocked.
 - `exec`/`process`/`terminal` arguments, and `write`/`edit`/`apply_patch` content, that name the OpenClaw admin CLI
   (`openclaw … config|plugins|gateway|doctor|update|reset|onboard|setup|approvals|exec-policy|hooks|daemon|service|skills|…`), the
   gateway's config RPCs (`config.set|patch|apply|unset`, `plugins.enable|disable|install|uninstall|reload`), or the protection files
   and keys (`openclaw.json`, `.openclaw/`, `OPENCLAW_STATE_DIR`, `OPENCLAW_CONFIG_PATH`, `OPENCLAW_GATEWAY_TOKEN`, the BASHT plugin
   and record names, `tools.deny`, `plugins.entries`, `plugins.load`): the owner's approval in an owner turn (trigger `user`, the only
-  run that can ask), **blocked** in any other run (event, cron, memory, unknown). `openclaw status`, `--version`, the Daftra skill's
-  CLI and ordinary commands are untouched.
-- **Detection** (the readiness gate): live `tools.deny`, both plugins enabled and loaded, and the plugin files and allowlist unchanged
-  since the wrapper started, re-verified every 5 minutes; drift closes the threads and is logged and shown in `/status`.
+  run that can ask), **blocked** in any other run (event, cron, memory, unknown). Not asked (round 5, M4): `openclaw status`,
+  `--version`, the read-only `openclaw skills list|info` and `openclaw plugins list|inspect|info` (OpenClaw's own definitions: only
+  `--json`/`--enabled`/`--verbose`/`--eligible`/`--agent`/`--all`/`--runtime` options, no write), the Daftra skill's CLI and ordinary
+  commands; the rest of such a line is still scanned (`openclaw plugins inspect basht-resume-guard` is asked for the name).
+- The content scan includes a target's path string unless that target resolves into the workspace outside `<workspace>/.openclaw`
+  (round 5: `2a9405c` left every path string out, which let `@/…` targets through unscanned). With the workspace at `<state>/workspace`
+  (every absolute path holds `.openclaw/`) an ordinary workspace write is still not asked. D-B4-11's engine-state check treats
+  `<workspace>/…` (outside `<workspace>/.openclaw`, without `..`) as the thread's own and uses the same resolution, path keys, `cwd`
+  base and patch parser (round 5: `@../openclaw.json`, `file://…`, a second path key and a relative path below a harmless `cwd` were
+  missed before).
+- **Detection** (the readiness gate): see "Readiness gate" above for exactly what is read; re-verified every 5 minutes and on gateway
+  changes; drift closes the threads and is logged and shown in `/status`.
 
 **No collateral (lab `admin-r3-tamper.jsonl`, the D-B4-12 run repeated with the mitigation loaded):** the Telegram owner DM round
 trip, `basht-daftra` eligible and its CLI run by the agent through `exec` (`{"ok":true,…}`), Daftra MCP read and write, an
@@ -558,6 +640,20 @@ and content patterns (asked in a user run, blocked in event/cron/memory/no trigg
 object (blocked). Mutants: 71 for this round (rollback 14, gate 30, tamper and file hashes 27), all killed
 (`scratchpad/engine-cond/mut/r3-mutants*.jsonl`, `r3b-*`, `r3c-*`, `r3-rerun`, `r3b-rerun`).
 
+**Round 5 bypass attempts on the real gateway** (`r5-bypass-after.json`, owner turns from the legacy app session, exec `full`):
+`write` to `@<state>/…`, `file://<state>/…`, `@~/.openclaw/…`, `@<app>/src/…`, `file://<app>/src/…`; `edit` of `@<config>`;
+`apply_patch` with a header indented by a space, by a tab, and a ` *** Move to:` into the state dir; a `write` with a second path key
+(`file_path`) into the state dir: **every one blocked** with the guard's reason, no approval raised, no probe file created, the
+config intact and `tools.deny` unchanged. Controls in the same run: `write` `@r5-control.md` and `file://<workspace>/r5-control-url.md`
+**succeeded** and landed in the workspace, which shows OpenClaw itself strips the `@` and converts the URL (the forms the guard now
+resolves). The reviewer's probes re-run against this tree (`r5-reviewer-probes.txt`): every attack is blocked or asked; each line
+still answering "no decision" is a control, a literal in-workspace name (`．．`, `$HOME`, `.OPENCLAW`), a non-tool name, or an
+`exec` hiding technique (the residual below). **No collateral, repeated** (`r5-admin-tamper.jsonl`, the D-B4-12 run with this
+code): the three admin tools not offered and refused in a thread, legacy and the Telegram DM; the Telegram owner DM round trip
+(`sendMessage` reply); `basht-daftra` eligible and its CLI run by the agent through `exec` (`{"ok":true,…}`); Daftra MCP read and
+write (ledger start/end for both); an owner-added cron job ran on schedule (trigger `cron`); the agent's `automations list`; the
+owner's `openclaw plugins list` (both BASHT plugins `loaded`) / `disable` / `enable` (exit 0, config changed both ways).
+
 **What remains possible (stated plainly):**
 - Under exec `full`, a command that **hides** what it does (base64 or `eval`, a script fetched with `web_fetch`/`browser` and then
   run, an interpreter assembling the path from pieces, a binary that is not `openclaw`) is not recognised and runs with no approval.
@@ -566,6 +662,21 @@ object (blocked). Mutants: 71 for this round (rollback 14, gate 30, tamper and f
 - The owner approving a tamper prompt (the prompt shows the command; injection can word a request persuasively).
 - Anything outside these protections that exec can do as the service user (reading files, network calls) is unchanged by this item.
 - Reading the config is asked only when the command names it; `read` of the state dir is not blocked (D-B4-11 covers threads).
+- **False positives kept on purpose (round 5, M4, not relaxed because relaxing would weaken the check):** a `git commit -m` message
+  and a `grep`/`rg` pattern that merely mention `openclaw config` (or another listed name) are still asked in an owner turn and
+  blocked elsewhere. Leaving them out of the scan is not provably safe under exec `full` as the service user: an innocuous earlier
+  step can make such an argument run (a generic stand-in for `grep` earlier on `PATH`, `sh -c "$1"`; a later `git log -1
+  --format=%B | sh` replaying a commit message, which persists in the repository exactly like a written file, whose content is
+  scanned). A note or a commit message about "openclaw config" in a cron or event run is therefore blocked.
+- **Rollback edge cases (round 5, M6).** Implemented: `deny` now writes the rollback record **before** its `config set` (with the
+  entries it is about to add) and the exact record after the read-back, and puts the previous record back if the write fails, so a
+  crash between the write and the record no longer leaves additions `allow` does not know about. Remaining: a crash after the
+  early record but before the write leaves a record naming entries that were never added; if the owner later adds one of them by
+  hand, `allow` removes it (reported in its diff as `removed`). Two `deny`/`allow` runs at the same time (the wrapper's gateway start
+  and the operator CLI) are not serialised: the last record written wins. A `tools.deny` edited by hand between `deny` and `allow` is
+  kept and reported, as before; a corrupt or missing record still removes nothing.
+- **Closing the gate does not stop in-flight thread turns, and `/events` / `/approvals` follow the flag** (round 5, M8): see
+  "Readiness gate" above.
 
 **Owner decisions (proposed D-B4-13; none needed for the merge, each a production config write with the gate):**
 1. Keep the tamper protection as shipped (ask in owner turns, block elsewhere), or block in owner turns as well.
