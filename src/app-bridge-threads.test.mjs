@@ -1106,6 +1106,10 @@ test("engine follow-up (a): the run view carries sessionSha256; a first send who
     assert.ok("sessionSha256" in r.json, "the field is always present");
     assert.equal(r.json.sessionSha256, null, "still running and no session yet: null, never a guess");
     link.sessions[key] = { key, sessionId: "sid-first" };
+    await sleep(1600);
+    r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.equal(r.json.status, "running");
+    assert.equal(r.json.sessionSha256, null, "only a terminal run is attributed to a session");
     link.history[key] = { messages: [userRow(K1, "row0001", Date.now()), { role: "assistant", content: [{ type: "text", text: "done" }], timestamp: Date.now(), __openclaw: { id: "row0002" } }] };
     link.waits[K1] = "ok";
     b.writeLink.emit("chat", { runId: K1, sessionKey: key, seq: 1, state: "final", message: { role: "assistant", content: [{ type: "text", text: "done" }] } });
@@ -1117,6 +1121,18 @@ test("engine follow-up (a): the run view carries sessionSha256; a first send who
     r = await b.call("GET", `/threads/${A}/runs/${K1}`);
     assert.equal(r.json.sessionSha256, await sha("sid-first"));
     assert.equal(link.requests.filter((q) => q.method === "sessions.describe").length, describes, "cached: no describe per poll");
+    // a run this process holds no send record of (e.g. after a bridge restart): read once, then cached
+    const b2 = await bridge({ link });
+    try {
+      const d0 = link.requests.filter((q) => q.method === "sessions.describe").length;
+      let v = await b2.call("GET", `/threads/${A}/runs/${K1}`);
+      assert.equal(v.json.sessionSha256, await sha("sid-first"));
+      const d1 = link.requests.filter((q) => q.method === "sessions.describe").length;
+      assert.ok(d1 > d0);
+      v = await b2.call("GET", `/threads/${A}/runs/${K1}`);
+      assert.equal(v.json.sessionSha256, await sha("sid-first"));
+      assert.equal(link.requests.filter((q) => q.method === "sessions.describe").length, d1, "cached per run");
+    } finally { await b2.close(); }
     // a send whose 202 already had the hash returns that same hash in the view without a new read
     link.sessions[key] = { key, sessionId: "sid-first" };
     await sleep(W + 20);

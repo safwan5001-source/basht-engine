@@ -144,6 +144,11 @@ test("review I-3: conversations_list, other sessions' automations/subagents, tra
   for (const [t, p] of ok) assert.equal(call(h, t, p), undefined, `${t} ${JSON.stringify(p)}`);
   const approve = createThreadTools({ ...POLICY, crossSessionReads: "approve" });
   assert.ok(approve.before_tool_call({ toolName: "conversations_list", params: {} }, CTX).requireApproval);
+  for (const a of ["list", "get", "runs", "scratch_get"]) assert.ok(approve.before_tool_call({ toolName: "automations", params: { action: a } }, CTX).requireApproval, `automations ${a} is a read, not a write`);
+  const allowReads = createThreadTools({ ...POLICY, crossSessionReads: "allow" });
+  assert.equal(allowReads.before_tool_call({ toolName: "automations", params: { action: "list" } }, CTX), undefined);
+  assert.ok(blocked(allowReads.before_tool_call({ toolName: "automations", params: { action: "remove", jobId: "j" } }, CTX)), "writes stay refused");
+  for (const path of ["/home/u/.openclaw/openclaw.json", "/srv/x/.openclaw", ".openclaw/credentials/x"]) assert.ok(blocked(call(h, "read", { path })), path);
 });
 
 test("review: tool names with an openclaw__ prefix are normalised too; sessions_history {} is this conversation (M-8)", () => {
