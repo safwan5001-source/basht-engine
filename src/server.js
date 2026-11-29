@@ -26,6 +26,7 @@ import { createAppBridge, parseTranscribeOutput } from "./app-bridge.js";
 import { CONTROL_READ_RPC, CONTROL_WRITE_RPC, validateControlRpc } from "./app-control.js";
 import { createGatewayLink } from "./gateway-link.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
+import { applyAgentAdminTools } from "./agent-admin-tools.js";
 import { validateSessionRpc } from "./session-rpc-guard.js";
 import { threadsEnabled } from "./thread-keys.js";
 import { signingConfigFromEnv } from "./app-bridge-signing.js";
@@ -585,6 +586,8 @@ async function ensureGatewayRunning() {
       } catch (err) {
         log.warn("persona", `skipped: ${err.message}`);
       }
+      // D-B4-12: deny the agent's plugin/gateway admin tools (only when BASHT_AGENT_ADMIN_TOOLS says so; never throws)
+      await applyAgentAdminTools((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log);
       await startGateway();
       const ready = await waitForGatewayReady({ timeoutMs: 60_000 });
       if (!ready) {
