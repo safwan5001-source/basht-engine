@@ -105,3 +105,48 @@ test("item 11: the bridge doc's API contract: a retry after a definite refusal g
   assert.match(para, /a NEW id/);
   for (const c of ["not_written", "too_large", "cold", "conflict", "archived", "engine_starting"]) assert.ok(para.includes(`\`${c}\``), c);
 });
+
+test("D-B4-11/12: the final enablement block merges both plugin paths, sets both entries, denies the agent admin tools; any failure writes nothing", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const os = await import("node:os"); const path = await import("node:path");
+  const block = bashBlocks(section("## Final enablement (W2)", null))[0];
+  assert.ok(block, "a bash block");
+  const REPO = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
+  const UNSET = (p) => JSON.stringify({ ok: false, error: { type: "cli_error", message: `Config path is valid but unset: ${p}. The runtime default applies until you set an authored value with openclaw config set ${p} <value>.` } }, null, 2);
+  const runWith = (initial, { failGet = false } = {}) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "b4-final-"));
+    const store = path.join(dir, "cfg.json"); const log = path.join(dir, "calls.log");
+    fs.writeFileSync(store, JSON.stringify(initial));
+    // a stateful stub `openclaw` with the real 2026.11.10 output shapes (unset: exit 1 + JSON error on stdout)
+    fs.writeFileSync(path.join(dir, "openclaw"), `#!/usr/bin/env node
+const fs = require("fs"); const a = process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)}, a.join(" ") + "\\n");
+const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(store)}, "utf8")); const save = () => fs.writeFileSync(${JSON.stringify(store)}, JSON.stringify(cfg));
+const UNSET = ${UNSET.toString()};
+if (a[0] === "config" && a[1] === "get") { if (${failGet}) { console.error("Error: gateway config could not be read"); process.exit(1); }
+  if (!(a[2] in cfg)) { console.log(UNSET(a[2])); process.exit(1); } console.log(JSON.stringify(cfg[a[2]], null, 2)); process.exit(0); }
+if (a[0] === "config" && a[1] === "set") { cfg[a[2]] = JSON.parse(a[3]); save(); console.log("Updated " + a[2] + "."); process.exit(0); }
+if (a[0] === "config" && a[1] === "unset") { delete cfg[a[2]]; save(); process.exit(0); }
+if (a[0] === "config" && a[1] === "validate") { console.log("Config valid"); process.exit(0); }
+if (a[0] === "plugins" && a[1] === "list") { console.log("plugins"); process.exit(0); }
+process.exit(2);`, { mode: 0o755 });
+    const r = spawnSync("bash", ["-c", block], { env: { PATH: `${dir}:${process.env.PATH}`, BASHT_APP_DIR: REPO }, encoding: "utf8" });
+    const out = { status: r.status, out: r.stdout + r.stderr, calls: fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "", cfg: JSON.parse(fs.readFileSync(store, "utf8")) };
+    fs.rmSync(dir, { recursive: true, force: true });
+    return out;
+  };
+  const fresh = runWith({});
+  assert.equal(fresh.status, 0, fresh.out);
+  assert.deepEqual(fresh.cfg["plugins.load.paths"], [`${REPO}/src/plugins/basht-resume-guard.mjs`, `${REPO}/src/plugins/basht-thread-tools.mjs`]);
+  assert.deepEqual(fresh.cfg["plugins.entries.basht-resume-guard"], { enabled: true, hooks: { allowConversationAccess: true } });
+  assert.deepEqual(fresh.cfg["plugins.entries.basht-thread-tools"], { enabled: true });
+  assert.deepEqual(fresh.cfg["tools.deny"], ["gateway", "openclaw", "plugins"]);
+  const merged = runWith({ "plugins.load.paths": ["/data/other.mjs", `${REPO}/src/plugins/basht-resume-guard.mjs`], "tools.deny": ["browser"] });
+  assert.equal(merged.status, 0, merged.out);
+  assert.deepEqual(merged.cfg["plugins.load.paths"], ["/data/other.mjs", `${REPO}/src/plugins/basht-resume-guard.mjs`, `${REPO}/src/plugins/basht-thread-tools.mjs`], "merged, never overwritten");
+  assert.deepEqual(merged.cfg["tools.deny"], ["browser", "gateway", "openclaw", "plugins"]);
+  const failing = runWith({}, { failGet: true });
+  assert.equal(failing.status, 1); assert.match(failing.out, /config get failed: stop, nothing written/);
+  assert.ok(!/config set/.test(failing.calls), "nothing written");
+  const notArray = runWith({ "plugins.load.paths": { a: 1 } });
+  assert.notEqual(notArray.status, 0); assert.ok(!/config set/.test(notArray.calls));
+});

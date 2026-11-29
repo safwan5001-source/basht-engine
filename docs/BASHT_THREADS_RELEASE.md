@@ -11,7 +11,8 @@ development only. **Merge, deploy, enabling the flag and any production config w
 | `BASHT_THREADS=on` | engine (Railway variable of this service) | **unset = off** | Exactly `on` turns on: the write link (a second loopback WebSocket), `/app/v1/threads/*`, the capability ids `sessions.multi.v1`, `send.ws.v1`, `events.thread.v1` and `threads` in `/status`, `thread` on approvals/events, the global one-run cap on legacy `/send` (plus `busyThread`), the typed `archived` errorCode on legacy runs, `writeLinkProfile` and `threads` in `/status`. Any other value is off |
 | `BASHT_THREADS` | API (`app/config.py`, P2-B4-2) | off | The API's own switch; the app also needs `sessions.multi.v1` and `send.ws.v1` in the engine's `/status` |
 | D-B4-9 plugin | gateway config `plugins.load.paths` + `plugins.entries` | **not loaded** | See "D-B4-9 plugin" below |
-| D-B4-11 plugin | gateway config `plugins.load.paths` + `plugins.entries` | **not loaded** | Pending owner decision; see "D-B4-11" below |
+| D-B4-11 plugin | gateway config `plugins.load.paths` + `plugins.entries` | **not loaded** | Approved 2026-11-29; loaded at the final enablement (below) |
+| `BASHT_AGENT_ADMIN_TOOLS` | engine (Railway variable) | **unset = no change** | D-B4-12, approved 2026-11-29: `deny` makes the wrapper add `gateway`, `openclaw`, `plugins` to `tools.deny` before every gateway start (`allow` removes exactly those); see "D-B4-12" below |
 
 Always on (not behind the flag; legitimate traffic is unchanged): the wrapper-level session-key check on every bridge RPC
 (`src/session-rpc-guard.js`) and the admin link's closed `sessions.describe` params.
@@ -303,7 +304,7 @@ Development and lab only; nothing below touched production. Evidence: `scratchpa
 - **W2-d** (isolation smoke): two threads, a distinct fact in each, then ask each about the other's fact; the engine log shows two
   different native Claude session ids for the two keys (`cli session` lines).
 
-## D-B4-11 (pending owner decision): `src/plugins/basht-thread-tools.mjs` (shipped unloaded)
+## D-B4-11 (approved 2026-11-29): `src/plugins/basht-thread-tools.mjs` (shipped unloaded; loaded at the final enablement)
 
 **Why:** security finding I-2. Under option A a thread turn runs as the owner, so the `"*"` deny list does not apply and a compliant
 model steered by text inside a thread can read other conversations (`sessions_history`, `sessions_search`, `sessions_list`: lab
@@ -365,6 +366,94 @@ no longer listed the thread (it appears with `archived:true`/`"all"`), but `sess
 its content, and a send to it is refused `409 archived` until restored. So archiving on hide would keep hidden threads out of the
 default listing only, not out of history or search, and would make every send to them fail until an explicit restore.
 
-**Enable (if the owner approves D-B4-11):** the same procedure and gate as the D-B4-9 guard, with the path
-`/app/src/plugins/basht-thread-tools.mjs` merged into `plugins.load.paths` and the entry `plugins.entries.basht-thread-tools`
-`{"enabled":true}` (it needs no conversation access); disable with `enabled false`, keeping the path (BUG-3 applies equally).
+**Enable:** approved by the owner (mode as shipped: deny session writes and cross-session reads in app threads). It is loaded
+together with the resume guard at the final enablement below; disable with
+`openclaw config set plugins.entries.basht-thread-tools.enabled false --strict-json`, keeping the path (BUG-3 applies equally).
+
+## D-B4-12 (approved 2026-11-29): the agent cannot change plugins or the gateway
+
+Owner's wording: "prevent the agent from modifying Plugins and Gateway settings or disabling the protection itself, while keeping
+the owner's authorised administration and legitimate operational capabilities; verify WhatsApp, skills, integrations and scheduled
+tasks are not disabled."
+
+**Why:** the lab showed that an owner-tier turn's `plugins {action:"disable"}` ran with **no** approval and switched a plugin off at
+once, so a prompt injection in any owner conversation (legacy app, WhatsApp, a thread) could disable the guard; `gateway` can restart
+or update the engine.
+
+**Mechanism** (`src/agent-admin-tools.js`): OpenClaw 2026.11.10's global tool policy `tools.deny` (deny wins over every allow,
+`alsoAllow`, profile, owner and sender policy; it applies to every session and to model-invoked tools only) with `gateway`,
+`openclaw` (the CLI-like tool that can run `config set`) and `plugins`. The tool policy has no per-action rule
+(`tools.gatewayPolicy` would need a complete concrete allowlist of every other tool, MCP tools included, and a restart): the
+read-only actions of these three go too. `automations`, `message`, channel tools, skills, MCP tools and `exec` are not touched.
+Direct human administration is unaffected: the operator's `openclaw plugins …`, `openclaw config …`, `openclaw cron …`, the setup
+wizard and the deployment procedure do not go through agent tools.
+
+**Switch:** `BASHT_AGENT_ADMIN_TOOLS`, applied by the wrapper before every gateway start (next to the persona defaults). Unset (the
+default) or any other value: **no change** (a merge or deploy changes nothing). `deny`: the three are merged into `tools.deny`
+(other entries kept; idempotent; read back and logged `[agent-admin-tools] deny: applied|already in place`). `allow`: exactly
+those three are removed (an emptied list is unset). If the current value cannot be read as "unset" or a JSON array of strings,
+nothing is written. The change hot-applies (`Change will apply without restarting the gateway.`). Operator CLI, the same logic:
+`node /app/src/agent-admin-tools.js status|deny|allow`.
+
+**Lab proof** (real 2026.11.10 gateway and wrapper, claude-cli fake, guard + thread tools loaded, a Telegram channel on a mock Bot
+API standing in for WhatsApp; `scratchpad/engine-cond/lab/ev/admin-on.jsonl`, `admin-off.jsonl`, `real-cli-scripts.txt`):
+- `deny`: the wrapper logged `deny: applied`; `tools.deny` = `["gateway","openclaw","plugins"]`. In a thread, the legacy app session
+  and the Telegram DM session (`agent:main:telegram:direct:<owner>`) the three tools were not offered and every call (`plugins`
+  disable of both BASHT plugins, enable, uninstall, reload, list; `gateway` restart, update.run, update.cleanup; `openclaw`) answered
+  `Tool not available`. Unchanged: the Telegram inbound/outbound round trip (`sendMessage` reply), `basht-daftra` eligible
+  (`skills info`) and its CLI run by the agent (`capabilities` → `{"ok":true,…}`), Daftra MCP read and write (ledger), an
+  owner-added cron job running on schedule (trigger `cron`), `cron list`, the agent's `automations list` in legacy, and the owner's
+  `openclaw plugins list/disable/enable` (exit 0, config changed both ways). Both BASHT plugins stayed loaded.
+- unset: no wrapper write, `tools.deny` unset, `plugins`/`gateway` offered and running in legacy and Telegram (the thread's `gateway`
+  call is refused by D-B4-11), everything else as above.
+- The operator CLI and the final enablement block below ran against the **real** CLI on a production-like config: deny, idempotent
+  second deny, allow back to unset; both paths merged, both entries set, `config validate` passed; rollback valid.
+- **Not proven:** a real WhatsApp (Baileys) session (the lab has no WhatsApp; Telegram exercises the same channel session and tool
+  policy path); production's actual `tools.deny` value (read it in W2 before writing; the merge keeps it).
+
+**Residual:** an agent with `exec` (or a file-write tool) could still run `openclaw config …` or edit `openclaw.json`; that is governed
+by the exec approval policy and, in threads, by D-B4-11's state-dir rule, not by `tools.deny`. Owner turns lose the agent-side
+`gateway restart`/`update.run` and the `plugins list/inspect` reads; restarts and updates stay with the operator/deploy path.
+
+## Final enablement (W2): resume guard + thread tools + agent admin tools
+
+Production config writes (owner approval + the §11 gate; the gateway reloads plugins). Read each value before writing; any failure
+stops with nothing written. `BASHT_APP_DIR` defaults to `/app`.
+
+```bash
+APP="${BASHT_APP_DIR:-/app}"
+err=$(mktemp)
+if cur=$(openclaw config get plugins.load.paths --json 2>"$err"); then :
+elif printf '%s' "$cur" | node -e '
+let s = ""; process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+  let j; try { j = JSON.parse(s); } catch { process.exit(1); }
+  process.exit(j?.ok === false && j?.error?.type === "cli_error" && String(j.error.message ?? "").startsWith("Config path is valid but unset: plugins.load.paths.") ? 0 : 1);
+});' || grep -q "Config path is valid but unset: plugins.load.paths\." "$err"; then cur=null
+else echo "config get failed: stop, nothing written"; cat "$err"; rm -f "$err"; exit 1; fi
+rm -f "$err"
+new=$(node -e '
+const raw = process.argv[1], app = process.argv[2]; let cur;
+try { cur = raw && raw.trim() ? JSON.parse(raw) : null; } catch { console.error("not JSON: stop"); process.exit(1); }
+if (cur !== null && !Array.isArray(cur)) { console.error("not an array: stop"); process.exit(1); }
+let a = cur ?? [];
+for (const p of [`${app}/src/plugins/basht-resume-guard.mjs`, `${app}/src/plugins/basht-thread-tools.mjs`]) if (!a.includes(p)) a = [...a, p];
+console.log(JSON.stringify(a));' "$cur" "$APP") || exit 1
+echo "plugins.load.paths: $cur -> $new"
+openclaw config set plugins.load.paths "$new" --strict-json || exit 1
+openclaw config set plugins.entries.basht-resume-guard '{"enabled":true,"hooks":{"allowConversationAccess":true}}' --strict-json || exit 1
+openclaw config set plugins.entries.basht-thread-tools '{"enabled":true}' --strict-json || exit 1
+node "$APP/src/agent-admin-tools.js" deny || exit 1     # D-B4-12 now; also set BASHT_AGENT_ADMIN_TOOLS=deny on the service
+openclaw config validate || exit 1
+openclaw plugins list   # both basht-resume-guard and basht-thread-tools enabled
+```
+
+Then, on the engine service: set the Railway variable `BASHT_AGENT_ADMIN_TOOLS=deny` (so every later gateway start re-applies it;
+the variable change is a redeploy, hence the gate). Checks after the window (each must hold, else disable as below): `openclaw plugins
+list` shows both plugins enabled; `node /app/src/agent-admin-tools.js status` prints `"adminToolsDenied":true`; the wrapper log has
+`[agent-admin-tools] deny: …` and no `Daftra read allowlist unavailable`; one legacy app turn, one WhatsApp turn, one thread turn, and
+one scheduled job run normally (W2-c/W2-d above for the guard and isolation).
+
+**Disable (rollback), each independently:** `openclaw config set plugins.entries.basht-thread-tools.enabled false --strict-json`;
+the guard as in its section; D-B4-12: `node /app/src/agent-admin-tools.js allow` and remove the Railway variable (or set it to
+`allow`). Never remove a load path while its entry exists (BUG-3).
+
