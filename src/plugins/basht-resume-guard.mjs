@@ -198,9 +198,13 @@ function classify(abs, roots) {
   }
   return allWs ? "workspace" : "other";
 }
+const DRIVE_RE = /^@*(?:file:\/\/\/?)?[A-Za-z]:(?:[\\/]|$)/;
 /** The verdict for one raw target: "protected" if ANY candidate is, "workspace" if EVERY candidate is in the workspace, else "other". */
 export function targetClass(target, roots = protectedRoots(), cwds = []) {
   if (typeof target !== "string" || !target.trim() || target.includes("\0")) return "protected";
+  // review r5 m1: OpenClaw passes "C:/…" / "C:\…" through path.win32.normalize (a single relative name in the gateway's cwd, i.e. the
+  // app dir): never a workspace path
+  if (DRIVE_RE.test(target.trim())) return "protected";
   const home = path.dirname(roots.homeState);
   // relative targets: against the workspace (the tool's cwd) and against any cwd/workdir the call names (more candidates = stricter)
   const bases = [roots.workspace, ...cwds.filter((c) => typeof c === "string" && c.trim() && !c.includes("\0"))

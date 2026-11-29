@@ -13,7 +13,7 @@ development only. **Merge, deploy, enabling the flag and any production config w
 | D-B4-9 plugin | gateway config `plugins.load.paths` + `plugins.entries` | **not loaded** | See "D-B4-9 plugin" below |
 | D-B4-11 plugin | gateway config `plugins.load.paths` + `plugins.entries` | **not loaded** | Approved 2026-11-29; loaded at the final enablement (below) |
 | `BASHT_AGENT_ADMIN_TOOLS` | engine (Railway variable) | **unset = no change** | D-B4-12, approved 2026-11-29: `deny` makes the wrapper add `gateway`, `openclaw`, `plugins` to `tools.deny` before every gateway start and record what it added; `allow` removes exactly what was recorded (see "D-B4-12" below). **Required (`deny`) while `BASHT_THREADS=on`**: anything else keeps the thread routes closed |
-| `BASHT_THREADS_VERIFY_EVERY_MS` | engine (Railway variable) | unset = 300000 (5 min) | How often the readiness gate re-verifies while open (integer ms, clamped to 30 s … 1 h; while closed it retries every minute or faster) |
+| `BASHT_THREADS_VERIFY_EVERY_MS` | engine (Railway variable) | unset = 300000 (5 min) | How often the readiness gate re-verifies while open (integer ms, clamped to 30 s … 1 h; while closed it retries after 1, 2, 4 … minutes, capped at this interval, and at once on a gateway start, restart or change event, at most one change-event pass per 30 s) |
 
 Always on (not behind the flag; legitimate traffic is unchanged): the wrapper-level session-key check on every bridge RPC
 (`src/session-rpc-guard.js`) and the admin link's closed `sessions.describe` params.
@@ -348,7 +348,10 @@ and is refused in threads when loaded. Transcripts live in the agent's SQLite st
 `…/agents/main/agent/openclaw-agent.sqlite` returned its raw bytes (`SQLite format 3…`, text rows readable) from a thread **and** from
 the legacy session; loaded, the plugin refuses that path in threads. **Still open:** `exec` (e.g. `sqlite3`/`cat` of the store) is
 governed only by the exec approval policy, not by this plugin, so a thread with exec still reaches other transcripts if exec runs
-without approval; a path that reaches the store through a symlink the plugin cannot see is not caught (the check is lexical).
+without approval. Path arguments are resolved as OpenClaw does (`@`, `~`, `file://`, cwd/workdir) and through symlinks of the
+deepest existing ancestor; a drive-letter path (`C:/…`) is refused. Besides the file tools, `browser` (`upload {paths}`) and
+`view_image` (`path`) have their path keys judged the same way (review round 5 m1, m5); any OTHER tool that reads a local path by an
+argument this plugin does not know is not covered.
 
 **Do plugin and gateway mutations already need the owner's approval in the engine? (review I-3)** In the lab (owner-tier turns, no
 plugin) `gateway {action:"update.cleanup", dryRun:true}` ran without any approval, from a thread and from the legacy session, and a

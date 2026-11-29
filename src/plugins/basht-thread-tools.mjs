@@ -40,6 +40,9 @@ const PLUGIN_READ_ACTIONS = new Set(["list", "inspect", "search"]);
 const MEMORY_LOCAL_CORPORA = new Set(["memory", "wiki"]); // MEMORY.md/USER.md/memory/*.md (+ wiki): the owner's shared memory, by design
 // File tools: the engine state dir holds every session's transcripts (agents/<id>/agent/openclaw-agent.sqlite) and config/secrets
 const FILE_TOOLS = new Set(["read", "ls", "memory_get", "write", "edit", "apply_patch"]);
+// review r5 m5: other tools that read a local file by path (browser `upload {paths}`, `view_image {path}`): their path keys are judged
+// the same way (not their other arguments: a typed text or a URL is not a path)
+const PATH_READING_TOOLS = new Set(["browser", "view_image"]);
 const STATE_DIRS = [process.env.OPENCLAW_STATE_DIR, "/data/.openclaw"].filter((d) => typeof d === "string" && d.length > 1).map((d) => d.replace(/\/+$/, ""));
 // Codex P2: the agent workspace may live INSIDE the state dir (the wrapper's default <state>/workspace). Its files (MEMORY.md, memory/,
 // the owner's work) are the thread's own, by design; only <workspace>/.openclaw (workspace plugins) and a path that climbs out with
@@ -110,6 +113,7 @@ function pathTouchesEngineState(v, cwds = []) {
   if (typeof v !== "string") return false;
   const t = v.replace(/\\/g, "/");
   if (t.includes("\0")) return touchesEngineState(t); // OpenClaw refuses such a path; judged lexically
+  if (/^@*(?:file:\/\/\/?)?[A-Za-z]:(?:\/|$)/.test(t.trim())) return true; // review r5 m1: a drive path lands outside the workspace
   const home = os.homedir();
   const base = WORKSPACE || process.cwd();
   const bases = [base, ...cwds.filter((c) => typeof c === "string" && c && !c.includes("\0")).flatMap((c) => pathCandidates(c.replace(/\\/g, "/"), base, home))];
@@ -195,7 +199,7 @@ export const PATH_KEYS = Object.freeze(["path", "paths", "file", "file_path", "f
   "outputPath", "output_path", "inputPath", "input_path"]);
 const CWD_KEYS = ["cwd", "workdir"];
 /** The file-tool decision for engine state: null (fine) or a reason. Unreadable path keys and unparseable patches: refused. */
-function fileToolEngineState(n, p) {
+function fileToolEngineState(n, p, { bodies = true } = {}) {
   const cwds = CWD_KEYS.map((k) => own(p, k));
   if (cwds.some((c) => c !== undefined && c !== null && typeof c !== "string")) return "unreadable";
   const paths = [];
@@ -208,7 +212,7 @@ function fileToolEngineState(n, p) {
   }
   const strs = cwds.filter((c) => typeof c === "string");
   if (paths.some((v) => pathTouchesEngineState(v, strs)) || strs.some((c) => pathTouchesEngineState(c))) return "state";
-  for (const k of ["patch", "input"]) {
+  for (const k of bodies ? ["patch", "input"] : []) {
     const body = own(p, k);
     if (body === undefined || body === null) continue;
     if (typeof body !== "string") return "unreadable";
@@ -295,6 +299,11 @@ export function decide(policy, toolName, params, ctx) {
   if (FILE_TOOLS.has(n)) {
     const r = fileToolEngineState(n, p);
     if (r === "unreadable") return { d: "deny", why: "a file tool call this policy cannot read (path or patch)" };
+    return r ? read("engine state files (other conversations' transcripts)") : null;
+  }
+  if (PATH_READING_TOOLS.has(n)) {
+    const r = fileToolEngineState(n, p, { bodies: false });
+    if (r === "unreadable") return { d: "deny", why: `a ${n} call whose file path this policy cannot read` };
     return r ? read("engine state files (other conversations' transcripts)") : null;
   }
   if (n === "sessions_search") return isCurrent(own(p, "sessionKey"), key, false) ? null : read("searching other conversations");

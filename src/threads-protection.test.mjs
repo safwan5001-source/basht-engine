@@ -395,7 +395,7 @@ test("I3: nudge() (a link reconnected, config.changed, plugins.changed) re-verif
   const d = deps(w);
   const counted = { ...d, gatewayCall: async (m, p) => { if (m === "config.get") passes += 1; return d.gatewayCall(m, p); } };
   let t = 1_000;
-  const g = createThreadsProtection({ enabled: true, ...counted, now: () => t, setTimer: T.setTimer, clearTimer: T.clearTimer });
+  const g = createThreadsProtection({ enabled: true, ...counted, now: () => t, setTimer: T.setTimer, clearTimer: T.clearTimer, nudgeGapMs: 0 });
   await g.start("boot"); assert.equal(passes, 1); assert.equal(g.isOpen(), true);
   w.config.runtimeConfig.tools.deny = ["gateway"]; // what an in-process reload could leave
   t += 10; g.nudge("gateway_link_up"); g.nudge("gateway_config_changed"); g.nudge("gateway_plugins_changed");
@@ -466,4 +466,26 @@ test("I2: the CLI inspection's gatewayRuntime is the running gateway's own regis
     const rt = { ...w.runtime[GUARD_ID], gatewayRuntime: gr };
     assert.equal(checkPlugin("guard", w.live[GUARD_ID], rt, {}).reason, reason, JSON.stringify(gr));
   }
+});
+
+test("review r5 m3: a flapping link starts at most one nudge pass per NUDGE_MIN_GAP_MS; the close on a drop stays immediate", async () => {
+  const { NUDGE_MIN_GAP_MS } = await import("./threads-protection.js");
+  assert.equal(NUDGE_MIN_GAP_MS, 30_000);
+  const w = world();
+  const T = fakeTimers();
+  let passes = 0;
+  const d = deps(w);
+  const counted = { ...d, gatewayCall: async (m, p) => { if (m === "config.get") passes += 1; return d.gatewayCall(m, p); } };
+  let t = 1_000;
+  const g = createThreadsProtection({ enabled: true, ...counted, now: () => t, setTimer: T.setTimer, clearTimer: T.clearTimer });
+  await g.start("boot"); assert.equal(passes, 1);
+  t += 10; g.nudge("gateway_link_up");
+  let n = T.live().at(-1); assert.equal(n.ms, NUDGE_COALESCE_MS, "the first nudge: the short coalescing window");
+  t += NUDGE_COALESCE_MS; await T.fire(n); assert.equal(passes, 2);
+  g.invalidate("gateway_link_down"); assert.equal(g.isOpen(), false, "a drop still closes at once");
+  t += 100; g.nudge("gateway_link_up");
+  n = T.live().filter((x) => x.ms !== VERIFY_EVERY_MS && x.ms !== RETRY_CLOSED_MS).at(-1);
+  assert.ok(n.ms >= NUDGE_MIN_GAP_MS - NUDGE_COALESCE_MS - 200 && n.ms <= NUDGE_MIN_GAP_MS, `the next nudge pass waits out the gap (${n.ms})`);
+  t += n.ms; await T.fire(n); assert.equal(passes, 3);
+  g.stop();
 });

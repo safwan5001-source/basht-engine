@@ -213,3 +213,16 @@ test("round 5 B1/M2/M3: '@', 'file://', '~' forms, every path key, and a relativ
     assert.equal(call(h, t, p), undefined, `${t} ${JSON.stringify(p)}`);
   }
 });
+
+test("review r5 m1/m5: browser upload / view_image paths into engine state are cross-session reads; drive paths are refused; ordinary uses pass", () => {
+  const h = on();
+  for (const [t, p] of [["browser", { action: "upload", paths: ["/data/.openclaw/openclaw.json"] }], ["browser", { action: "upload", paths: ["ok.png", "/data/.openclaw/agents/main/agent/openclaw-agent.sqlite"] }],
+    ["view_image", { path: "/data/.openclaw/agents/main/sessions/s.jsonl" }], ["view_image", { path: "@/data/.openclaw/openclaw.json" }],
+    ["browser", { action: "upload", paths: [42] }], ["read", { path: "C:/data/x" }], ["write", { path: "c:\\x", content: "x" }]]) {
+    assert.ok(blocked(call(h, t, p)), `${t} ${JSON.stringify(p)}`);
+  }
+  for (const [t, p] of [["browser", { action: "open", url: "https://example.com" }], ["browser", { action: "type", input: "see /data/.openclaw/openclaw.json" }],
+    ["browser", { action: "upload", paths: ["photo.png"] }], ["view_image", { path: "MEMORY-chart.png" }]]) {
+    assert.equal(call(h, t, p), undefined, `${t} ${JSON.stringify(p)}`);
+  }
+});

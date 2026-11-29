@@ -45,6 +45,8 @@ export const RETRY_CLOSED_MS = 60_000;
 export const PASS_TIMEOUT_MS = 120_000;
 /** Kicks within this window are one pass (two links reconnecting, a burst of config.changed events). */
 export const NUDGE_COALESCE_MS = 2_000;
+/** review r5 m3: the least time between two passes that nudges start (a link that keeps reconnecting cannot cause a pass storm). */
+export const NUDGE_MIN_GAP_MS = 30_000;
 /** BASHT_THREADS_VERIFY_EVERY_MS: the open-gate interval, an integer clamped to [30 s, 1 h]; anything else = 5 min. Retry = min(it, 1 min). */
 export function verifyEveryFromEnv(env = process.env) {
   const v = Number(env?.BASHT_THREADS_VERIFY_EVERY_MS);
@@ -181,7 +183,7 @@ export async function verifyProtection({ env, gatewayCall, runCli, expected = ex
  */
 export function createThreadsProtection({ enabled, env = process.env, gatewayCall, runCli, log, now = Date.now, expected,
   verify = verifyProtection, everyMs = VERIFY_EVERY_MS, retryMs = RETRY_CLOSED_MS, setTimer = setTimeout, clearTimer = clearTimeout,
-  passTimeoutMs = PASS_TIMEOUT_MS, deadlineTimer = setTimeout, clearDeadline = clearTimeout, nudgeMs = NUDGE_COALESCE_MS }) {
+  passTimeoutMs = PASS_TIMEOUT_MS, deadlineTimer = setTimeout, clearDeadline = clearTimeout, nudgeMs = NUDGE_COALESCE_MS, nudgeGapMs = NUDGE_MIN_GAP_MS }) {
   let state = enabled ? "pending" : "off";
   let reason = enabled ? "not_verified_yet" : "threads_off";
   let checks = [];
@@ -195,6 +197,7 @@ export function createThreadsProtection({ enabled, env = process.env, gatewayCal
   let closedPasses = 0; // review I4: consecutive closed passes since the last success or kick (the backoff exponent)
   let lastPass = null; // { at, gen } of the pass that started last (a nudge it already covers is not repeated)
   let nudgeTimer = null, nudgeAt = null, nudgeCause = null;
+  let lastNudgeRun = -Infinity; // review r5 m3: a flapping link starts at most one nudge pass per nudgeGapMs (the close stays immediate)
   const exp = enabled ? (expected ?? expectedProtection()) : null; // ONCE, at wrapper start: the boot-time file hashes
   // An open gate is only as good as its last pass: without a fresh one (a hung pass, a timer that never fired) it reads as closed.
   const maxAgeMs = everyMs + passTimeoutMs + 30_000;
@@ -290,12 +293,14 @@ export function createThreadsProtection({ enabled, env = process.env, gatewayCal
       if (!enabled) return;
       if (nudgeAt === null) { nudgeAt = now(); nudgeCause = cause; }
       if (nudgeTimer) return;
+      const wait = Math.max(nudgeMs, nudgeGapMs - (now() - lastNudgeRun));
       nudgeTimer = setTimer(() => {
         nudgeTimer = null;
         const at = nudgeAt, why = nudgeCause; nudgeAt = null; nudgeCause = null;
-        if (lastPass && lastPass.gen === generation && lastPass.at >= at && (running || checkedAt !== null && checkedAt >= lastPass.at)) return;
+        if (lastPass && lastPass.gen === generation && lastPass.at > at && (running || checkedAt !== null && checkedAt >= lastPass.at)) return;
+        lastNudgeRun = now();
         void run(why, { reset: true });
-      }, nudgeMs);
+      }, wait);
       nudgeTimer?.unref?.();
     },
     /** Close at once: the gateway exited, is being restarted, or a link to it dropped. The next pass decides again. */

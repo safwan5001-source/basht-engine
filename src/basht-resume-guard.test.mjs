@@ -708,3 +708,21 @@ test("M4: read-only `openclaw skills list|info` and `openclaw plugins list|inspe
     assert.equal(tamperIn(h, "exec", { command }, "cron")?.block, true, `blocked: ${command}`);
   }
 });
+
+test("review r5 m1/m6: a drive-letter target is protected; a write through the REAL path of a symlinked state root is blocked", async () => {
+  const nfs = await import("node:fs"), nos = await import("node:os"), npath = await import("node:path");
+  const { tamperCheck, protectedRoots, targetClass } = await import("./plugins/basht-resume-guard.mjs");
+  const d = nfs.mkdtempSync(npath.join(nos.tmpdir(), "rg-sym-"));
+  const vol = npath.join(d, "vol"), data = npath.join(d, "data");
+  nfs.mkdirSync(npath.join(vol, ".openclaw", "workspace"), { recursive: true });
+  nfs.writeFileSync(npath.join(vol, ".openclaw", "openclaw.json"), "{}");
+  nfs.symlinkSync(vol, data);
+  const roots = protectedRoots({ OPENCLAW_STATE_DIR: npath.join(data, ".openclaw") }, npath.join(d, "home"));
+  for (const t of ["C:/x", "C:\\data\\.openclaw\\openclaw.json", "@C:/x", "c:", "file:///C:/x"]) assert.equal(targetClass(t, roots), "protected", t);
+  assert.ok(tamperCheck("apply_patch", { input: "*** Begin Patch\n*** Add File: C:/x\n+hi\n*** End Patch" }, roots)?.block, "apply_patch drive target");
+  const real = npath.join(vol, ".openclaw", "openclaw.json");
+  assert.ok(tamperCheck("write", { path: real, content: "{}" }, roots)?.block, "the real path of the symlinked state dir is blocked, not just asked");
+  assert.ok(tamperCheck("write", { path: npath.join(data, ".openclaw", "openclaw.json"), content: "{}" }, roots)?.block);
+  assert.equal(tamperCheck("write", { path: npath.join(vol, ".openclaw", "workspace", "notes.md"), content: "x" }, roots), null, "the workspace through its real path");
+  nfs.rmSync(d, { recursive: true, force: true });
+});
