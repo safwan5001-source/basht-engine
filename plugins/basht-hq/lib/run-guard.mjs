@@ -23,7 +23,7 @@ import { createReservations, providerId, modelId } from './usage-meter.mjs';
 
 const estTokens = (event) => { let n = 0; try { n = String(event?.prompt ?? '').length + String(event?.systemPrompt ?? '').length + JSON.stringify(event?.messages ?? []).length; } catch { n = 0; } return Math.min(99_999_999, Math.ceil(n / 4)); };
 
-export function createRunGuard({ cp = null, bindings = null, requireSessionBinding = true, mainAgentId = 'main', newAgentSessions = 'hook-only', budget = {}, reservations = createReservations(), log = () => {}, now = Date.now, observing = () => false } = {}) {
+export function createRunGuard({ cp = null, bindings = null, requireSessionBinding = true, mainAgentId = 'main', newAgentSessions = 'hook-only', budget = {}, reservations = createReservations(), releaseDelayMs = 5_000, log = () => {}, now = Date.now, observing = () => false } = {}) {
   const bmode = ['enforce', 'observe', 'off'].includes(budget.mode) ? budget.mode : 'enforce';
   const bmain = ['enforce', 'observe', 'off'].includes(budget.main) ? budget.main : 'observe';
   const estOut = Number.isSafeInteger(budget.estOutputTokens) && budget.estOutputTokens > 0 ? budget.estOutputTokens : 4096;
@@ -49,11 +49,15 @@ export function createRunGuard({ cp = null, bindings = null, requireSessionBindi
   }
 
   /** agent_end: a reservation no model call of the run settled stops counting (POST /budget/release). Never throws. */
+  // Lab-verified ordering (2026.11.10): agent_end can fire BEFORE the run's llm_output, so the release waits `releaseDelayMs` and only
+  // releases a reservation no usage event has taken by then (an unreleased one lapses at the CP's TTL and counts at its estimate).
   function onAgentEnd(event, ctx = {}) {
     const runId = event?.runId ?? ctx?.runId; const agent = ctx?.agentId;
-    const rid = reservations.take(runId);
-    if (!rid || !cp || !agent) return;
-    cp.budgetRelease(agent, { reservation_id: rid }).then(() => log({ evt: 'hq_budget_released', agent })).catch((e) => log({ evt: 'hq_budget_release_failed', agent, code: e?.code ?? 'error' }));
+    if (!cp || !agent || !reservations.has(runId)) return;
+    const t = setTimeout(() => {
+      const rid = reservations.take(runId); if (!rid) return;
+      cp.budgetRelease(agent, { reservation_id: rid }).then(() => log({ evt: 'hq_budget_released', agent })).catch((e) => log({ evt: 'hq_budget_release_failed', agent, code: e?.code ?? 'error' }));
+    }, releaseDelayMs); t?.unref?.();
   }
 
   /** The before_agent_run handler. */

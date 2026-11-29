@@ -145,7 +145,7 @@ test('P2 before_agent_run: new agents run only on their control-plane hook sessi
     assert.ok(!mock.state.requests.some((q) => q.route === 'POST /budget/precheck' && q.headers['x-hq-agent'] === 'main'), 'main: read-only /budget/check, never a reservation');
     // reservations: the run's precheck reservation is settled by the first model call, or released at agent_end
     const { createReservations } = await import('../lib/usage-meter.mjs');
-    const res = createReservations(); const g3 = createRunGuard({ cp, reservations: res });
+    const res = createReservations(); const g3 = createRunGuard({ cp, reservations: res, releaseDelayMs: 5 });
     mock.owner.budgetAllow('mizan');
     assert.equal(await g3.hook(ev, { agentId: 'mizan', sessionKey: HOOK('mizan'), runId: 'run-r1', modelProviderId: 'OpenAI', modelId: 'gpt-x' }), undefined);
     assert.ok(res.has('run-r1'));
