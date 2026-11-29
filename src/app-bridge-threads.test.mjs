@@ -1094,6 +1094,38 @@ test("BUG-5: a new conversation's session hash is captured after the ack (bounde
   } finally { await b2.close(); }
 });
 
+test("engine follow-up (a): the run view carries sessionSha256; a first send whose 202 had null gets it once the run ends", async () => {
+  const link = fakeLink(); link.autoSession = false;
+  const key = `agent:main:app:owner:${A}`;
+  const b = await bridge({ link });
+  try {
+    const s = await send(b, A, K1);
+    assert.equal(s.status, 202);
+    assert.equal(s.json.sessionSha256, null, "the session was not visible within the bounded retries (the first-turn gap)");
+    let r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.ok("sessionSha256" in r.json, "the field is always present");
+    assert.equal(r.json.sessionSha256, null, "still running and no session yet: null, never a guess");
+    link.sessions[key] = { key, sessionId: "sid-first" };
+    link.history[key] = { messages: [userRow(K1, "row0001", Date.now()), { role: "assistant", content: [{ type: "text", text: "done" }], timestamp: Date.now(), __openclaw: { id: "row0002" } }] };
+    link.waits[K1] = "ok";
+    b.writeLink.emit("chat", { runId: K1, sessionKey: key, seq: 1, state: "final", message: { role: "assistant", content: [{ type: "text", text: "done" }] } });
+    await sleep(1600);
+    r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.equal(r.json.status, "done");
+    assert.equal(r.json.sessionSha256, await sha("sid-first"), "known once the run ended in the conversation's current session");
+    const describes = link.requests.filter((q) => q.method === "sessions.describe").length;
+    r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.equal(r.json.sessionSha256, await sha("sid-first"));
+    assert.equal(link.requests.filter((q) => q.method === "sessions.describe").length, describes, "cached: no describe per poll");
+    // a send whose 202 already had the hash returns that same hash in the view without a new read
+    link.sessions[key] = { key, sessionId: "sid-first" };
+    await sleep(W + 20);
+    const s2 = await send(b, A, K2);
+    r = await b.call("GET", `/threads/${A}/runs/${K2}`);
+    assert.equal(r.json.sessionSha256, s2.json.sessionSha256);
+  } finally { await b.close(); }
+});
+
 test("round-2 edges: two real finals keep the FIRST; ack 'ok' is done even with history unreadable; a non-final own row keeps 'running'; null-hash resend after a restart is already_received", async () => {
   const key = `agent:main:app:owner:${A}`;
   const b = await bridge();

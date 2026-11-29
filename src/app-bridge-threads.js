@@ -392,6 +392,7 @@ export function registerThreadRoutes(router, ctx) {
   const { link, writeLink, gatewayCall, now = Date.now, log, gate } = ctx;
   const runs = createThreadRuns({ writeLink, now, messageText: ctx.messageText });
   const sends = new Map(); // clientMsgId -> { tid, at, sessionSha256, bodySha256 }: this process only (the API holds the durable record)
+  const viewSha = new Map(); // runId -> sessionSha256 read by the run view (bounded): runs this process has no send record of
   const remember = (K, rec) => { sends.set(K, rec); while (sends.size > MAX_SEND_RECORDS) sends.delete(sends.keys().next().value); };
   const reply = (res, status, error, extra = {}) => res.status(status).json({ ok: false, error, ...extra });
   const bad = (res, reason) => reply(res, 400, "bad_request", reason ? { reason } : {});
@@ -682,7 +683,21 @@ export function registerThreadRoutes(router, ctx) {
       if (TERMINAL.has(o.status) && !o.textPending && !o.incomplete && !live.finalText && o.text) { live.text = o.text; live.finalText = true; }
     }
     const steps = live ? live.steps : seg?.state === "found" ? stepsFrom(seg.rows, 0) : [];
-    res.json({ ok: true, runId: K, thread: k.tid, status: o.status, text: ctx.cleanLiveText(o.text, { streaming: o.status === "running" }), phase: live?.phase ?? null,
+    // engine follow-up (a): the session this run belongs to, so the API can store it when the first send's 202 carried null (the
+    // new session appeared after the ack). Known from the send, else read once the run is terminal AND located in the
+    // conversation's current history (so it ran in the current session); cached per run; null when it cannot be read.
+    let sessionSha256 = sends.get(K)?.sessionSha256 ?? viewSha.get(K) ?? null;
+    if (!sessionSha256 && TERMINAL.has(o.status) && o.located !== false && link?.isUp?.()) {
+      try {
+        const s = await describe(k.qualified);
+        if (s?.sessionId) {
+          sessionSha256 = sha256(s.sessionId);
+          const rec = sends.get(K); if (rec) rec.sessionSha256 = sessionSha256;
+          viewSha.set(K, sessionSha256); while (viewSha.size > 500) viewSha.delete(viewSha.keys().next().value);
+        }
+      } catch { sessionSha256 = null; }
+    }
+    res.json({ ok: true, runId: K, thread: k.tid, status: o.status, text: ctx.cleanLiveText(o.text, { streaming: o.status === "running" }), phase: live?.phase ?? null, sessionSha256,
       steps, startedAt: live?.startedAt ?? null, finishedAt: live?.finishedAt ?? null,
       ...(live?.errorCode ? { errorCode: live.errorCode } : {}),
       // the engine continued this turn in a NEW run after a restart (lab L5): shown as what it is, never re-executed by the bridge
