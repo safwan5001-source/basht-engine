@@ -33,10 +33,10 @@ export const BROKER_ROUTES = Object.freeze(['/sessions/binding', '/preflight', '
   '/effects/fail', '/effects/retry', '/effects/get', '/approvals/consume', '/usage', '/broker/events',
   // P2 (CP Track C auth.py BROKER_ROUTES: hq_business_check / _legacy_reserve / _legacy_resolve, hq_egress_check)
   '/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve', '/egress/grants/check']);
-// P2 routes the engine calls (CP Track C: business fingerprints, usage ingestion, egress domain grants). Business routes follow the CP's
-// router.py (P2-C, uncommitted at the time of writing); egress / usage / budget-precheck bodies are the engine's proposal until the CP
-// coordination doc lists them (docs/hq/HQ-CONTROL-PLANE-COORDINATION.md §5.1 step 7).
-export const P2_ROUTES = Object.freeze(['/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve', '/egress/grants/check', '/egress/request', '/usage/model-events']);
+// P2 routes the engine calls, as implemented by the CP's Track C (services/api/app/hq/router.py + business.py / usage.py / egress.py /
+// knowledge_import.py; uncommitted in the CP worktree at the time of writing — re-check against its coordination doc §8 when it lands).
+export const P2_ROUTES = Object.freeze(['/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve',
+  '/egress/grants/check', '/egress/grants/request', '/usage/model-events', '/budget/precheck', '/budget/release']);
 export const BROKER_ONLY_ROUTES = Object.freeze(['/effects/in_flight', '/effects/confirm', '/effects/fail', '/effects/retry', '/broker/events']);
 const AGENT_RE = /^[a-z][a-z0-9_-]{1,31}$/;
 const SESSION_RE = /^[A-Za-z0-9:_.-]{1,200}$/;
@@ -149,12 +149,11 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     // R1.2 broker audit events (BROKER only): {session_key?, event, outcome, effect_id?, params_digest?, risk?, tenant_id?} -> { seq }
     brokerEvent: (agent, body, o) => request('POST', '/broker/events', defined(body), as(agent, o)),
     // ---- P2 ----------------------------------------------------------------------------------------------------------------------
-    // temporary egress domain grant (owner-approved, time-boxed) on top of the agent's curated allowlist (BROKER + gateways)
-    //   {session_key?, agent_id, host, tenant_id?} -> { active: true, grant_id, domain, valid_until } | { active: false, reason }
-    checkEgressGrant: (agent, { host, tenant_id, session_key }, o) => request('POST', '/egress/grants/check', withSession(defined({ agent_id: agent, host, tenant_id }), session_key), as(agent, o)),
-    // an agent asks the owner for a domain (gateway principal; the CP creates a pending owner decision, never a grant)
-    //   {session_key?, agent_id, domain, reason, ttl_hours?, tenant_id?} -> { request_id, status: "pending", domain }
-    requestEgress: (agent, { domain, reason, ttl_hours, tenant_id, session_key }, o) => request('POST', '/egress/request', withSession(defined({ agent_id: agent, domain, reason, ttl_hours, tenant_id }), session_key), as(agent, o)),
+    // egress beyond the curated allowlist (CP egress.py): an owner-managed CATEGORY the agent belongs to, or a live owner-approved GRANT
+    //   check   {session_key?, agent_id, domain} -> { agent_id, domain, allowed, via: "category"|"grant"|null, grant_id?, valid_until?, reason? }
+    //   request (gateway) {session_key?, agent_id, domain, include_subdomains?, reason (<=300), ttl_seconds (60..7 d)} -> { grant: {...status}, pre_approved }
+    checkEgressGrant: (agent, { domain, session_key }, o) => request('POST', '/egress/grants/check', withSession({ agent_id: agent, domain }, session_key), as(agent, o)),
+    requestEgress: (agent, { domain, include_subdomains, reason, ttl_seconds, session_key }, o) => request('POST', '/egress/grants/request', withSession(defined({ agent_id: agent, domain, include_subdomains, reason, ttl_seconds }), session_key), as(agent, o)),
     // cross-task business fingerprints (CP computes the fingerprint from `business`; app/hq/business.py)
     //   check   (dry run)  {session_key?, tenant_id?, business} -> { kind, fingerprint, duplicate, blocking_state?, blocking_source?, ... }
     //   reserve (BROKER, legacy proposals) {session_key?, tenant_id?, business, proposal_ref, action, payload_digest}
@@ -166,9 +165,14 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
       request('POST', '/business/fingerprints/reserve', withSession(defined({ tenant_id, business, proposal_ref, action, payload_digest }), session_key), as(agent, o)),
     businessResolve: (agent, { tenant_id, fingerprint_id, outcome, effect_ref, session_key }, o) =>
       request('POST', '/business/fingerprints/resolve', withSession(defined({ tenant_id, fingerprint_id, outcome, effect_ref }), session_key), as(agent, o)),
-    // provider-reported model usage (gateway principal; advisory for budgets the CP prices; idempotent on event_id)
-    //   {session_key?, agent_id, event_id, run_id?, provider, model, tokens_in, tokens_out, tokens_cached?, tokens_cache_write?, at, tenant_id?}
-    recordModelUsage: (agent, body, o) => request('POST', '/usage/model-events', withSession(defined({ agent_id: agent, ...body, session_key: undefined }), body?.session_key), as(agent, o)),
+    // authoritative usage meter (CP usage.py): the PROVIDER-REPORTED tokens after a call; the CP prices it, idempotent by (provider,
+    // request_id), settles the call's reservation
+    //   {session_key?, agent_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, request_id, ts, reservation_id?}
+    recordModelUsage: (agent, { session_key, ...body }, o) => request('POST', '/usage/model-events', withSession(defined({ agent_id: agent, ...body }), session_key), as(agent, o)),
+    // pre-call budget guard: allow/deny + a RESERVATION of the estimated cost  {agent_id, provider, model, est_input_tokens, est_output_tokens, ...}
+    //   -> { decision, reasons, reservation_id, expires_at?, alert_level?, estimated_cost_usd, ... };  release {reservation_id} if no call happened
+    budgetPrecheck: (agent, body, o) => request('POST', '/budget/precheck', defined({ agent_id: agent, ...body }), as(agent, o)),
+    budgetRelease: (agent, { reservation_id }, o) => request('POST', '/budget/release', { reservation_id }, as(agent, o)),
   };
 }
 

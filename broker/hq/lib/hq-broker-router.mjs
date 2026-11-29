@@ -212,9 +212,10 @@ export function createHqRouter(options = {}) {
     if (!cfg.egressGrants || !cp) return null;
     const k = agentId + '\n' + (scope?.session ?? '') + '\n' + host; const t = now(); const c = grantCache.get(k);
     if (c && t < c.until) return c.grant;
-    const r = await cp.checkEgressGrant(agentId, { host, session_key: agentId === 'main' ? undefined : scope?.session, tenant_id: scope?.session && agentId !== 'main' ? undefined : (cfg.tenantId ?? undefined) });
+    const r = await cp.checkEgressGrant(agentId, { domain: host, session_key: agentId === 'main' ? undefined : scope?.session });
     const exp = r?.valid_until ? Date.parse(r.valid_until) : NaN;
-    const grant = r?.active === true && (!r.valid_until || exp > t) ? { active: true, grant_id: r.grant_id ?? null, domain: typeof r.domain === 'string' ? r.domain.toLowerCase() : host, valid_until: r.valid_until ?? null } : null;
+    // CP egress.py: allowed via an owner-managed category or a live approved grant; the reply's domain is the normalised HOST asked about
+    const grant = r?.allowed === true && r.domain === host && (!r.valid_until || exp > t) ? { active: true, via: r.via ?? 'grant', grant_id: r.grant_id ?? null, domain: host, valid_until: r.valid_until ?? null } : null;
     if (grantCache.size > 5000) grantCache.delete(grantCache.keys().next().value);
     grantCache.set(k, { grant, until: grant ? Math.min(t + 30_000, Number.isFinite(exp) ? exp : t + 30_000) : t + 5_000 });
     return grant;
@@ -369,7 +370,8 @@ export function createHqRouter(options = {}) {
    * computes the fingerprint from the business description built from this proposal, hq-fingerprint.mjs). A live duplicate refuses
    * the proposal early (nothing is stored) unless the request names an owner override (header x-basht-hq-override: <override id>):
    * the override itself is verified and consumed by the CP, atomically, when the approved proposal is executed (guardExecution).
-   * Attested AND legacy proposals; returns { kind, fingerprint, duplicate, override } or null; throws HqRefused.
+   * Attested proposals: a duplicate is refused here. Legacy proposals (main): advisory — kept with a warning, refused at approve.
+   * Returns { kind, fingerprint, duplicate, override, advisory?, warning? } or null; throws HqRefused.
    */
   async function checkProposal({ proposal, gate: g, req }) {
     if (!executor || cfg.fingerprints === 'off' || !proposal || proposal.status !== 'READY_FOR_APPROVAL') return null;
@@ -393,6 +395,11 @@ export function createHqRouter(options = {}) {
     }
     if (r?.duplicate === true) {
       audit(override ? 'hq_duplicate_override_named' : 'hq_duplicate_business_operation', { agent, legacy, id: proposal.id, kind: r.kind, fingerprint: String(r.fingerprint ?? '').slice(0, 16), blocking_state: r.blocking_state ?? null, blocking_source: r.blocking_source ?? null });
+      // main's legacy path (daftra-cli -> console): ADVISORY here — the proposal is kept with a warning, because only the owner can
+      // approve it anyway and the rule is enforced authoritatively at approve time (the owner authorises a real second copy in the
+      // app and approves again); the CLI has no way to name an override.
+      if (legacy && !override) return { kind: r.kind, fingerprint: r.fingerprint ?? null, duplicate: true, advisory: true,
+        warning: `BASHT HQ: this ${proposal.type} looks like a DUPLICATE of an operation already ${r.blocking_state ?? 'registered'} (same counterparty, date and amounts). It will be refused at approval unless the owner authorises exactly this request in the BASHT app (business fingerprint ${r.fingerprint}).` };
       if (!override) throw new HqRefused(409, 'DUPLICATE_BUSINESS_OPERATION', `BASHT HQ: the same ${proposal.type} (same counterparty, date and amounts) is already ${r.blocking_state ?? 'registered'} in the control plane (${r.blocking_source ?? 'another task'}). Nothing was created. If it really is a second, separate document, the owner can authorise exactly this request in the BASHT app (business fingerprint ${r.fingerprint}, payload ${proposal.request_hash}); then propose it again naming that override.`);
     }
     return { kind: r?.kind ?? business.kind, fingerprint: r?.fingerprint ?? null, duplicate: r?.duplicate === true, override: override ?? null };

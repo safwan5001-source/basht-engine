@@ -445,8 +445,9 @@ export function createBrokerService(options = {}) {
             await removeProposal(p.id);
             return jsonReply(res, 413, { ok: false, error: 'The proposal is too large to be reviewed by a person', refused: 'PROPOSAL_TOO_LARGE' });
           }
+          let hqCheck = null;
           if (hq) {                                                                 // HQ (flag-gated): cross-task duplicate register
-            try { await hq.checkProposal({ proposal: p, gate: hqGate, req }); }
+            try { hqCheck = await hq.checkProposal({ proposal: p, gate: hqGate, req }); }
             catch (e) { await removeProposal(p.id); if (e instanceof HqRefused) return jsonReply(res, e.status, { ok: false, error: e.message, refused: e.code }); throw e; }
           }
           indexSet(p.id, p, size);
@@ -459,6 +460,7 @@ export function createBrokerService(options = {}) {
             noteEvent('agent_repeat_of_declined');
           }
           result = publicProposal(shown, { service: true });
+          if (hqCheck?.warning) result.hq_warning = hqCheck.warning;                // HQ (flag-gated): advisory duplicate warning (legacy)
           audit('proposal_created', { id: p.id, type: p.type, status: shown.status }).catch(() => {});
         }
       }

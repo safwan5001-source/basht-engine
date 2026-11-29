@@ -47,7 +47,7 @@ test('manifest, package.json and entry agree with what register() actually regis
   assert.equal(manifest.configSchema.additionalProperties, false);
   const { api, hooks, tools } = fakeApi({});
   registerBashtHq(api, { env: {} });
-  assert.deepEqual(Object.keys(hooks).sort(), ['after_tool_call', 'before_agent_run', 'before_tool_call', 'gateway_start', 'gateway_stop', 'llm_output']);   // P2: + run guard, usage meter
+  assert.deepEqual(Object.keys(hooks).sort(), ['after_tool_call', 'agent_end', 'before_agent_run', 'before_tool_call', 'gateway_start', 'gateway_stop', 'llm_output']);   // P2: + run guard, usage meter
   assert.equal(hooks.before_tool_call[0].opts.matcher, undefined, 'no matcher: wildcards are not supported and every governed tool must be seen');
   assert.deepEqual(tools.map((t) => t.opts.name).sort(), [...manifest.contracts.tools].sort());
   assert.ok(tools.every((t) => t.opts.optional === true && manifest.toolMetadata[t.opts.name].optional === true), 'broker tools are opt-in');
@@ -294,7 +294,7 @@ test('tool-events exporter: bounded queue, retry with backoff on CP failure, dro
   ex.stop(); ev(99); assert.equal(ex.queued(), 0, 'stopped: nothing queued');
 });
 
-test('real OpenClaw loads the plugin: 6 typed hooks, 7 optional tools, no diagnostics; config schema enforced', { timeout: 600_000 }, async (t) => {
+test('real OpenClaw loads the plugin: 7 typed hooks, 7 optional tools, no diagnostics; config schema enforced', { timeout: 600_000 }, async (t) => {
   const root = process.env.OPENCLAW_PACKAGE_ROOT;
   if (!root || !existsSync(join(root, 'openclaw.mjs'))) return t.skip('OPENCLAW_PACKAGE_ROOT not set');
   const tmp = await mkdtemp(join(tmpdir(), 'basht-hq-oc-'));
@@ -310,20 +310,20 @@ test('real OpenClaw loads the plugin: 6 typed hooks, 7 optional tools, no diagno
     // P2: before_agent_run and llm_output are conversation hooks: without the operator's explicit consent OpenClaw blocks them for a
     // non-bundled plugin (diagnostic below). The basht-hq config therefore needs plugins.entries.basht-hq.hooks.allowConversationAccess.
     const insp0 = JSON.parse(oc('plugins', 'inspect', 'basht-hq', '--runtime', '--json').stdout);
-    assert.deepEqual(insp0.diagnostics.map((d) => d.message.match(/typed hook "([a-z_]+)" blocked/)?.[1]).sort(), ['before_agent_run', 'llm_output']);
+    assert.deepEqual(insp0.diagnostics.map((d) => d.message.match(/typed hook "([a-z_]+)" blocked/)?.[1]).sort(), ['agent_end', 'before_agent_run', 'llm_output']);
     { const c0 = JSON.parse(readFileSync(env.OPENCLAW_CONFIG_PATH, 'utf8')); c0.plugins.entries['basht-hq'].hooks = { allowConversationAccess: true }; writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(c0)); }
     const insp = oc('plugins', 'inspect', 'basht-hq', '--runtime', '--json');
     assert.equal(insp.status, 0, insp.stderr);
     const r = JSON.parse(insp.stdout);
     assert.equal(r.plugin.status, 'loaded');
-    assert.deepEqual(r.typedHooks.map((h) => h.name).sort(), ['after_tool_call', 'before_agent_run', 'before_tool_call', 'gateway_start', 'gateway_stop', 'llm_output']);
+    assert.deepEqual(r.typedHooks.map((h) => h.name).sort(), ['after_tool_call', 'agent_end', 'before_agent_run', 'before_tool_call', 'gateway_start', 'gateway_stop', 'llm_output']);
     assert.deepEqual(r.tools.map((x) => [x.names[0], x.optional]).sort(), [...PLUGIN_TOOL_NAMES].map((x) => [x, true]).sort());
     assert.deepEqual(r.diagnostics, []);
     const cfgPath = env.OPENCLAW_CONFIG_PATH; const base = JSON.parse(readFileSync(cfgPath, 'utf8'));
     for (const [cfg, ok] of [[{ mode: 'enforce', gateway: 'TD-A', agentAllowlists: { mizan: ['hq__task_read', 'broker__daftra_*'] } }, true], [{ mode: 'yolo' }, false], [{ bogus: 1 }, false], [{ agentAllowlists: { mizan: ['bad tool!'] } }, false],
       [{ observeAgents: ['main'], bindingCacheTtlMs: 5000, auditToControlPlane: true }, true], [{ bindingCacheTtlMs: 60000 }, false], [{ observeAgents: ['Main!'] }, false],
       [{ egress: { agents: { rawaj: { mode: 'open-with-dlp', until: '2026-12-31', reason: 'sprint' }, mimar: { mode: 'allowlist', list: 'research', domains: ['example.org'] } } } }, true],
-      [{ nativeWebSearch: 'deny', runGuard: { newAgentSessions: 'hook-only', budget: { mode: 'enforce', main: 'observe', cacheMs: 5000 } }, usageMeter: { enabled: true, includeMain: false }, memoryGuard: { enabled: true, intervalMs: 60000, quarantineDir: '/tmp/q' } }, true],
+      [{ nativeWebSearch: 'deny', runGuard: { newAgentSessions: 'hook-only', budget: { mode: 'enforce', main: 'observe', estOutputTokens: 4096 } }, usageMeter: { enabled: true, includeMain: false }, memoryGuard: { enabled: true, intervalMs: 60000, quarantineDir: '/tmp/q' } }, true],
       [{ nativeWebSearch: 'sometimes' }, false], [{ runGuard: { newAgentSessions: 'all' } }, false], [{ memoryGuard: { bogus: 1 } }, false],
       [{ egress: { agents: { rawaj: { mode: 'wide-open' } } } }, false], [{ egress: { agents: { rawaj: { list: 'everything' } } } }, false], [{ egress: { agents: { rawaj: { mode: 'allowlist', bogus: 1 } } } }, false]]) {
       base.plugins.entries['basht-hq'].config = cfg; writeFileSync(cfgPath, JSON.stringify(base));

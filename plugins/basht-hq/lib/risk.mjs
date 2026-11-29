@@ -19,6 +19,9 @@ const NEW_ONLY = ['main'];
 export const RISK_TABLE = Object.freeze({
   // ---- native tools available to the new agents (C7 §1.2 alsoAllow) ----
   read: R('read'), memory_search: R('read'), memory_get: R('read'), pdf: R('read'), view_image: R('read'), session_status: R('read'),
+  // P2 item 7: inherited skills are read through the scoped skill reader (only that agent's ELIGIBLE skills and their companion files,
+  // never MEMORY.md / workspace files); new agents keep `read` denied (R3 §6)
+  skills_read: R('read'), skills_search: R('read'),
   // Tool Search controls (OpenClaw tools.toolSearch; lab M6: deferred hq__ tools are reached through them). The catalog is
   // policy-filtered; `dispatch_action` is decided in policy.mjs on its INNER tool (and the host runs this hook again for the final call)
   tool_search: R('read', { control: true }), tool_describe: R('read', { control: true }), dispatch_action: R('read', { control: true }),

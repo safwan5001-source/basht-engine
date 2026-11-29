@@ -11,7 +11,7 @@ import { createAuditExporter } from './audit-export.mjs';
 import { registerBrokerTools, BROKER_TOOL_NAMES } from './broker-tools.mjs';
 import { registerCpTools, CP_TOOL_NAMES } from './cp-tools.mjs';
 import { createRunGuard } from './run-guard.mjs';
-import { createUsageMeter } from './usage-meter.mjs';
+import { createUsageMeter, createReservations } from './usage-meter.mjs';
 import { createMemoryGuard, newAgentWorkspacesFromConfig } from './memory-guard.mjs';
 import { createPreflightCache, createBindingCache } from './vendor/hq-preflight.mjs';
 import { createControlPlaneClient } from './vendor/hq-cp-client.mjs';
@@ -37,7 +37,7 @@ export const DEFAULTS = Object.freeze({
   // P2 item 8: native web_search for NEW agents — auto = denied as soon as the broker (and so broker__web_search) is configured
   nativeWebSearch: 'auto',
   // P2 items 3 + 9: before_agent_run for new agents — hook-only sessions (dreaming / tenant separation) and the budget precheck
-  runGuard: { newAgentSessions: 'hook-only', budget: { mode: 'enforce', main: 'observe', cacheMs: 5_000 } },
+  runGuard: { newAgentSessions: 'hook-only', budget: { mode: 'enforce', main: 'observe', estOutputTokens: 4096 } },
   // P2 item 9: llm_output -> POST /usage/model-events (provider-reported tokens; main included, advisory, never blocking)
   usageMeter: { enabled: true, includeMain: true },
   // P2 item 3: quarantine dreaming / memory artifacts in the NEW agents' workspaces (never main); agents default = config entries
@@ -88,8 +88,9 @@ export function registerBashtHq(api, { env = process.env, fetcher, now = Date.no
   const denyNativeWebSearch = cfg.nativeWebSearch === 'deny' || (cfg.nativeWebSearch === 'auto' && Boolean(cfg.brokerUrl));
   const policy = createPolicy({ mode: cfg.mode, observeAgents: cfg.observeAgents, observeUntil: cfg.observeUntil, mainAgentId: cfg.mainAgentId, missingAgentId: cfg.missingAgentId, defaultTenantId: cfg.defaultTenantId,
     agentAllowlists: cfg.agentAllowlists, requireSessionBinding: cfg.requireSessionBinding !== false, denyNativeWebSearch, cp, preflight, bindings, egress, log: logLine, now });
-  const runGuard = createRunGuard({ cp, mainAgentId: cfg.mainAgentId, newAgentSessions: cfg.runGuard.newAgentSessions, budget: cfg.runGuard.budget, log: logLine, now, observing: policy.observing });
-  const usage = cfg.usageMeter.enabled === false ? null : createUsageMeter({ cp, mainAgentId: cfg.mainAgentId, includeMain: cfg.usageMeter.includeMain !== false, gateway: cfg.gateway, log: logLine, now });
+  const reservations = createReservations();
+  const runGuard = createRunGuard({ cp, bindings, reservations, requireSessionBinding: cfg.requireSessionBinding !== false, mainAgentId: cfg.mainAgentId, newAgentSessions: cfg.runGuard.newAgentSessions, budget: cfg.runGuard.budget, log: logLine, now, observing: policy.observing });
+  const usage = cfg.usageMeter.enabled === false ? null : createUsageMeter({ cp, reservations, mainAgentId: cfg.mainAgentId, includeMain: cfg.usageMeter.includeMain !== false, gateway: cfg.gateway, log: logLine, now });
   let memoryGuard = null;
   if (cfg.memoryGuard.enabled !== false) {
     const agents = cfg.memoryGuard.agents ?? newAgentWorkspacesFromConfig(api.config, { mainAgentId: cfg.mainAgentId });
@@ -109,6 +110,7 @@ export function registerBashtHq(api, { env = process.env, fetcher, now = Date.no
   api.on('after_tool_call', exporter.handler);
   api.on('before_agent_run', runGuard.hook, { priority: 100 });
   if (usage) api.on('llm_output', usage.handler);
+  api.on('agent_end', runGuard.onAgentEnd);
   api.on('gateway_start', () => { memoryGuard?.start(); });
   api.on('gateway_stop', () => { memoryGuard?.stop(); usage?.flush().catch(() => {}).finally(() => usage.stop()); exporter.flush().catch(() => {}).finally(() => exporter.stop()); });
   registerBrokerTools(api, { gatewayId: cfg.gateway, secretEnv: cfg.secretEnv, brokerTokenEnv: cfg.brokerTokenEnv, brokerUrl: cfg.brokerUrl, allowLoopback: cfg.allowLoopback, defaultTenantId: cfg.defaultTenantId, env, fetcher, now });

@@ -222,14 +222,22 @@ test('cross-task duplicates (item 6): the same business operation in another tas
     assert.equal(dup.status, 409, dup.text); assert.equal(dup.json.refused, 'DUPLICATE_BUSINESS_OPERATION'); assert.match(dup.json.error, /confirmed/);
     // main's legacy path (daftra-cli propose, unattested): the same operation is a duplicate too
     const lg = await legacy({ ...invoiceInput, notes: 'from BASHT (main)' });                // same business, other bytes (the identical request is already blocked by the local ledger)
-    assert.equal(lg.status, 409, lg.text); assert.equal(lg.json.refused, 'DUPLICATE_BUSINESS_OPERATION');
+    assert.equal(lg.status, 200, lg.text); assert.match(lg.json.result.hq_warning, /DUPLICATE/, 'legacy: advisory at propose (the CLI cannot name an override) ...');
+    const lgExec = await approve(lg.json.result.proposal_id);
+    assert.equal(lgExec.status, 409); assert.match(lgExec.text, /DUPLICATE_BUSINESS_OPERATION/, '... and refused authoritatively at approve (legacy reserve)');
+    assert.equal(posts(), 1);
     assert.deepEqual(Object.keys(JSON.parse(c.mock.state.requests.filter((q) => q.route === 'POST /business/fingerprints/check').at(-1).raw)).sort(), ['business', 'tenant_id'], 'legacy: agent main, explicit tenant, no session');
+    // the owner authorises exactly that legacy request in the app, then approves again: the CP consumes the override at reserve
+    const lgFp = lg.json.result.hq_warning.match(/fingerprint ([0-9a-f]{64})/)[1];
+    c.mock.owner.override({ tenant_id: 'nebras', kind: 'invoice', fingerprint: lgFp, payload_digest: (await loadProposal(lg.json.result.proposal_id, c.service._brokerEnv)).request_hash });
+    assert.match((await approve(lg.json.result.proposal_id)).text, /submitted/);
+    assert.equal(posts(), 2);
     // a different operation through the legacy path: registered at execute (legacy reserve), resolved confirmed after the send
     const b1 = await legacy({ ...invoiceInput, date: '2025-03-02' }); assert.equal(b1.status, 200, b1.text);
     assert.match((await approve(b1.json.result.proposal_id)).text, /submitted/);
-    const legacyRow = c.mock.state.fingerprints.find((f) => f.source === 'legacy');
-    assert.deepEqual([legacyRow.state, legacyRow.agent_id, legacyRow.proposal_ref, legacyRow.effect_ref], ['confirmed', 'main', b1.json.result.proposal_id, '5001']);
-    assert.equal(posts(), 2);
+    const legacyRow = c.mock.state.fingerprints.find((f) => f.source === 'legacy' && f.proposal_ref === b1.json.result.proposal_id);
+    assert.deepEqual([legacyRow.state, legacyRow.agent_id, legacyRow.effect_ref], ['confirmed', 'main', '5001']);
+    assert.equal(posts(), 3);
     // ... and mizan cannot propose that one again in its task (blocking source: legacy)
     const b2 = await propose({ ...invoiceInput, date: '2025-03-02', notes: 'mizan copy' }, T1);
     assert.equal(b2.json.refused, 'DUPLICATE_BUSINESS_OPERATION', b2.text); assert.match(b2.json.error, /legacy/);
@@ -243,13 +251,13 @@ test('cross-task duplicates (item 6): the same business operation in another tas
     const named = await propose({ ...invoiceInput, notes: 'really a second delivery' }, T2, { 'x-basht-hq-override': ov.override_id });
     assert.equal(named.status, 200, named.text);
     assert.match((await approve(named.json.result.proposal_id)).text, /submitted/, 'the CP consumed the override at reserve');
-    assert.equal(posts(), 3); assert.equal(c.mock.state.overrides[0].used, true);
-    const reuse = await legacy({ ...invoiceInput, notes: 'a third copy' }, { 'x-basht-hq-override': ov.override_id });
+    assert.equal(posts(), 4); assert.ok(c.mock.state.overrides.every((o) => o.used));
+    const reuse = await propose({ ...invoiceInput, notes: 'a third copy' }, T2, { 'x-basht-hq-override': ov.override_id });
     assert.equal(reuse.status, 200, 'naming an override only skips the early dry-run refusal ...');
     const reused = await approve(reuse.json.result.proposal_id);
     assert.equal(reused.status, 409); assert.match(reused.text, /DUPLICATE_BUSINESS_OPERATION/, '... the used override no longer applies at execute');
-    assert.equal(posts(), 3);
-    assert.equal((await legacy({ ...invoiceInput, notes: 'x' }, { 'x-basht-hq-override': 'not-an-id' })).json.refused, 'BAD_OVERRIDE_REF');
+    assert.equal(posts(), 4);
+    assert.equal((await propose({ ...invoiceInput, notes: 'x' }, T2, { 'x-basht-hq-override': 'not-an-id' })).json.refused, 'BAD_OVERRIDE_REF');
     // CP down: proposals fail closed with a clear message; reads are unaffected
     c.mock.failNext(20);
     const down = await legacy({ ...invoiceInput, date: '2025-04-01' });

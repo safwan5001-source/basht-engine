@@ -118,9 +118,9 @@ export function createPolicy({ mode = 'enforce', observeAgents = [], observeUnti
       const risk = p.pending?.risk ?? p.risk ?? 'read';
       try {
         const sk = p.isMain ? undefined : (typeof p.sessionKey === 'string' && p.sessionKey ? p.sessionKey : undefined);
-        const g = await cp.checkEgressGrant(p.agent, { host: p.grantHost, session_key: sk, tenant_id: sk ? undefined : p.tenantId ?? defaultTenantId ?? undefined }, { signal });
-        if (!g?.active) return block('HOST_NOT_ALLOWED', p.grantReason + ' (no active temporary grant: ask the owner with hq__egress_request)', risk);
-        const again = egress.checkUrl(p.agent, p.grantUrl, { extraDomains: [typeof g.domain === 'string' ? g.domain : p.grantHost] });   // nested URLs etc.
+        const g = await cp.checkEgressGrant(p.agent, { domain: p.grantHost, session_key: sk }, { signal });
+        if (g?.allowed !== true || g.domain !== p.grantHost) return block('HOST_NOT_ALLOWED', p.grantReason + ' (no active temporary grant: ask the owner with hq__egress_request)', risk);
+        const again = egress.checkUrl(p.agent, p.grantUrl, { extraDomains: [p.grantHost] });   // nested URLs etc.
         if (!again.ok) return block(again.code, again.reason, risk);
       } catch (e) { return block('CP_UNAVAILABLE', 'temporary egress grant check failed (' + (e?.code ?? e?.name ?? 'error') + ')', risk); }
       const { grantHost, grantReason, grantUrl, ...rest } = p;

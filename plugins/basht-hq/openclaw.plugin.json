@@ -278,10 +278,10 @@
                 ],
                 "default": "observe"
               },
-              "cacheMs": {
+              "estOutputTokens": {
                 "type": "integer",
-                "minimum": 0,
-                "maximum": 60000
+                "minimum": 1,
+                "maximum": 1000000
               }
             }
           }

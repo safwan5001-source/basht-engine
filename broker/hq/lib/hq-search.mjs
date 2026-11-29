@@ -130,7 +130,7 @@ export function createSearchService({ provider, egress, grants = null, limiter =
       const chk = egress.checkUrl(agent, u.href);
       if (chk.ok) { fetch = 'allowed'; via = egress.modeOf(agent) === 'open' ? 'open' : 'allowlist'; }
       else if (chk.code === 'HOST_NOT_ALLOWED' && grants) {
-        try { const g = await grants(agent, host, scope); if (g?.active) { fetch = 'allowed'; via = 'grant'; } } catch { grantErrors++; }
+        try { const g = await grants(agent, host, scope); if (g?.active) { fetch = 'allowed'; via = g.via === 'category' ? 'category' : 'grant'; } } catch { grantErrors++; }
       }
       out.push({ title: String(item?.title ?? '').slice(0, MAX_TITLE), url: u.href.slice(0, 2048), snippet: String(item?.snippet ?? '').slice(0, MAX_SNIPPET), host, fetch, via });
     }

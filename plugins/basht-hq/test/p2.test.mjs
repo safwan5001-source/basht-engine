@@ -91,9 +91,11 @@ test('P2 hq__egress_request: the HOST agent asks the owner for a bare public dom
     const egress = createEgressPolicy({ dlpOptions: { canaries: [CANARY] } });
     const tool = (agentId, sessionKey) => makeCpTool(CP_TOOLS[0], { agentId, sessionKey }, { cp, egress });
     const r = (await tool('rawaj', HOOK('rawaj', T3)).execute('call-1', { domain: 'Blog.Example-Marketing.com.', reason: 'competitor case studies for the campaign brief' })).details;
-    assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.result.status, 'pending'); assert.equal(r.result.domain, 'blog.example-marketing.com');
+    assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.result.status, 'requested'); assert.equal(r.result.domain, 'blog.example-marketing.com');
     const req = mock.state.egressRequests.at(-1);
-    assert.deepEqual([req.agent_id, req.tenant_id, req.task_id, req.status], ['rawaj', 'nebras', T3, 'pending'], 'scope derived server-side from the binding');
+    assert.deepEqual([req.agent_id, req.tenant_id, req.task_id, req.status, req.ttl_seconds], ['rawaj', 'nebras', T3, 'requested', 86400], 'scope derived server-side from the binding');
+    await tool('rawaj', HOOK('rawaj', T3)).execute('call-2', { domain: 'example.net', reason: 'r', ttl_hours: 2, include_subdomains: true });
+    assert.deepEqual([mock.state.egressRequests.at(-1).ttl_seconds, mock.state.egressRequests.at(-1).include_subdomains], [7200, true], 'CP field names (ttl_seconds, include_subdomains)');
     assert.equal(mock.state.egressGrants.length, 0, 'a request is never a grant');
     for (const d of ['10.0.0.1', 'https://evil.com/x', 'printer.local', 'a', 'x.railway.internal']) assert.equal((await tool('rawaj', HOOK('rawaj', T3)).execute('c', { domain: d, reason: 'r' })).details.refused, 'BAD_DOMAIN', d);
     assert.equal((await tool('rawaj', HOOK('rawaj', T3)).execute('c', { domain: 'example.org', reason: 'customer ' + CANARY })).details.refused, 'DLP_CANARY');
@@ -116,29 +118,47 @@ test('P2 before_agent_run: new agents run only on their control-plane hook sessi
       assert.equal(r?.outcome, 'block', String(sk)); assert.equal(r.reason, 'NOT_A_TASK_SESSION'); assert.equal(r.category, 'session_policy'); assert.match(r.message, /BASHT HQ/);
     }
     assert.equal(await g.hook(ev, { agentId: 'mizan', sessionKey: HOOK('mizan') }), undefined, 'bound task session + budget allow: runs');
+    const { createBindingCache } = await import('../lib/vendor/hq-preflight.mjs');
+    const gb = createRunGuard({ cp, bindings: createBindingCache({ cp }), log: (l) => logs.push(l), budget: {} });
+    assert.equal(await gb.hook(ev, { agentId: 'mizan', sessionKey: HOOK('mizan') }), undefined, 'bound: runs');
+    const ub = await gb.hook(ev, { agentId: 'mizan', sessionKey: 'agent:mizan:hook:hq:not-bound-1' });
+    assert.equal(ub.reason, 'SESSION_NOT_BOUND', 'a hook session the CP did not bind never reaches the model');
+    mock.failNext(1);
+    assert.equal((await gb.hook(ev, { agentId: 'mizan', sessionKey: 'agent:mizan:hook:hq:not-bound-2' })).reason, 'CP_UNAVAILABLE');
+    mock.failNext(0);
     assert.equal(await g.hook(ev, { agentId: 'mizan', sessionKey: HOOK('mizan').toUpperCase().replace('AGENT:MIZAN', 'agent:mizan') }), undefined, 'hook prefix is case-insensitive (R2.2 M6)');
+    const pc = mock.state.requests.filter((q) => q.route === 'POST /budget/precheck').at(-1);
+    assert.deepEqual(Object.keys(JSON.parse(pc.raw)).sort(), ['agent_id', 'est_input_tokens', 'est_output_tokens', 'model', 'provider'], 'CP usage.py precheck body (estimate, no cost)');
     mock.owner.budgetDeny('mizan');
-    const before = mock.state.requests.length;
-    assert.equal(await g.hook(ev, { agentId: 'mizan', sessionKey: HOOK('mizan') }), undefined, 'allow cached for 5 s');
-    assert.equal(mock.state.requests.length, before);
-    const g2 = createRunGuard({ cp, log: (l) => logs.push(l), budget: { cacheMs: 0 } });
+    const g2 = createRunGuard({ cp, log: (l) => logs.push(l), budget: {} });
     const over = await g2.hook(ev, { agentId: 'mizan', sessionKey: HOOK('mizan') });
     assert.equal(over.outcome, 'block'); assert.equal(over.reason, 'BUDGET_EXCEEDED'); assert.equal(over.category, 'cost_limit');
     mock.owner.budgetAllow('mizan'); mock.failNext(5);
     const down = await g2.hook(ev, { agentId: 'mizan', sessionKey: HOOK('mizan') });
     assert.equal(down.reason, 'CP_UNAVAILABLE', 'fail closed for new agents');
     // main: synchronous undefined, even with the CP down and its budget exhausted; the check is only observed (logged)
-    mock.owner.budgetDeny('main'); mock.failNext(0);
+    mock.state.budgetDeny.add('main'); mock.failNext(0);
     const t0 = Date.now(); const r = g2.hook(ev, { agentId: 'main', sessionKey: 'agent:main:whatsapp:direct:966' });
     assert.equal(r, undefined, 'main never blocked, never awaited'); assert.ok(Date.now() - t0 < 5);
     await tick(80);
     assert.ok(logs.some((l) => l.evt === 'hq_budget_precheck' && l.agent === 'main' && l.mode === 'observe' && l.decision === 'deny'), 'main over budget is logged only');
+    assert.ok(!mock.state.requests.some((q) => q.route === 'POST /budget/precheck' && q.headers['x-hq-agent'] === 'main'), 'main: read-only /budget/check, never a reservation');
+    // reservations: the run's precheck reservation is settled by the first model call, or released at agent_end
+    const { createReservations } = await import('../lib/usage-meter.mjs');
+    const res = createReservations(); const g3 = createRunGuard({ cp, reservations: res });
+    mock.owner.budgetAllow('mizan');
+    assert.equal(await g3.hook(ev, { agentId: 'mizan', sessionKey: HOOK('mizan'), runId: 'run-r1', modelProviderId: 'OpenAI', modelId: 'gpt-x' }), undefined);
+    assert.ok(res.has('run-r1'));
+    const pr = JSON.parse(mock.state.requests.filter((q) => q.route === 'POST /budget/precheck').at(-1).raw);
+    assert.deepEqual([pr.provider, pr.model, pr.est_output_tokens], ['openai', 'gpt-x', 4096]);
+    g3.onAgentEnd({ runId: 'run-r1' }, { agentId: 'mizan' }); await tick(30);
+    assert.equal([...mock.state.reservations.values()].at(-1).state, 'released', 'unused reservation released at agent_end');
     const gOff = createRunGuard({ cp: null, budget: { main: 'off' } });
     assert.equal(gOff.hook(ev, { agentId: 'main' }), undefined);
-    const gAny = createRunGuard({ cp, newAgentSessions: 'any', budget: { cacheMs: 0 } });
+    const gAny = createRunGuard({ cp, newAgentSessions: 'any', budget: {} });
     mock.owner.budgetAllow('mizan');
     assert.equal(await gAny.hook(ev, { agentId: 'mizan', sessionKey: 'agent:mizan:main' }), undefined, 'any (owner decision): operator sessions allowed');
-    const gObs = createRunGuard({ cp, observing: (a) => a === 'mizan', budget: { cacheMs: 0 } });
+    const gObs = createRunGuard({ cp, observing: (a) => a === 'mizan', budget: {} });
     assert.equal(await gObs.hook(ev, { agentId: 'mizan', sessionKey: 'agent:mizan:main' }), undefined, 'observe-only principal: logged, not blocked');
   } finally { await mock.close(); }
 });
@@ -148,7 +168,9 @@ test('P2 usage meter: provider-reported tokens per model call -> /usage/model-ev
   try {
     const cp = createControlPlaneClient({ baseUrl: mock.url, gateway: 'TD-A', secretEnv: 'HQ_CP_KEY', env: { HQ_CP_KEY: KEY } });
     const logs = [];
-    const m = createUsageMeter({ cp, log: (l) => logs.push(l), baseDelayMs: 5 });
+    const { createReservations } = await import('../lib/usage-meter.mjs');
+    const reservations = createReservations(); reservations.set('run-1', '11111111-2222-4333-8444-555555555555');
+    const m = createUsageMeter({ cp, reservations, log: (l) => logs.push(l), baseDelayMs: 5 });
     const out = (runId, usage, provider = 'openai', model = 'mock-mizan') => ({ runId, sessionId: 's-' + runId, provider, model, assistantTexts: ['secret answer text'], prompt: 'secret prompt', usage });
     assert.equal(m.handler(out('run-1', { input: 1200, output: 340, cacheRead: 800, cacheWrite: 0, total: 2340 }), { agentId: 'mizan', sessionKey: HOOK('mizan'), runId: 'run-1' }), undefined);
     m.handler(out('run-1', { input: 1500, output: 20, total: 1520 }), { agentId: 'mizan', sessionKey: HOOK('mizan'), runId: 'run-1' });  // 2nd attempt of the same run
@@ -158,12 +180,15 @@ test('P2 usage meter: provider-reported tokens per model call -> /usage/model-ev
     const evs = [...mock.state.modelEvents.values()];
     assert.equal(evs.length, 3, JSON.stringify(mock.state.refused));
     const miz = evs.filter((e) => e.agent_id === 'mizan');
-    assert.deepEqual(miz.map((e) => [e.tokens_in, e.tokens_out, e.tokens_cached, e.tenant_id, e.task_id]), [[1200, 340, 800, 'nebras', T1], [1500, 20, 0, 'nebras', T1]], 'attributed to the bound task');
-    assert.notEqual(miz[0].event_id, miz[1].event_id, 'one event per model attempt');
+    assert.deepEqual(miz.map((e) => [e.input_tokens, e.output_tokens, e.cache_read_tokens, e.tenant_id, e.task_id]), [[1200, 340, 800, 'nebras', T1], [1500, 20, 0, 'nebras', T1]], 'attributed to the bound task');
+    assert.notEqual(miz[0].request_id, miz[1].request_id, 'one event per model attempt');
+    assert.equal(miz[0].cost_usd, undefined, 'the CP prices it; the plugin never sends a cost');
+    assert.equal(miz[0].reservation_id, '11111111-2222-4333-8444-555555555555', 'the run\'s first call settles the precheck reservation');
+    assert.equal(miz[1].reservation_id, undefined, '... only the first');
     const mainEv = evs.find((e) => e.agent_id === 'main');
     assert.equal(mainEv.session_key, undefined, 'main sends no session'); assert.equal(mainEv.provider, 'anthropic');
     assert.ok(!JSON.stringify([...mock.state.requests.map((q) => q.raw)]).includes('secret'), 'no prompt or answer text leaves');
-    assert.ok(logs.some((l) => l.evt === 'hq_model_usage' && l.tokens_in === 1200));
+    assert.ok(logs.some((l) => l.evt === 'hq_model_usage' && l.input_tokens === 1200));
     // CP down: queued and retried; a replay of the same event id is recorded once
     mock.failNext(2);
     m.handler(out('run-2', { input: 10, output: 1 }), { agentId: 'mizan', sessionKey: HOOK('mizan'), runId: 'run-2' });
