@@ -24,7 +24,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 
 export const PLUGIN_ID = "basht-resume-guard";
-export const RESUME_RE = /The Gateway restarted while you were working|previous agent run was interrupted/;
+// Resume-like prompts (review I-1, M-10), under ANY trigger:
+//   - the restart-resume note of an event run ("The Gateway restarted while you were working…");
+//   - the note OpenClaw prepends to the NEXT user message after an aborted run (get-reply applySessionHints, abortedLastRun:
+//     "Note: The previous agent run was interrupted. …"): a user turn that continues interrupted work;
+//   - the Claude CLI watchdog follow-up (execute.runtime, enqueueSessionEventForHost source "exec"): "CLI agent (claude-cli) produced
+//     no output for Ns and was terminated." wakes the session after a turn was killed mid-way.
+export const RESUME_RE = /The Gateway restarted while you were working|previous agent run was interrupted|CLI agent \([^)]{0,80}\) produced no output for \d+s and was terminated/;
+/** Lowest priority: the guard runs LAST among before_tool_call handlers, so its pinned params win (review M-4). */
+export const GUARD_PRIORITY = -1_000_000;
 export const MODES = Object.freeze(["approve_on_resume", "approve_sensitive", "block_on_resume"]);
 // OpenClaw 2026.11.10 RunTrigger (dist: `RunTrigger = "cron" | "event" | "manual" | "memory" | "overflow" | "user"`).
 export const KNOWN_TRIGGERS = Object.freeze(new Set(["cron", "event", "manual", "memory", "overflow", "user"]));
@@ -73,12 +81,25 @@ export function daftraCallsAreReadOnly(params, allow = DAFTRA_READ_ALLOWLIST) {
  * The closed catalog: id -> { matches(lowercased toolName), sensitive(params) }. Tool names may carry a server prefix
  * (e.g. "daftra-mcp__execute_tools", "daftra__execute_tools", Claude CLI's "mcp__openclaw__daftra__execute_tools").
  */
+/** The Daftra MCP's execute_tools, by its real exposed names (lab: "daftra__execute_tools"; "daftra-mcp__…" and the bare name too). */
+export const DAFTRA_EXECUTE_RE = /^daftra(?:-mcp)?__execute_tools$|^execute_tools$/;
+/** Tool names are compared lowercased, without Claude CLI's mcp__openclaw__ prefix. */
+export const baseToolName = (n) => String(n).toLowerCase().replace(/^mcp__openclaw__/, "");
+const ownAction = (p) => { if (!isPlain(p)) return undefined; const d = Object.getOwnPropertyDescriptor(p, "action"); return d && "value" in d ? d.value : undefined; };
+const actionNotIn = (reads) => (p) => { const a = ownAction(p); return !(typeof a === "string" && reads.has(a)); };
 export const SENSITIVE_CATALOG = Object.freeze({
-  "daftra.execute_tools": Object.freeze({ matches: (n) => /(?:^|__|[_-])execute_tools$/.test(n), sensitive: (p) => !daftraCallsAreReadOnly(p) }),
+  "daftra.execute_tools": Object.freeze({ matches: (n) => DAFTRA_EXECUTE_RE.test(n), sensitive: (p) => !daftraCallsAreReadOnly(p) }),
+  // another server's execute_tools is never judged by the Daftra allowlist (review M-3)
+  "other.execute_tools": Object.freeze({ matches: (n) => /execute[-_]?tools$/.test(n) && !DAFTRA_EXECUTE_RE.test(n), sensitive: () => true }),
   "daftra.report_gap": Object.freeze({ matches: (n) => /(?:^|__|[_-])(?:daftra_)?report_gap$/.test(n), sensitive: () => true }),
-  "message.send": Object.freeze({ matches: (n) => n === "message" || /(?:^|__)(?:message|send_message|sessions_send)$/.test(n), sensitive: () => true }),
+  "message.send": Object.freeze({ matches: (n) => n === "message" || /(?:^|__)(?:message|send_message|sessions_send|conversations_send|conversations_turn)$/.test(n), sensitive: () => true }),
+  // review I-2: delegation, scheduling, engine and plugin mutations act outside this turn
+  "session.delegate": Object.freeze({ matches: (n) => /(?:^|__)(?:sessions_spawn|sessions_create)$/.test(n), sensitive: () => true }),
+  "automations.write": Object.freeze({ matches: (n) => /(?:^|__)automations$/.test(n), sensitive: actionNotIn(new Set(["status", "list", "get", "runs", "scratch_get"])) }),
+  "gateway.write": Object.freeze({ matches: (n) => /(?:^|__)gateway$/.test(n), sensitive: () => true }),
+  "plugins.write": Object.freeze({ matches: (n) => /(?:^|__)plugins$/.test(n), sensitive: actionNotIn(new Set(["list", "inspect", "search"])) }),
 });
-export const DEFAULT_CONFIG = Object.freeze({ mode: "approve_on_resume", sensitive: Object.freeze(["daftra.execute_tools", "daftra.report_gap", "message.send"]), injectIdempotencyKey: false });
+export const DEFAULT_CONFIG = Object.freeze({ mode: "approve_on_resume", sensitive: Object.freeze(Object.keys(SENSITIVE_CATALOG)), injectIdempotencyKey: false });
 
 /**
  * NO config surface (integration BUG-4): OpenClaw 2026.11.10 gives a standalone plugin file an empty config schema, so any
@@ -88,7 +109,7 @@ export const DEFAULT_CONFIG = Object.freeze({ mode: "approve_on_resume", sensiti
 
 export function isSensitive(config, toolName, params) {
   if (typeof toolName !== "string") return false;
-  const n = toolName.toLowerCase();
+  const n = baseToolName(toolName);
   return config.sensitive.some((id) => SENSITIVE_CATALOG[id].matches(n) && SENSITIVE_CATALOG[id].sensitive(params));
 }
 
@@ -149,12 +170,11 @@ export function createGuard(config, log = () => {}) {
       try {
         const trigger = ctx.trigger, sessionKey = ctx.sessionKey;
         let rec;
+        const prompt = event?.prompt;
         if (!KNOWN_TRIGGERS.has(trigger)) rec = { state: STATE.UNKNOWN, why: "unknown or missing trigger" };
-        else if (trigger === "event") {
-          const prompt = event?.prompt;
-          if (typeof prompt !== "string") rec = { state: STATE.UNKNOWN, why: "event run without a readable prompt" };
-          else rec = RESUME_RE.test(prompt) ? { state: STATE.RESUMED } : { state: STATE.FRESH };
-        } else rec = { state: STATE.FRESH };
+        else if (typeof prompt !== "string") rec = { state: STATE.UNKNOWN, why: "run without a readable prompt" };
+        else if (RESUME_RE.test(prompt)) rec = { state: STATE.RESUMED, why: trigger === "user" ? "user turn continuing an interrupted run" : "resumed run" };
+        else rec = { state: STATE.FRESH };
         if (rec.state === STATE.FRESH && !nonEmpty(sessionKey)) rec = { state: STATE.UNKNOWN, why: "run without a sessionKey" };
         record(runId, { ...rec, trigger, sessionKey });
         if (rec.state !== STATE.FRESH) log(`run marked ${rec.state}`);
@@ -168,7 +188,10 @@ export function createGuard(config, log = () => {}) {
       try {
         const toolName = event?.toolName;
         const params = event?.params;
-        if (!isSensitive(config, toolName, params)) return undefined;
+        // M-4: a Daftra execute_tools decision pins the exact params it judged (the guard runs last, GUARD_PRIORITY), so no other
+        // handler's rewrite can turn a judged read into an unjudged write
+        const pin = typeof toolName === "string" && DAFTRA_EXECUTE_RE.test(baseToolName(toolName)) && isPlain(params) ? { params: structuredClone(params) } : {};
+        if (!isSensitive(config, toolName, params)) return Object.keys(pin).length ? pin : undefined;
         const { state, why } = resumeStateOf(runs, event, ctx);
         const notFresh = state !== STATE.FRESH;
         const runId = ctx?.runId ?? event?.runId;
@@ -186,14 +209,15 @@ export function createGuard(config, log = () => {}) {
             : "Blocked: sensitive tool in a run whose resume state could not be determined. Ask the owner to confirm first." };
         }
         if (config.mode === "approve_sensitive" || (config.mode === "approve_on_resume" && notFresh)) {
-          return { ...extra, requireApproval: {
+          return { ...pin, ...extra, requireApproval: {
             title: state === STATE.RESUMED ? "تشغيل مستأنف بعد إعادة التشغيل" : state === STATE.UNKNOWN ? "تعذّر التحقق من حالة التشغيل" : "أداة حساسة",
             description: `${state === STATE.RESUMED ? "RESUMED RUN after a gateway restart: the earlier attempt's outcome is unknown. Check the external state first. "
               : state === STATE.UNKNOWN ? "The guard could not prove this run is a fresh owner turn (treated as resumed). Check the external state first. " : ""}Allow ${String(toolName).slice(0, 80)}?`,
             severity: "critical", timeoutMs: 30 * 60_000, allowedDecisions: ["allow-once", "deny"],
           } };
         }
-        return Object.keys(extra).length ? extra : undefined;
+        const out = { ...pin, ...extra };
+        return Object.keys(out).length ? out : undefined;
       } catch {
         // fail closed: an exception never lets a call through (the engine also blocks a thrown hook)
         return { block: true, blockReason: "Blocked: the resume guard could not inspect this tool call (fail closed). Ask the owner to confirm first." };
@@ -212,7 +236,7 @@ export default {
     const log = (line) => api?.logger?.info?.(`[${PLUGIN_ID}] ${line}`);
     if (ALLOWLIST_ERROR) api?.logger?.warn?.(`[${PLUGIN_ID}] Daftra read allowlist unavailable (${ALLOWLIST_ERROR}): every Daftra call is sensitive`);
     const g = createGuard(config, log);
-    api.on("before_agent_run", (event, ctx) => g.before_agent_run(event, ctx));
-    api.on("before_tool_call", (event, ctx) => g.before_tool_call(event, ctx));
+    api.on("before_agent_run", (event, ctx) => g.before_agent_run(event, ctx), { priority: GUARD_PRIORITY });
+    api.on("before_tool_call", (event, ctx) => g.before_tool_call(event, ctx), { priority: GUARD_PRIORITY });
   },
 };

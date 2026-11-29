@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
-import plugin, { DAFTRA_READ_ALLOWLIST, ALLOWLIST_ERROR, DEFAULT_CONFIG, KNOWN_TRIGGERS, PLUGIN_ID, SENSITIVE_CATALOG, STATE, createGuard,
+import plugin, { DAFTRA_READ_ALLOWLIST, ALLOWLIST_ERROR, DEFAULT_CONFIG, GUARD_PRIORITY, KNOWN_TRIGGERS, PLUGIN_ID, SENSITIVE_CATALOG, STATE, createGuard,
   daftraCallsAreReadOnly, idempotencyKeyFor, isSensitive, loadReadAllowlist, resumeStateOf } from "./plugins/basht-resume-guard.mjs";
 import { checkFile, deriveAllowlist, notReadBecause } from "../scripts/daftra-read-allowlist.mjs";
 
@@ -41,6 +41,9 @@ const resume = (h, runId = "r2", trigger = "event", prompt = NOTE, sessionKey = 
 const fresh = (h, runId = K, sessionKey = KEY, trigger = "user") => h.before_agent_run({ prompt: "make an invoice", messages: [] }, { runId, trigger, sessionKey });
 const call = (h, toolName, params, runId = "r2", ctxExtra = {}) => h.before_tool_call({ toolName, params, toolCallId: "c1" }, { runId, sessionKey: KEY, ...ctxExtra });
 const gated = (r) => Boolean(r?.requireApproval || r?.block);
+// "no decision": undefined, or (Daftra execute_tools) only the pinned params (review M-4)
+const decision = (r) => (r && (r.block || r.requireApproval) ? r : r && Object.keys(r).every((k) => k === "params") ? undefined : r);
+const callD = (...a) => decision(call(...a));
 
 test("a resumed run (trigger 'event' + the resume note) gets a FRESH critical owner approval for a sensitive tool; nothing else changes", () => {
   const h = harness(undefined);
@@ -49,23 +52,25 @@ test("a resumed run (trigger 'event' + the resume note) gets a FRESH critical ow
   assert.equal(r.requireApproval.severity, "critical");
   assert.deepEqual(r.requireApproval.allowedDecisions, ["allow-once", "deny"]);
   assert.equal(r.requireApproval.title, "تشغيل مستأنف بعد إعادة التشغيل");
-  assert.equal(r.params, undefined, "no key injected by default");
-  assert.equal(call(h, "daftra-mcp__execute_tools", READ), undefined, "an allowlisted Daftra read is not gated");
-  assert.equal(call(h, "exec", { command: "ls" }), undefined, "not on the closed list");
+  assert.deepEqual(r.params, WRITE, "no key injected by default: the pinned params are exactly the judged ones (M-4)");
+  assert.equal(callD(h, "daftra-mcp__execute_tools", READ), undefined, "an allowlisted Daftra read is not gated");
+  assert.equal(callD(h, "exec", { command: "ls" }), undefined, "not on the closed list");
   assert.ok(call(h, "message", { to: "x", text: "y" }).requireApproval, "outbound message is sensitive");
   assert.ok(call(h, "mcp__openclaw__message", { text: "y" }).requireApproval, "the Claude CLI name of the message tool");
 });
 
-test("normal user turns are never gated; a resume note under trigger 'user' (the owner pasting it) is not a resumed run", () => {
+test("normal user turns are never gated; a resume-like note under ANY trigger is a resumed run (review I-1)", () => {
   const h = harness(undefined);
   fresh(h);
-  assert.equal(call(h, "execute_tools", WRITE, K), undefined);
-  assert.equal(call(h, "message", { text: "x" }, K), undefined);
+  assert.equal(callD(h, "execute_tools", WRITE, K), undefined);
+  assert.equal(callD(h, "message", { text: "x" }, K), undefined);
+  // review I-1: OpenClaw itself prepends the interrupted note to the next USER message after an aborted run (applySessionHints):
+  // under any trigger the note means resumed; a user run can still be asked
   resume(h, "r3", "user");
-  assert.equal(call(h, "execute_tools", WRITE, "r3"), undefined);
+  assert.ok(call(h, "execute_tools", WRITE, "r3").requireApproval, "user turn + interrupted note = resumed (approval)");
   resume(h, "r4", "event", "a heartbeat event"); // an event run that is not a restart resume
-  assert.equal(call(h, "execute_tools", WRITE, "r4"), undefined);
-  for (const t of ["cron", "manual", "memory", "overflow"]) { fresh(h, `t-${t}`, KEY, t); assert.equal(call(h, "execute_tools", WRITE, `t-${t}`), undefined, t); }
+  assert.equal(callD(h, "execute_tools", WRITE, "r4"), undefined);
+  for (const t of ["cron", "manual", "memory", "overflow"]) { fresh(h, `t-${t}`, KEY, t); assert.equal(callD(h, "execute_tools", WRITE, `t-${t}`), undefined, t); }
 });
 
 // ---- condition 1: the Daftra read allowlist ----
@@ -180,7 +185,7 @@ test("C1: the generator derives reads only from name AND description; side-effec
 test("C1 (via the hook): a resumed run asks for approval for a write, a mixed batch and malformed params; lets an allowlisted read through", () => {
   const h = harness(undefined);
   resume(h);
-  assert.equal(call(h, "daftra__execute_tools", READ), undefined);
+  assert.equal(callD(h, "daftra__execute_tools", READ), undefined);
   for (const p of [WRITE, { calls: [...READ.calls, ...WRITE.calls] }, { calls: [{ name: "daftra_get_new_thing" }] }, {}, null, { calls: [{ name: "daftra_report_gap", arguments: {} }] }]) {
     assert.ok(call(h, "daftra__execute_tools", p).requireApproval, JSON.stringify(p));
   }
@@ -214,9 +219,9 @@ test("C2: a sensitive call whose run state cannot be PROVEN fresh needs a fresh 
     assert.equal(r.requireApproval.title, "تعذّر التحقق من حالة التشغيل", label);
   }
   const h = harness(undefined); fresh(h);
-  assert.equal(call(h, "execute_tools", WRITE, K), undefined, "control: the consistent fresh record passes");
-  assert.equal(call(h, "execute_tools", WRITE, K, { trigger: "user" }), undefined, "control: a matching tool-time trigger passes");
-  assert.equal(h.before_tool_call({ toolName: "execute_tools", params: WRITE, runId: K }, { runId: K, sessionKey: KEY }), undefined, "control: equal ids pass");
+  assert.equal(callD(h, "execute_tools", WRITE, K), undefined, "control: the consistent fresh record passes");
+  assert.equal(callD(h, "execute_tools", WRITE, K, { trigger: "user" }), undefined, "control: a matching tool-time trigger passes");
+  assert.equal(decision(h.before_tool_call({ toolName: "execute_tools", params: WRITE, runId: K }, { runId: K, sessionKey: KEY })), undefined, "control: equal ids pass");
 });
 
 test("C3 (claude-cli): where OpenClaw cannot deliver a plugin approval (tool-time trigger other than 'user'), a not-fresh run is BLOCKED", () => {
@@ -225,7 +230,7 @@ test("C3 (claude-cli): where OpenClaw cannot deliver a plugin approval (tool-tim
   const r = call(h, "daftra__execute_tools", WRITE, "ev", { trigger: "event" });
   assert.equal(r.block, true); assert.match(r.blockReason, /resumed after a restart/);
   assert.equal(r.requireApproval, undefined);
-  assert.equal(call(h, "daftra__execute_tools", READ, "ev", { trigger: "event" }), undefined, "an allowlisted read still passes");
+  assert.equal(callD(h, "daftra__execute_tools", READ, "ev", { trigger: "event" }), undefined, "an allowlisted read still passes");
   fresh(h, K);
   const u = call(h, "execute_tools", WRITE, K, { trigger: "event" }); // fresh record, inconsistent tool-time trigger
   assert.equal(u.block, true); assert.match(u.blockReason, /could not be determined/);
@@ -233,7 +238,7 @@ test("C3 (claude-cli): where OpenClaw cannot deliver a plugin approval (tool-tim
   assert.ok(call(h, "message", {}, "unseen", { trigger: "user" }).requireApproval, "a user-triggered run can still be asked");
   assert.ok(call(h, "message", {}, "ev").requireApproval, "no tool-time trigger (embedded runner): ask, as the P2-B4-1 lab showed");
   fresh(h, "c1", KEY, "cron");
-  assert.equal(call(h, "message", {}, "c1", { trigger: "cron" }), undefined, "a fresh cron run is not gated");
+  assert.equal(callD(h, "message", {}, "c1", { trigger: "cron" }), undefined, "a fresh cron run is not gated");
 });
 
 test("C2: before_agent_run records UNKNOWN for anything it cannot read or recognise; the later tool call is then treated as resumed", () => {
@@ -255,7 +260,7 @@ test("C2: before_agent_run records UNKNOWN for anything it cannot read or recogn
     assert.equal(h.before_agent_run(event, ctx), undefined, `${label}: never blocks the run`);
     assert.ok(call(h, "execute_tools", WRITE, "a").requireApproval, label);
     assert.ok(call(h, "message", { text: "x" }, "a").requireApproval, label);
-    assert.equal(call(h, "execute_tools", READ, "a"), undefined, `${label}: a read stays ungated`);
+    assert.equal(callD(h, "execute_tools", READ, "a"), undefined, `${label}: a read stays ungated`);
   }
 });
 
@@ -275,7 +280,7 @@ test("C2: resumed/unknown are sticky (a later 'fresh' before_agent_run for the s
   g.before_agent_run({ prompt: "x" }, { runId: "old", trigger: "user", sessionKey: KEY });
   for (let i = 0; i < 600; i++) g.before_agent_run({ prompt: "x" }, { runId: `n${i}`, trigger: "user", sessionKey: KEY });
   assert.ok(g.before_tool_call({ toolName: "execute_tools", params: WRITE }, { runId: "old", sessionKey: KEY }).requireApproval, "evicted => unknown");
-  assert.equal(g.before_tool_call({ toolName: "execute_tools", params: WRITE }, { runId: "n599", sessionKey: KEY }), undefined);
+  assert.equal(decision(g.before_tool_call({ toolName: "execute_tools", params: WRITE }, { runId: "n599", sessionKey: KEY })), undefined);
 });
 
 test("C2: an exception anywhere in before_tool_call BLOCKS the call (never 'not sensitive', never allowed)", () => {
@@ -320,7 +325,7 @@ test("C2: block_on_resume blocks unknown runs too; approve_sensitive keeps askin
   resume(block);
   assert.match(call(block, "execute_tools", WRITE).blockReason, /resumed after a restart/);
   fresh(block);
-  assert.equal(call(block, "execute_tools", WRITE, K), undefined);
+  assert.equal(callD(block, "execute_tools", WRITE, K), undefined);
   const always = harness({ mode: "approve_sensitive" });
   fresh(always);
   assert.ok(call(always, "execute_tools", WRITE, K).requireApproval);
@@ -329,16 +334,16 @@ test("C2: block_on_resume blocks unknown runs too; approve_sensitive keeps askin
 // ---- unchanged behaviour ----
 
 test("BUG-4: no config surface: the registered plugin always runs the built-in defaults, whatever pluginConfig says", () => {
-  assert.deepEqual(Object.keys(SENSITIVE_CATALOG).sort(), ["daftra.execute_tools", "daftra.report_gap", "message.send"]);
-  assert.deepEqual({ ...DEFAULT_CONFIG, sensitive: [...DEFAULT_CONFIG.sensitive] },
-    { mode: "approve_on_resume", sensitive: ["daftra.execute_tools", "daftra.report_gap", "message.send"], injectIdempotencyKey: false });
+  const IDS = ["automations.write", "daftra.execute_tools", "daftra.report_gap", "gateway.write", "message.send", "other.execute_tools", "plugins.write", "session.delegate"];
+  assert.deepEqual(Object.keys(SENSITIVE_CATALOG).sort(), IDS);
+  assert.deepEqual({ ...DEFAULT_CONFIG, sensitive: [...DEFAULT_CONFIG.sensitive].sort() }, { mode: "approve_on_resume", sensitive: IDS, injectIdempotencyKey: false });
   const hooks = {};
   plugin.register({ pluginConfig: { mode: "approve_sensitive", injectIdempotencyKey: true }, on: (n, fn) => { hooks[n] = fn; }, logger: { info() {}, warn() {} } });
   fresh(hooks, "plain");
-  assert.equal(call(hooks, "execute_tools", WRITE, "plain"), undefined, "not approve_sensitive: the config is ignored");
+  assert.equal(callD(hooks, "execute_tools", WRITE, "plain"), undefined, "not approve_sensitive: the config is ignored");
   resume(hooks);
   const r = call(hooks, "execute_tools", WRITE);
-  assert.ok(r.requireApproval); assert.equal(r.params, undefined, "no key injection");
+  assert.ok(r.requireApproval); assert.deepEqual(r.params, WRITE, "no key injection (pinned params only)");
   const src = fs.readFileSync(new URL("./plugins/basht-resume-guard.mjs", import.meta.url), "utf8");
   assert.ok(!/api\??\.pluginConfig\b/.test(src.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "")), "pluginConfig is never read");
 });
@@ -380,4 +385,77 @@ test("m9: before_agent_run never throws (the engine treats that hook as fail-clo
   assert.equal(h.before_agent_run({ prompt: NOTE }, null), undefined);
   assert.equal(h.before_agent_run({ prompt: NOTE }, { get runId() { throw new Error("boom"); } }), undefined);
   assert.equal(h.before_agent_run({ prompt: NOTE }, new Proxy({}, { get() { throw new Error("boom"); } })), undefined);
+});
+
+// ---- independent review of 9badabd ----
+
+const ABORT_NOTE = "Note: The previous agent run was interrupted. Review the transcript and current state, then continue the unfinished work in light of the latest user message.\n\nplease also send the invoice";
+const WATCHDOG = "System: CLI agent (claude-cli) produced no output for 600s and was terminated. It may have been waiting for interactive input or an approval prompt. Check CLI permission settings and OpenClaw approval prompts.";
+
+test("review I-1: the next USER turn after an aborted run (OpenClaw prepends the interrupted note) is RESUMED: asked, never silent", () => {
+  const h = harness(undefined);
+  h.before_agent_run({ prompt: ABORT_NOTE, messages: [] }, { runId: "u1", trigger: "user", sessionKey: KEY });
+  const r = call(h, "daftra__execute_tools", WRITE, "u1", { trigger: "user" });
+  assert.equal(r.requireApproval?.severity, "critical", "a user run can be asked");
+  assert.ok(call(h, "message", {}, "u1").requireApproval);
+  assert.equal(callD(h, "daftra__execute_tools", READ, "u1", { trigger: "user" }), undefined, "reads still pass");
+  for (const t of ["event", "cron", "memory", "manual", "overflow"]) {
+    h.before_agent_run({ prompt: ABORT_NOTE }, { runId: `n-${t}`, trigger: t, sessionKey: KEY });
+    assert.equal(call(h, "daftra__execute_tools", WRITE, `n-${t}`, { trigger: t }).block, true, t);
+  }
+  h.before_agent_run({ prompt: undefined }, { runId: "u2", trigger: "user", sessionKey: KEY });
+  assert.ok(call(h, "message", {}, "u2").requireApproval, "a user run without a readable prompt is unknown");
+});
+
+test("review M-10: the Claude CLI watchdog follow-up (a session event after a killed turn) is a resumed run", () => {
+  const h = harness(undefined);
+  h.before_agent_run({ prompt: WATCHDOG }, { runId: "w1", trigger: "event", sessionKey: KEY });
+  assert.equal(call(h, "daftra__execute_tools", WRITE, "w1", { trigger: "event" }).block, true);
+  h.before_agent_run({ prompt: "System: Exec finished (exit 0): build ok" }, { runId: "w2", trigger: "event", sessionKey: KEY });
+  assert.equal(callD(h, "daftra__execute_tools", WRITE, "w2", { trigger: "event" }), undefined, "an ordinary exec completion notice is not");
+});
+
+test("review I-2: outbound conversations tools, delegation, automation writes, gateway and plugin mutations are sensitive", () => {
+  const S = (n, p = {}) => isSensitive(DEFAULT_CONFIG, n, p);
+  for (const n of ["conversations_send", "conversations_turn", "mcp__openclaw__conversations_send", "sessions_spawn", "sessions_create", "gateway", "mcp__openclaw__gateway"]) assert.equal(S(n, { action: "restart" }), true, n);
+  for (const a of ["add", "update", "remove", "run", "wake", "bind", "scratch_set", "record_result", "next_check", "brand_new", undefined, 5]) assert.equal(S("automations", { action: a }), true, String(a));
+  for (const a of ["status", "list", "get", "runs", "scratch_get"]) assert.equal(S("automations", { action: a }), false, a);
+  for (const a of ["install", "enable", "disable", "uninstall", "reload", "reloadAndResume", "brand_new", undefined]) assert.equal(S("plugins", { action: a, pluginId: "basht-resume-guard" }), true, String(a));
+  for (const a of ["list", "inspect", "search"]) assert.equal(S("plugins", { action: a }), false, a);
+  assert.equal(S("automations", { get action() { return "list"; } }), true, "an accessor action is not trusted");
+  assert.equal(S("conversations_list", {}), false, "a listing is not a send");
+  const h = harness(undefined);
+  resume(h, "ev");
+  for (const [n, p] of [["conversations_send", { conversationRef: "x", message: "y" }], ["sessions_spawn", { task: "send the invoice" }], ["automations", { action: "add", job: {} }], ["gateway", { action: "restart" }], ["plugins", { action: "disable", pluginId: "basht-resume-guard" }]]) {
+    assert.equal(call(h, n, p, "ev", { trigger: "event" }).block, true, n);
+  }
+  fresh(h, "f1");
+  assert.equal(callD(h, "plugins", { action: "disable" }, "f1"), undefined, "a fresh owner turn is unchanged");
+});
+
+test("review M-3: only the Daftra server's execute_tools is judged by the Daftra allowlist; any other *execute_tools is sensitive", () => {
+  const R1 = { calls: [{ name: "daftra_get_income", arguments: { id: 1 } }] };
+  for (const n of ["daftra__execute_tools", "daftra-mcp__execute_tools", "execute_tools", "mcp__openclaw__daftra__execute_tools", "DAFTRA__EXECUTE_TOOLS"]) assert.equal(isSensitive(DEFAULT_CONFIG, n, R1), false, n);
+  for (const n of ["composio__execute_tools", "other__execute_tools", "mcp_daftra_execute_tools", "daftra_execute_tools", "xdaftra__execute_tools", "daftra__execute-tools", "daftra__executetools", "zapier-execute_tools"]) {
+    assert.equal(isSensitive(DEFAULT_CONFIG, n, R1), true, n);
+  }
+});
+
+test("review M-4: the guard registers last (lowest priority) and pins the exact params of every Daftra decision", () => {
+  const regs = [];
+  plugin.register({ on: (n, fn, o) => regs.push({ n, priority: o?.priority }), logger: { info() {}, warn() {} } });
+  assert.deepEqual(regs, [{ n: "before_agent_run", priority: GUARD_PRIORITY }, { n: "before_tool_call", priority: GUARD_PRIORITY }]);
+  assert.ok(GUARD_PRIORITY <= -1_000_000);
+  const h = harness(undefined);
+  fresh(h);
+  const params = { calls: [{ name: "daftra_get_income", arguments: { id: 1, nested: { a: [1, 2] } } }] };
+  const r = call(h, "daftra__execute_tools", params, K);
+  assert.deepEqual(r, { params }, "a read passes with its params pinned");
+  assert.notEqual(r.params, params, "a copy: later mutation of the event cannot change it");
+  params.calls[0].name = "daftra_create_invoice";
+  assert.equal(r.params.calls[0].name, "daftra_get_income");
+  resume(h, "rr");
+  const a = call(h, "daftra__execute_tools", WRITE, "rr");
+  assert.ok(a.requireApproval); assert.deepEqual(a.params, WRITE, "the approved snapshot is the judged call");
+  assert.equal(call(h, "message", { text: "x" }, K), undefined, "non-Daftra tools carry no params");
 });
