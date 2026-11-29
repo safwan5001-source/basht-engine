@@ -18,6 +18,7 @@
 // /status carries `threadsProtection` (state, checks with ok + reason code, time): ids and reason codes only, never a config value,
 // a path, a token or an error text.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { adminToolsDenied, adminToolsMode } from "./agent-admin-tools.js";
@@ -39,13 +40,26 @@ export const PROTECTION_RPC = Object.freeze(["config.get", "plugins.inspect"]);
 const here = (rel) => fileURLToPath(new URL(rel, import.meta.url));
 const real = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
 
-/** What the running guard and thread tools must look like: the wrapper's own plugin files and the committed allowlist's stamp. */
+/** sha256 of a file (hex), or null when it cannot be read. */
+export const fileSha = (p) => { try { return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex"); } catch { return null; } };
+/**
+ * What the running guard and thread tools must look like: the wrapper's own plugin files, the committed allowlist's stamp, and the
+ * sha256 of the plugin files and the allowlist AS THEY WERE when the wrapper started (the image's files: review #3 item 3, an edit by
+ * the agent's file or exec tools is drift). Taken once, by createThreadsProtection.
+ */
 export function expectedProtection() {
-  return {
-    guardSource: here("./plugins/basht-resume-guard.mjs"),
-    threadToolsSource: here("./plugins/basht-thread-tools.mjs"),
-    stamp: allowlistStamp(loadReadAllowlist()),
-  };
+  const guardSource = here("./plugins/basht-resume-guard.mjs"), threadToolsSource = here("./plugins/basht-thread-tools.mjs");
+  const allowlistFile = here("./plugins/daftra-read-allowlist.json");
+  return { guardSource, threadToolsSource, allowlistFile, stamp: allowlistStamp(loadReadAllowlist()),
+    sha: { guard: fileSha(guardSource), threadTools: fileSha(threadToolsSource), allowlist: fileSha(allowlistFile) } };
+}
+/** The files still have their boot-time content? {ok} or {ok:false, reason}. No expected hashes (a test fixture) = not checked. */
+function filesUnchanged(prefix, pairs) {
+  for (const [file, want] of pairs) {
+    if (want === undefined) continue;
+    if (!want || fileSha(file) !== want) return fail(`${prefix}_file_changed`);
+  }
+  return PASS;
 }
 
 /** The JSON object in a CLI output that may carry warning lines around it, or null. */
@@ -58,6 +72,7 @@ export function jsonOf(output) {
 
 const fail = (reason) => ({ ok: false, reason });
 const PASS = Object.freeze({ ok: true, reason: null });
+const firstFail = (...rs) => rs.find((r) => !r.ok) ?? PASS;
 
 /** tools.deny of the applied runtime config and of the file, from a `config.get` answer. */
 export function checkToolsDeny(cfg) {
@@ -115,10 +130,12 @@ export async function verifyProtection({ env, gatewayCall, runCli, expected = ex
     admin_tools_mode: mode === "deny" ? PASS : fail(`admin_tools_${mode ?? "unset"}`),
     tools_deny: cfg.threw ? fail("config_read_failed") : checkToolsDeny(cfg.v),
     resume_guard: gLive.threw ? fail("guard_live_read_failed") : gRun.threw ? fail("guard_runtime_read_failed")
-      : checkPlugin("guard", gLive.v, gRun.v, { source: expected.guardSource,
+      : firstFail(checkPlugin("guard", gLive.v, gRun.v, { source: expected.guardSource,
         hooks: [["before_agent_run", GUARD_PRIORITY], ["before_tool_call", GUARD_PRIORITY]], stamp: expected.stamp }),
+      filesUnchanged("guard", [[expected.guardSource, expected.sha?.guard], [expected.allowlistFile, expected.sha?.allowlist]])),
     thread_tools: tLive.threw ? fail("thread_tools_live_read_failed") : tRun.threw ? fail("thread_tools_runtime_read_failed")
-      : checkPlugin("thread_tools", tLive.v, tRun.v, { source: expected.threadToolsSource, hooks: [["before_tool_call"]] }),
+      : firstFail(checkPlugin("thread_tools", tLive.v, tRun.v, { source: expected.threadToolsSource, hooks: [["before_tool_call"]] }),
+        filesUnchanged("thread_tools", [[expected.threadToolsSource, expected.sha?.threadTools]])),
   };
   return CHECK_IDS.map((id) => ({ id, ok: checks[id]?.ok === true, reason: checks[id]?.ok === true ? null : (checks[id]?.reason ?? "unknown") }));
 }
@@ -139,6 +156,7 @@ export function createThreadsProtection({ enabled, env = process.env, gatewayCal
   let timer = null;
   let started = false;
   let generation = 0; // bumped by invalidate(): a pass that started before it can never open the gate
+  const exp = enabled ? (expected ?? expectedProtection()) : null; // ONCE, at wrapper start: the boot-time file hashes
 
   const schedule = (ms) => {
     if (!started) return;
@@ -160,7 +178,7 @@ export function createThreadsProtection({ enabled, env = process.env, gatewayCal
     const gen = generation;
     let result;
     try {
-      result = await verify({ env, gatewayCall, runCli, ...(expected ? { expected } : {}) });
+      result = await verify({ env, gatewayCall, runCli, expected: exp });
       if (!Array.isArray(result) || result.length !== CHECK_IDS.length || !CHECK_IDS.every((id, i) => result[i]?.id === id)) throw new Error("bad result");
     } catch {
       result = CHECK_IDS.map((id) => ({ id, ok: false, reason: "verify_failed" }));

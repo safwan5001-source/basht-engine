@@ -240,3 +240,30 @@ test("the guard publishes the allowlist stamp in its description (what `plugins 
   const w = world(); w.runtime[GUARD_ID].plugin.description = guard.description;
   assert.deepEqual(verdict(await verifyProtection(deps(w))), ALL_OK);
 });
+
+test("item 3 detection: a plugin file or the allowlist edited after the wrapper started = drift (*_file_changed); hashes taken ONCE", async () => {
+  const nfs = await import("node:fs"), npath = await import("node:path"), nos = await import("node:os");
+  const { fileSha } = await import("./threads-protection.js");
+  const d = nfs.mkdtempSync(npath.join(nos.tmpdir(), "tp-"));
+  const files = { guard: npath.join(d, "basht-resume-guard.mjs"), tt: npath.join(d, "basht-thread-tools.mjs"), al: npath.join(d, "daftra-read-allowlist.json") };
+  nfs.copyFileSync(EXP.guardSource, files.guard); nfs.copyFileSync(EXP.threadToolsSource, files.tt); nfs.copyFileSync(EXP.allowlistFile, files.al);
+  const expected = { ...EXP, guardSource: files.guard, threadToolsSource: files.tt, allowlistFile: files.al,
+    sha: { guard: fileSha(files.guard), threadTools: fileSha(files.tt), allowlist: fileSha(files.al) } };
+  const w = world(); w.runtime[GUARD_ID].plugin.source = files.guard; w.runtime[THREAD_TOOLS_ID].plugin.source = files.tt;
+  const g = createThreadsProtection({ enabled: true, ...deps(w), expected, setTimer: () => null, clearTimer: () => {} });
+  await g.kick(); assert.equal(g.isOpen(), true);
+  for (const [file, id, reason] of [[files.guard, "resume_guard", "guard_file_changed"], [files.al, "resume_guard", "guard_file_changed"], [files.tt, "thread_tools", "thread_tools_file_changed"]]) {
+    const orig = nfs.readFileSync(file);
+    nfs.appendFileSync(file, "\n// edited by the agent\n");
+    await g.kick();
+    assert.equal(g.isOpen(), false); assert.equal(g.reason(), `${id}:${reason}`);
+    nfs.writeFileSync(file, orig); await g.kick(); assert.equal(g.isOpen(), true, "restored = verified again");
+  }
+  nfs.rmSync(files.tt); await g.kick();
+  assert.match(g.reason(), /^thread_tools:thread_tools_(?:file_changed|source_mismatch)$/, "a deleted file"); assert.equal(g.isOpen(), false);
+  // the server's gate (no `expected`) takes the hashes once at creation: expectedProtection is not re-read per pass
+  const src = nfs.readFileSync(new URL("./threads-protection.js", import.meta.url), "utf8");
+  assert.match(src, /const exp = enabled \? \(expected \?\? expectedProtection\(\)\) : null;/);
+  assert.match(src, /result = await verify\(\{ env, gatewayCall, runCli, expected: exp \}\);/);
+  assert.match(EXP.sha.guard, /^[0-9a-f]{64}$/);
+});
