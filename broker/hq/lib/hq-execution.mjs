@@ -19,6 +19,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, lstatSync } from 'node:fs';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
+import { businessOf } from './hq-fingerprint.mjs';
 
 const PROPOSAL_ID = /^prop_[0-9a-f]{16}$/;
 const UNRESOLVED_STATUS = new Set(['SUBMITTING', 'AMBIGUOUS']);
@@ -61,7 +62,10 @@ export function createProposalContextStore({ dir, key }) {
  *   siblings(): [{ id, type, status }] of the other proposals of this broker (the service's index)
  * Throws ExecutionRefused before anything is sent.
  */
-export function createExecutionGuard({ cp, tenantId, contexts, preflight, legacyHolds = 'enforce', audit = () => {}, leaseSeconds = 600 }) {
+export function createExecutionGuard({ cp, tenantId, contexts, preflight, legacyHolds = 'enforce', fingerprints = 'enforce', audit = () => {}, leaseSeconds = 600 }) {
+  const dupRefusal = (e, cls) => new ExecutionRefused(409, 'DUPLICATE_BUSINESS_OPERATION', 'BASHT HQ: the same business operation (' + cls + ', same counterparty, date and amounts) is already '
+    + (e.extra?.blocking_state ?? 'registered') + ' in the control plane' + (e.extra?.blocking_task_id ? ' for task ' + e.extra.blocking_task_id : (e.extra?.blocking_source === 'legacy' ? ' (a BASHT console proposal)' : ''))
+    + '. Nothing was sent. If it really is a separate document, the owner authorises exactly this request in the BASHT app (business fingerprint ' + (e.extra?.fingerprint ?? '?') + '), then approves again.', { blocking: e.extra?.blocking_fingerprint_id });
   const refuseCp = (e, what) => new ExecutionRefused(503, e?.code === 'CP_NOT_CONFIGURED' ? 'CP_NOT_CONFIGURED' : 'CP_UNAVAILABLE',
     'BASHT HQ: the control plane could not be reached (' + what + '): nothing was sent. Financial writes are refused while the control plane is unavailable (fail closed); retry later, or the owner may set BROKER_HQ_LEGACY_HOLDS=off for legacy proposals.');
 
@@ -102,13 +106,21 @@ export function createExecutionGuard({ cp, tenantId, contexts, preflight, legacy
     }
     // (3) kill switch / holds
     await controls(ctx);
+    // P2 item 6: legacy proposals (main's console path, and attested main without a task) register the business operation in the
+    // CP's tenant-wide fingerprint ledger before the send and record the outcome after it (business/fingerprints/reserve + resolve)
+    const business = fingerprints === 'enforce' ? businessOf(proposal) : null;
+    if (!ctx?.task) {
+      if (!business || !cp || (!ctx && legacyHolds === 'off')) return execute();
+      return legacyFingerprinted({ proposal, execute, business, cls, agent: ctx?.agent ?? 'main' });
+    }
     // (2) control-plane effects ledger for session-bound agent proposals
-    if (!ctx?.task || !cp) return execute();
+    if (!cp) return execute();
     const agent = ctx.agent; const sk = agent === 'main' ? undefined : ctx.session;
     const ref = { session_key: sk, tenant_id: ctx.tenant ?? tenantId };
     let r;
-    try { r = await cp.reserveEffect(agent, { ...ref, task_id: ctx.task, step: EXECUTE_STEP, action: cls, payload_digest: proposal.request_hash, lease_seconds: leaseSeconds }); }
+    try { r = await cp.reserveEffect(agent, { ...ref, task_id: ctx.task, step: EXECUTE_STEP, action: cls, payload_digest: proposal.request_hash, lease_seconds: leaseSeconds, ...(business ? { business } : {}) }); }
     catch (e) {
+      if (e?.status === 409 && e.code === 'duplicate_business_operation') { audit('hq_duplicate_business_operation', { id: proposal.id, agent, class: cls, path: 'execute', blocking_state: e.extra?.blocking_state ?? null }); throw dupRefusal(e, cls); }
       if (e?.status === 409 && e.code === 'effect_unresolved') throw new ExecutionRefused(409, 'EFFECT_UNRESOLVED', 'BASHT HQ: another effect of this task and kind is unresolved in the control plane; the owner must reconcile it first. Nothing was sent.', { blocking: e.extra?.blocking_effect_id });
       if (e?.status === 423) throw new ExecutionRefused(423, 'EFFECT_PAUSED', 'BASHT HQ: the control plane paused this effect (' + (e.reasons ?? []).join(', ') + '). Nothing was sent.');
       if (e?.status >= 400 && e?.status < 500) throw new ExecutionRefused(409, 'HQ_' + String(e.code ?? 'refused').toUpperCase(), 'BASHT HQ: the control plane refused the effect (' + (e.code ?? e.status) + '). Nothing was sent.');
@@ -147,6 +159,31 @@ export function createExecutionGuard({ cp, tenantId, contexts, preflight, legacy
     else state = (await record('unknown', { error: 'daftra_' + String(result?.status ?? 'unknown').slice(0, 40) })) ? 'unknown' : 'unrecorded';
     audit('hq_effect_recorded', { id: proposal.id, effect: eff.effect_id, state, class: cls, agent });
     return { ...result, hq_effect: { effect_id: eff.effect_id, state } };
+  }
+
+  async function legacyFingerprinted({ proposal, execute, business, cls, agent }) {
+    const ref = { tenant_id: tenantId ?? undefined };
+    let fp;
+    try { fp = (await cp.businessReserve(agent, { ...ref, business, proposal_ref: proposal.id, action: cls, payload_digest: proposal.request_hash }))?.fingerprint; }
+    catch (e) {
+      if (e?.status === 409 && e.code === 'duplicate_business_operation') { audit('hq_duplicate_business_operation', { id: proposal.id, agent, class: cls, path: 'execute', legacy: true, blocking_state: e.extra?.blocking_state ?? null }); throw dupRefusal(e, cls); }
+      if (e?.status >= 400 && e?.status < 500) throw new ExecutionRefused(409, 'HQ_' + String(e.code ?? 'refused').toUpperCase(), 'BASHT HQ: the control plane refused to register this operation (' + (e.code ?? e.status) + '). Nothing was sent.');
+      throw refuseCp(e, 'duplicate check');
+    }
+    const fid = fp?.fingerprint_id;
+    const resolve = async (outcome, effect_ref) => {
+      if (!fid) return false;
+      try { await cp.businessResolve(agent, { ...ref, fingerprint_id: fid, outcome, ...(effect_ref ? { effect_ref } : {}) }); return true; }
+      catch (e) { audit('hq_fingerprint_outcome_unrecorded', { id: proposal.id, fingerprint: fid, outcome, code: e?.code ?? 'error' }); return false; }
+    };
+    let result;
+    try { result = await execute(); }
+    catch (e) { await resolve(e?.name === 'WriteRefused' ? 'failed' : 'unknown'); throw e; }
+    if (result?.ok === true && result.record_id) await resolve('confirmed', String(result.record_id).slice(0, 200));
+    else if (result?.status === 'rejected') await resolve('failed');
+    else await resolve('unknown');
+    audit('hq_fingerprint_recorded', { id: proposal.id, fingerprint: fid ?? null, class: cls, agent, legacy: true });
+    return { ...result, hq_fingerprint: fid ?? null };
   }
 
   return { guard, contextOf, actionClassOf };

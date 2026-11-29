@@ -9,13 +9,14 @@ import { join } from 'node:path';
 import * as hqModule from '../lib/hq-broker-router.mjs';
 import { createBrokerService } from '../../../skills/basht-daftra/scripts/daftra-broker-service.mjs';
 import { FakeDaftra } from '../../../skills/basht-daftra/scripts/daftra-fake.test-helper.mjs';
-import { rawRequest, WRITE_KEY, OP_SECRET, AGENT_TOKEN, OPERATOR_PASSWORD, TOTP_SEED, PRIVATE_HOST, PUBLIC_HOST, T0, invoiceInput } from '../../../skills/basht-daftra/scripts/daftra-broker-service.test-helper.mjs';
+import { rawRequest, WRITE_KEY, OP_SECRET, AGENT_TOKEN, OPERATOR_PASSWORD, TOTP_SEED, PRIVATE_HOST, PUBLIC_HOST, T0, invoiceInput, Operator } from '../../../skills/basht-daftra/scripts/daftra-broker-service.test-helper.mjs';
 import { buildClaims, signAttestation, createMockAuditLedger, ATTEST_HEADER } from '../lib/hq-attestation.mjs';
 import { createControlPlaneClient } from '../lib/hq-cp-client.mjs';
 import { loadProposal } from '../../../skills/basht-daftra/scripts/daftra-ledger.mjs';
-import { startMockControlPlane } from './mock-control-plane.mjs';
+import { startMockControlPlane, cpBusinessCompute } from './mock-control-plane.mjs';
 import { createMockSearchProvider, createRateLimiter, createHttpJsonSearchProvider, MAX_QUERY_CHARS } from '../lib/hq-search.mjs';
-import { fingerprintOf, businessKey, normDecimal, FINGERPRINT_SPEC } from '../lib/hq-fingerprint.mjs';
+import { businessOf, DAFTRA_KIND } from '../lib/hq-fingerprint.mjs';
+import { deriveTotpSecret, totpCode, stepAt } from '../../../skills/basht-daftra/scripts/daftra-operator-auth.mjs';
 
 const GW_SECRET = 'gw-secret-td-a-0123456789-0123456789-abcdef';
 const CP_BROKER = 'broker-contract-secret-0123456789-0123456789-ef';
@@ -70,7 +71,7 @@ async function start({ env = {}, cp = 'mock', clock = { t: T0 }, searchProvider 
     ledger.recordToolStarted({ agentId, runId: 'r' + n, toolCallId: 'c' + n, toolName, sessionKey });
     return call(path, body, { attest: { agentId, runId: 'r' + n, toolCallId: 'c' + n, toolName, sessionKey }, headers });
   };
-  return { service, fake, web, logs, mock, clock, as, call, stop: async () => { await service.close(); await mock?.close(); await rm(base, { recursive: true, force: true }); } };
+  return { service, fake, web, logs, mock, clock, as, call, addr, stop: async () => { await service.close(); await mock?.close(); await rm(base, { recursive: true, force: true }); } };
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
@@ -168,83 +169,98 @@ test('broker__web_fetch + temporary domain grants: allowlist first, then an ACTI
   } finally { await off.stop(); }
 });
 
-test('business fingerprint basht-bfp-v1: pinned vectors; notes / draft / idempotency keys do not change it; amounts, dates and parties do', () => {
-  const p = (type, body, created_at = '2026-11-29T10:00:00.000Z') => ({ type, request: { body }, created_at });
+test('business description (CP P2 Track C contract): built from the authenticated proposal; notes / draft / idempotency keys never distinguish two copies', () => {
+  const p = (type, body, extra = {}) => ({ type, request: { body }, created_at: '2026-11-29T10:00:00.000Z', totals: { total: '230.00' }, ...extra });
   const inv = (o = {}, items = [{ item: 'Diesel', quantity: '100', unit_price: '2.00', tax1: 1 }]) => p('sales_invoice', { Invoice: { client_id: 4, draft: 1, is_offline: 1, date: '2025-03-01', ...o }, InvoiceItem: items });
-  const a = fingerprintOf(inv(), 'nebras');
-  assert.equal(a.spec, FINGERPRINT_SPEC); assert.equal(a.action, 'daftra.sales_invoice');
-  assert.match(a.fingerprint, /^[0-9a-f]{64}$/);
-  assert.deepEqual(businessKey(inv()), { party: 'client:4', date: '2025-03-01', currency: null, lines: [['diesel', null, '100', '2', null]] });
-  for (const same of [inv({ notes: 'other notes' }), inv({ draft: 0, is_offline: undefined }), inv({}, [{ item: '  DIESEL ', quantity: '100.000', unit_price: '2', tax1: 1 }])]) assert.equal(fingerprintOf(same, 'nebras').fingerprint, a.fingerprint);
-  for (const other of [inv({ date: '2025-03-02' }), inv({ client_id: 5 }), inv({}, [{ item: 'Diesel', quantity: '101', unit_price: '2' }]), inv({ currency_code: 'USD' })]) assert.notEqual(fingerprintOf(other, 'nebras').fingerprint, a.fingerprint);
-  assert.notEqual(fingerprintOf(inv(), 'awj').fingerprint, a.fingerprint, 'tenant is part of the fingerprint');
+  assert.deepEqual(businessOf(inv()), { kind: 'invoice', counterparty: { id: 'client:4' }, date: '2025-03-01', total: '230.00', lines: [{ description: 'Diesel', quantity: '100', unit_price: '2.00', discount: 0 }] });
+  const fp = (x) => cpBusinessCompute(businessOf(x))[1];
+  const a = fp(inv());
+  for (const same of [inv({ notes: 'other notes [basht-effect:eff_1]' }), inv({ draft: 0, is_offline: undefined }), inv({}, [{ item: '  DIESEL ', quantity: '100.000', unit_price: '2', tax1: 1 }])]) assert.equal(fp(same), a);
+  for (const other of [inv({ date: '2025-03-02' }), inv({ client_id: 5 }), inv({}, [{ item: 'Diesel', quantity: '101', unit_price: '2' }]), inv({ currency_code: 'USD' })]) assert.notEqual(fp(other), a);
+  assert.notEqual(fp(p('purchase_invoice', { PurchaseOrder: { supplier_id: 4, date: '2025-03-01' }, PurchaseOrderItem: [{ item: 'Diesel', quantity: '100', unit_price: '2.00' }] })), a, 'supplier 4 is not client 4');
   const two = [{ item: 'A', quantity: '1', unit_price: '5' }, { item: 'B', quantity: '2', unit_price: '7' }];
-  assert.equal(fingerprintOf(inv({}, two), 'nebras').fingerprint, fingerprintOf(inv({}, [...two].reverse()), 'nebras').fingerprint, 'line order does not matter');
+  assert.equal(fp(inv({}, two)), fp(inv({}, [...two].reverse())), 'line order does not matter');
   const exp = (o) => p('expense', { Expense: { amount: '250.00', date: '2025-03-05', note: 'fuel', unique_id: 'k1', status: 'draft', ...o } });
-  assert.equal(fingerprintOf(exp(), 'nebras').fingerprint, fingerprintOf(exp({ unique_id: 'k2', note: 'other' }), 'nebras').fingerprint, 'idempotency key / note are not business identity');
-  assert.notEqual(fingerprintOf(exp(), 'nebras').fingerprint, fingerprintOf(exp({ amount: '250.01' }), 'nebras').fingerprint);
+  assert.equal(fp(exp()), fp(exp({ unique_id: 'k2', note: 'other' })), 'idempotency key / note are not business identity');
+  assert.notEqual(fp(exp()), fp(exp({ amount: '250.01' })));
   const pay = (o) => p('invoice_payment', { InvoicePayment: { invoice_id: 77, amount: '100', payment_method: 'cash', date: '2025-03-06', transaction_id: 't1', ...o } });
-  assert.equal(fingerprintOf(pay(), 'nebras').fingerprint, fingerprintOf(pay({ payment_method: 'bank', transaction_id: 't2' }), 'nebras').fingerprint);
-  assert.equal(fingerprintOf(p('client_update', { Client: { email: 'a@b.c' } }), 'nebras'), null, 'updates carry no fingerprint');
-  assert.equal(fingerprintOf(p('client_create', { Client: { email: 'Ops@Example.COM ', business_name: 'X' } }), 'nebras').fingerprint, fingerprintOf(p('client_create', { Client: { email: 'ops@example.com', business_name: 'Y' } }), 'nebras').fingerprint);
-  assert.notEqual(fingerprintOf(inv({ date: undefined }), 'nebras').fingerprint, a.fingerprint, 'undated: the proposal day stands in');
-  assert.equal(businessKey(inv({ date: undefined })).date, 'created:2026-11-29');
-  for (const [i, o] of [['100.50', '100.5'], ['007', '7'], ['-0.00', '0'], ['2', '2'], ['1.230', '1.23'], ['abc', 'abc']]) assert.equal(normDecimal(i), o);
-  // pinned vector (spec stability: a change here is a spec change, coordinate with the control plane)
-  assert.equal(fingerprintOf(p('client_payment', { ClientPayment: { client_id: 9, amount: '50.00', payment_method: 'cash', date: '2025-01-02' } }), 'nebras').fingerprint,
-    PINNED_CLIENT_PAYMENT);
+  assert.equal(fp(pay()), fp(pay({ payment_method: 'bank', transaction_id: 't2' })));
+  assert.equal(businessOf(p('client_update', { Client: { email: 'a@b.c' } })), null, 'updates carry no description');
+  assert.equal(fp(p('client_create', { Client: { email: 'Ops@Example.COM ', business_name: 'X' } })), fp(p('client_create', { Client: { email: 'ops@example.com', business_name: 'Y' } })));
+  assert.equal(businessOf(inv({ date: undefined })).date, '2026-11-29', 'undated: the proposal day stands in (Daftra dates it that day)');
+  // the description stays inside the CP model limits (dict max_length 12)
+  for (const t of Object.keys(DAFTRA_KIND)) assert.ok(Object.keys(businessOf(p(t, { Invoice: { client_id: 1 }, PurchaseOrder: { supplier_id: 1 }, Expense: { amount: '1' }, InvoicePayment: { invoice_id: 1, amount: '1' }, ClientPayment: { client_id: 1, amount: '1' }, Client: { email: 'a@b.c' }, Supplier: { email: 'a@b.c' }, Product: { name: 'n' }, Category: { name: 'c' } })) ?? {}).length <= 12, t);
 });
-// sha256("basht-bfp-v1\nnebras\ndaftra.client_payment\n{\"amount\":\"50\",\"date\":\"2025-01-02\",\"party\":\"client:9\"}")
-const PINNED_CLIENT_PAYMENT = (await import('node:crypto')).createHash('sha256').update('basht-bfp-v1\nnebras\ndaftra.client_payment\n{"amount":"50","date":"2025-01-02","party":"client:9"}').digest('hex');
 
-test('cross-task duplicates: the same business document in another task, by another agent, or by main\'s legacy path is refused unless the owner overrides', async () => {
-  const c = await start({ searchProvider: null });
+test('cross-task duplicates (item 6): the same business operation in another task, by another agent, or by main\'s legacy path is refused — at propose (dry run) and authoritatively at execute — unless the owner overrides exactly that request', async () => {
+  const clock = { t: T0 };
+  const c = await start({ searchProvider: null, clock });
   try {
+    const op = new Operator({ publicPort: c.addr.public.port, publicOrigin: 'http://127.0.0.1:' + c.addr.public.port, clock,
+      totp: (o = 0) => totpCode(deriveTotpSecret(TOTP_SEED), stepAt(clock.t) + o), freshCode() { clock.t += 30_000; return totpCode(deriveTotpSecret(TOTP_SEED), stepAt(clock.t)); } });
+    assert.equal((await op.login()).status, 303);
+    const approve = async (id) => { await op.proposalPage(id); return op.decide(id, 'approve'); };
     const propose = (input, task, headers) => c.as('mizan', 'broker__daftra_propose', '/v1/propose', { type: 'sales_invoice', input }, { task, headers });
     const legacy = (input, headers = {}) => c.call('/v1/propose', { type: 'sales_invoice', input, actor: 'basht' }, { headers });
-    const first = await propose(invoiceInput, T1);
-    assert.equal(first.status, 200, first.text); assert.equal(first.json.result.status, 'READY_FOR_APPROVAL');
-    const fpReq = c.mock.state.requests.find((q) => q.route === 'POST /fingerprints/check');
-    const fpBody = JSON.parse(fpReq.raw);
-    assert.equal(fpReq.headers['x-hq-agent'], 'mizan'); assert.equal(fpReq.headers['x-hq-gw'], 'BROKER');
-    assert.equal(fpBody.action, 'daftra.sales_invoice'); assert.equal(fpBody.spec, 'basht-bfp-v1'); assert.match(fpBody.session_key, /^agent:mizan:hook:hq:/);
-    assert.equal(fpBody.fingerprint, fingerprintOf(await loadProposal(first.json.result.proposal_id, c.service._brokerEnv), 'nebras').fingerprint, 'computed from the stored, authenticated proposal');
-    // same task again (another note): not a cross-task duplicate (the request hash / class rule govern one task)
-    assert.equal((await propose({ ...invoiceInput, notes: 'resent' }, T1)).status, 200);
-    // another task, same business document (different notes): refused, nothing stored
-    const files0 = (await readdir(join(c.service._stateDir, 'daftra-proposals')).catch(() => [])).length;
-    const dup = await propose({ ...invoiceInput, notes: 'second task' }, T2);
-    assert.equal(dup.status, 409, dup.text); assert.equal(dup.json.refused, 'DUPLICATE_BUSINESS_EFFECT');
-    assert.match(dup.json.error, /mizan/); assert.match(dup.json.error, new RegExp(T1));
-    assert.equal((await readdir(join(c.service._stateDir, 'daftra-proposals')).catch(() => [])).length, files0, 'the refused proposal was removed');
-    // main's legacy path (daftra-cli propose, unattested): the same document is a duplicate too
-    const lg = await legacy(invoiceInput);
-    assert.equal(lg.status, 409, lg.text); assert.equal(lg.json.refused, 'DUPLICATE_BUSINESS_EFFECT');
-    assert.deepEqual(Object.keys(JSON.parse(c.mock.state.requests.filter((q) => q.route === 'POST /fingerprints/check').at(-1).raw)).sort(), ['action', 'expires_at', 'fingerprint', 'ref', 'spec', 'tenant_id'], 'legacy: agent main, explicit tenant, no session');
-    // a different business document is fine
-    assert.equal((await legacy({ ...invoiceInput, date: '2025-03-02' })).status, 200);
-    // owner override: single use, bound to the fingerprint
-    const token = c.mock.owner.issueOverride('nebras', fpBody.fingerprint);
-    const over = await propose({ ...invoiceInput, notes: 'really a second delivery' }, T2, { 'x-basht-hq-override': token });
-    assert.equal(over.status, 200, over.text);
-    const again = await legacy(invoiceInput, { 'x-basht-hq-override': token });
-    assert.equal(again.status, 409); assert.equal(again.json.refused, 'OVERRIDE_REFUSED', 'the token is single use');
-    assert.equal((await legacy(invoiceInput, { 'x-basht-hq-override': 'short' })).json.refused, 'BAD_OVERRIDE_TOKEN');
-    const other = c.mock.owner.issueOverride('nebras', 'f'.repeat(64));
-    assert.equal((await legacy(invoiceInput, { 'x-basht-hq-override': other })).json.refused, 'OVERRIDE_REFUSED', 'a token for another fingerprint does not apply');
-    // CP down: attested AND legacy proposals fail closed with a clear message; reads are unaffected
+    const posts = () => c.fake.posts.length;
+    // two tasks propose the same invoice before either is executed: both proposals exist (nothing is registered at propose time)
+    const a1 = await propose(invoiceInput, T1); assert.equal(a1.status, 200, a1.text);
+    const a2 = await propose({ ...invoiceInput, notes: 'second task' }, T2); assert.equal(a2.status, 200, a2.text);
+    const chk = c.mock.state.requests.filter((q) => q.route === 'POST /business/fingerprints/check');
+    assert.equal(chk.length, 2); assert.equal(chk[0].headers['x-hq-gw'], 'BROKER'); assert.equal(chk[0].headers['x-hq-agent'], 'mizan');
+    const desc = JSON.parse(chk[0].raw);
+    assert.match(desc.session_key, /^agent:mizan:hook:hq:/); assert.equal(desc.business.kind, 'invoice'); assert.equal(desc.fingerprint, undefined, 'the broker never sends a fingerprint');
+    // execute the first: the business description rides on /effects/reserve; the second is refused AUTHORITATIVELY at execute
+    assert.match((await approve(a1.json.result.proposal_id)).text, /submitted/);
+    const res = JSON.parse(c.mock.state.requests.find((q) => q.route === 'POST /effects/reserve').raw);
+    assert.deepEqual(res.business, desc.business);
+    const second = await approve(a2.json.result.proposal_id);
+    assert.equal(second.status, 409, second.text); assert.match(second.text, /DUPLICATE_BUSINESS_OPERATION/); assert.match(second.text, /Nothing was sent/);
+    assert.equal(posts(), 1, 'exactly one invoice reached Daftra');
+    // now the dry run sees the confirmed operation: a new proposal for it is refused early, nothing stored
+    const dup = await propose({ ...invoiceInput, notes: 'third try' }, T2);
+    assert.equal(dup.status, 409, dup.text); assert.equal(dup.json.refused, 'DUPLICATE_BUSINESS_OPERATION'); assert.match(dup.json.error, /confirmed/);
+    // main's legacy path (daftra-cli propose, unattested): the same operation is a duplicate too
+    const lg = await legacy({ ...invoiceInput, notes: 'from BASHT (main)' });                // same business, other bytes (the identical request is already blocked by the local ledger)
+    assert.equal(lg.status, 409, lg.text); assert.equal(lg.json.refused, 'DUPLICATE_BUSINESS_OPERATION');
+    assert.deepEqual(Object.keys(JSON.parse(c.mock.state.requests.filter((q) => q.route === 'POST /business/fingerprints/check').at(-1).raw)).sort(), ['business', 'tenant_id'], 'legacy: agent main, explicit tenant, no session');
+    // a different operation through the legacy path: registered at execute (legacy reserve), resolved confirmed after the send
+    const b1 = await legacy({ ...invoiceInput, date: '2025-03-02' }); assert.equal(b1.status, 200, b1.text);
+    assert.match((await approve(b1.json.result.proposal_id)).text, /submitted/);
+    const legacyRow = c.mock.state.fingerprints.find((f) => f.source === 'legacy');
+    assert.deepEqual([legacyRow.state, legacyRow.agent_id, legacyRow.proposal_ref, legacyRow.effect_ref], ['confirmed', 'main', b1.json.result.proposal_id, '5001']);
+    assert.equal(posts(), 2);
+    // ... and mizan cannot propose that one again in its task (blocking source: legacy)
+    const b2 = await propose({ ...invoiceInput, date: '2025-03-02', notes: 'mizan copy' }, T1);
+    assert.equal(b2.json.refused, 'DUPLICATE_BUSINESS_OPERATION', b2.text); assert.match(b2.json.error, /legacy/);
+    // owner override: bound to (tenant, kind, fingerprint, payload digest), single use, consumed at execute
+    const [, fpA] = cpBusinessCompute(desc.business);
+    const again = await propose({ ...invoiceInput, notes: 'really a second delivery' }, T2);
+    assert.equal(again.json.refused, 'DUPLICATE_BUSINESS_OPERATION');
+    const digest = again.json.error.match(/payload ([0-9a-f]{64})/)[1];
+    assert.ok(again.json.error.includes(fpA), 'the refusal names the fingerprint the owner authorises');
+    const ov = c.mock.owner.override({ tenant_id: 'nebras', kind: 'invoice', fingerprint: fpA, payload_digest: digest });
+    const named = await propose({ ...invoiceInput, notes: 'really a second delivery' }, T2, { 'x-basht-hq-override': ov.override_id });
+    assert.equal(named.status, 200, named.text);
+    assert.match((await approve(named.json.result.proposal_id)).text, /submitted/, 'the CP consumed the override at reserve');
+    assert.equal(posts(), 3); assert.equal(c.mock.state.overrides[0].used, true);
+    const reuse = await legacy({ ...invoiceInput, notes: 'a third copy' }, { 'x-basht-hq-override': ov.override_id });
+    assert.equal(reuse.status, 200, 'naming an override only skips the early dry-run refusal ...');
+    const reused = await approve(reuse.json.result.proposal_id);
+    assert.equal(reused.status, 409); assert.match(reused.text, /DUPLICATE_BUSINESS_OPERATION/, '... the used override no longer applies at execute');
+    assert.equal(posts(), 3);
+    assert.equal((await legacy({ ...invoiceInput, notes: 'x' }, { 'x-basht-hq-override': 'not-an-id' })).json.refused, 'BAD_OVERRIDE_REF');
+    // CP down: proposals fail closed with a clear message; reads are unaffected
     c.mock.failNext(20);
     const down = await legacy({ ...invoiceInput, date: '2025-04-01' });
     assert.equal(down.status, 503); assert.ok(['CP_UNAVAILABLE', 'CP_REFUSED'].includes(down.json.refused)); assert.match(down.json.error, /BASHT HQ/);
     c.mock.failNext(0);
     assert.equal((await c.call('/v1/get', { path: '/api2/invoices/3.json' })).status, 200);
-    assert.equal(c.fake.posts.length, 0, 'nothing reached Daftra');
   } finally { await c.stop(); }
   const off = await start({ searchProvider: null, env: { BROKER_HQ_FINGERPRINTS: 'off' } });
   try {
     assert.equal((await off.as('mizan', 'broker__daftra_propose', '/v1/propose', { type: 'sales_invoice', input: invoiceInput }, { task: T1 })).status, 200);
-    assert.equal((await off.as('mizan', 'broker__daftra_propose', '/v1/propose', { type: 'sales_invoice', input: invoiceInput }, { task: T2 })).status, 200, 'off (owner decision): no register');
-    assert.ok(!off.mock.state.requests.some((q) => q.route === 'POST /fingerprints/check'));
+    assert.ok(!off.mock.state.requests.some((q) => /business/.test(q.route)), 'off (owner decision): no business register calls');
   } finally { await off.stop(); }
   const legacyOff = await start({ searchProvider: null, env: { BROKER_HQ_LEGACY_HOLDS: 'off' } });
   try {

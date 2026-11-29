@@ -28,10 +28,12 @@
 //   * broker__web_fetch: a host outside the agent's curated allowlist is allowed while the control plane reports an ACTIVE temporary
 //                        domain grant for it (POST /egress/grants/check, owner-approved via hq__egress_request); DLP, https, nested-URL
 //                        and redirect re-checks are unchanged, and every redirect hop needs the allowlist or a grant of its own.
-//   * checkProposal(...) after a proposal is built (attested AND legacy): the business fingerprint (hq-fingerprint.mjs, basht-bfp-v1)
-//                        is checked-and-claimed in the control plane's cross-task register (POST /fingerprints/check); a duplicate of
-//                        another task's / agent's proposal is refused (DUPLICATE_BUSINESS_EFFECT) unless the request carries an owner
-//                        override token (header x-basht-hq-override, single use, verified by the control plane).
+//   * checkProposal(...) after a proposal is built (attested AND legacy): dry run of the control plane's cross-task duplicate rule
+//                        (POST /business/fingerprints/check; the CP computes the fingerprint from the business description,
+//                        hq-fingerprint.mjs). A live duplicate refuses the proposal (DUPLICATE_BUSINESS_OPERATION) unless the request
+//                        names an owner override (header x-basht-hq-override). At EXECUTE time the rule is authoritative: the business
+//                        description rides on /effects/reserve (attested, bound) or /business/fingerprints/reserve + /resolve (legacy,
+//                        main), and the CP consumes the single-use owner override in the same transaction (hq-execution.mjs).
 //
 // Control-plane identity (R1.2, R4 M8): the broker is the BROKER principal (x-hq-gw BROKER, basht-hq-broker-v1) and holds NO gateway
 // key. It asserts only the agent it correlated from the attestation + Gateway audit ledger (TD-A agents; miyar/haseen are refused,
@@ -75,7 +77,7 @@ import { createAgentPolicy, DAFTRA_CMD_TOOLS, EFFECTFUL_RISKS, WEB_FETCH_TOOLS }
 import { createControlPlaneClient, OVERSIGHT_AGENTS, BROKER_PRINCIPAL } from './hq-cp-client.mjs';
 import { createExecutionGuard, createProposalContextStore, ExecutionRefused } from './hq-execution.mjs';
 import { createSearchService, createRateLimiter, searchProviderFromEnv, SearchRefused, SEARCH_TOOLS } from './hq-search.mjs';
-import { fingerprintOf } from './hq-fingerprint.mjs';
+import { businessOf } from './hq-fingerprint.mjs';
 
 export class HqRefused extends Error {
   constructor(status, code, message) { super(message); this.name = 'HqRefused'; this.status = status; this.code = code; }
@@ -90,7 +92,7 @@ const TENANT_RE = /^[a-z][a-z0-9-]{1,47}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ROLES = ['executor', 'td-b-readonly'];
 export const OVERRIDE_HEADER = 'x-basht-hq-override';
-const OVERRIDE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const OVERRIDE_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;   // the CP's override id
 const posInt = (v, d) => { const n = Number(v); return Number.isSafeInteger(n) && n > 0 ? n : d; };
 
 export function hqConfigFromEnv(env = process.env) {
@@ -202,7 +204,7 @@ export function createHqRouter(options = {}) {
   const bindings = createBindingCache({ cp, now });
   const requireBinding = env.BROKER_HQ_REQUIRE_SESSION_BINDING !== '0';
   const ready = issues.length === 0;
-  const guard = executor ? createExecutionGuard({ cp, tenantId: cfg.tenantId, contexts, preflight, legacyHolds: cfg.legacyHolds, audit }) : null;
+  const guard = executor ? createExecutionGuard({ cp, tenantId: cfg.tenantId, contexts, preflight, legacyHolds: cfg.legacyHolds, fingerprints: cfg.fingerprints, audit }) : null;
 
   // ---- P2: temporary egress domain grants (cached: positive <= 30 s and never past valid_until; negative 5 s) -----------------
   const grantCache = new Map();
@@ -363,42 +365,37 @@ export function createHqRouter(options = {}) {
   }
 
   /**
-   * P2 item 6: cross-task duplicate prevention. Called by the service right after a proposal was built (attested and legacy).
-   * gate = the gate() result for this request; returns { fingerprint, overridden } or null (no fingerprint / not applicable);
-   * throws HqRefused (the service removes the proposal and replies).
+   * P2 item 6 — propose time: a DRY RUN of the control plane's cross-task duplicate rule (POST /business/fingerprints/check; the CP
+   * computes the fingerprint from the business description built from this proposal, hq-fingerprint.mjs). A live duplicate refuses
+   * the proposal early (nothing is stored) unless the request names an owner override (header x-basht-hq-override: <override id>):
+   * the override itself is verified and consumed by the CP, atomically, when the approved proposal is executed (guardExecution).
+   * Attested AND legacy proposals; returns { kind, fingerprint, duplicate, override } or null; throws HqRefused.
    */
   async function checkProposal({ proposal, gate: g, req }) {
     if (!executor || cfg.fingerprints === 'off' || !proposal || proposal.status !== 'READY_FOR_APPROVAL') return null;
     const ctx = g?.context ?? null;
     const legacy = !g?.claims;
     if (legacy && cfg.legacyHolds === 'off') return null;                       // owner decision (DEC-15): no control-plane dependency on the legacy path
+    const business = businessOf(proposal);
+    if (!business) return null;
     const agent = legacy ? 'main' : ctx?.agent ?? g.claims.agent;
-    const tenant = (legacy ? cfg.tenantId : ctx?.tenant) ?? cfg.tenantId;
-    const fp = fingerprintOf(proposal, tenant);
-    if (!fp) return null;
     const rawOverride = req?.headers?.[OVERRIDE_HEADER];
-    const override = typeof rawOverride === 'string' && OVERRIDE_RE.test(rawOverride) ? rawOverride : undefined;
-    if (rawOverride !== undefined && !override) throw new HqRefused(400, 'BAD_OVERRIDE_TOKEN', 'the override token is malformed');
+    const override = typeof rawOverride === 'string' && OVERRIDE_RE.test(rawOverride) ? rawOverride.toLowerCase() : undefined;
+    if (rawOverride !== undefined && !override) throw new HqRefused(400, 'BAD_OVERRIDE_REF', 'the override reference is malformed (an owner override id, UUID)');
     if (!cp) throw new HqRefused(503, 'CP_NOT_CONFIGURED', 'BASHT HQ: the cross-task duplicate check needs the control plane; this proposal is refused (fail closed; the owner may set BROKER_HQ_FINGERPRINTS=off).');
     const sessionKey = agent === 'main' ? undefined : ctx?.session ?? undefined;
     let r;
-    try {
-      r = await cp.checkFingerprint(agent, { session_key: sessionKey, tenant_id: sessionKey ? undefined : tenant ?? undefined, task_id: ctx?.task ?? undefined,
-        action: fp.action, fingerprint: fp.fingerprint, spec: fp.spec, ref: proposal.id, expires_at: proposal.expires_at, override_token: override });
-    } catch (e) {
-      if (e?.status === 409 && e.code === 'duplicate_business_effect') {
-        const x = e.extra ?? {};
-        audit('hq_duplicate_business_effect', { agent, legacy, id: proposal.id, class: fp.action, fingerprint: fp.fingerprint.slice(0, 16), first_task: x.first_task_id ?? null, first_agent: x.first_agent_id ?? null });
-        throw new HqRefused(409, 'DUPLICATE_BUSINESS_EFFECT', `BASHT HQ: the same ${proposal.type} (same counterparty, date and amounts) was already proposed` + (x.first_agent_id ? ' by ' + x.first_agent_id : '') + (x.first_task_id ? ' in task ' + x.first_task_id : '') + (x.first_ref ? ' (' + x.first_ref + ')' : '') + '. Nothing was created. If it really is a second, separate document, the owner can issue an override token for it.');
-      }
-      if (e?.status === 409 && /^override_/.test(String(e.code))) throw new HqRefused(409, 'OVERRIDE_REFUSED', 'BASHT HQ: the owner override token was refused (' + e.code + ').');
+    try { r = await cp.businessCheck(agent, { session_key: sessionKey, tenant_id: sessionKey ? undefined : (ctx?.tenant ?? cfg.tenantId) ?? undefined, business }); }
+    catch (e) {
       audit('hq_fingerprint_unavailable', { agent, legacy, code: e?.code ?? 'error' });
       const refused = e?.status >= 400 && e?.status < 500;
-      throw new HqRefused(503, e?.code === 'CP_NOT_CONFIGURED' ? 'CP_NOT_CONFIGURED' : refused ? 'CP_REFUSED' : 'CP_UNAVAILABLE', 'BASHT HQ: the cross-task duplicate check could not be completed (' + (e?.code ?? 'error') + '), so this proposal is refused (fail closed). Reads still work; retry later.');
+      throw new HqRefused(refused && e.status === 422 ? 422 : 503, e?.code === 'CP_NOT_CONFIGURED' ? 'CP_NOT_CONFIGURED' : refused ? 'CP_REFUSED' : 'CP_UNAVAILABLE', 'BASHT HQ: the cross-task duplicate check could not be completed (' + (e?.code ?? 'error') + '), so this proposal is refused (fail closed). Reads still work; retry later.');
     }
-    if (r?.duplicate === true && r.overridden !== true) throw new HqRefused(409, 'DUPLICATE_BUSINESS_EFFECT', 'BASHT HQ: the same business document was already proposed in another task. Nothing was created.');
-    if (r?.overridden) audit('hq_duplicate_overridden', { agent, legacy, id: proposal.id, class: fp.action });
-    return { fingerprint: fp.fingerprint, overridden: r?.overridden === true };
+    if (r?.duplicate === true) {
+      audit(override ? 'hq_duplicate_override_named' : 'hq_duplicate_business_operation', { agent, legacy, id: proposal.id, kind: r.kind, fingerprint: String(r.fingerprint ?? '').slice(0, 16), blocking_state: r.blocking_state ?? null, blocking_source: r.blocking_source ?? null });
+      if (!override) throw new HqRefused(409, 'DUPLICATE_BUSINESS_OPERATION', `BASHT HQ: the same ${proposal.type} (same counterparty, date and amounts) is already ${r.blocking_state ?? 'registered'} in the control plane (${r.blocking_source ?? 'another task'}). Nothing was created. If it really is a second, separate document, the owner can authorise exactly this request in the BASHT app (business fingerprint ${r.fingerprint}, payload ${proposal.request_hash}); then propose it again naming that override.`);
+    }
+    return { kind: r?.kind ?? business.kind, fingerprint: r?.fingerprint ?? null, duplicate: r?.duplicate === true, override: override ?? null };
   }
 
   const ROUTES = new Set(['/v1/hq/web_fetch', '/v1/hq/web_search']);

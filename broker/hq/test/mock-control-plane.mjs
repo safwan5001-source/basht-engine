@@ -24,7 +24,10 @@ export const R1_ROUTES = Object.freeze([
 ]);
 // P2 (engine track I) — the engine's view of the CP track's new routes (business fingerprints, usage ingestion, egress domain grants).
 // Marked PROPOSED until the control plane's coordination doc lists them; hq-p2-integration.test.mjs exercises them.
-export const PROPOSED_ROUTES = Object.freeze(['POST /egress/grants/check', 'POST /egress/request', 'POST /fingerprints/check', 'POST /usage/model-events']);
+// Business routes mirror the CP's P2 Track C router.py / business.py (uncommitted at the time of writing); egress + usage are the
+// engine's proposal.
+export const PROPOSED_ROUTES = Object.freeze(['POST /business/fingerprints/check', 'POST /business/fingerprints/reserve', 'POST /business/fingerprints/resolve',
+  'POST /egress/grants/check', 'POST /egress/request', 'POST /usage/model-events']);
 const ALL_ROUTES = [...R1_ROUTES, ...PROPOSED_ROUTES];
 const OVERSIGHT_ROUTES = R1_ROUTES.filter((r) => / \/(oversight|audit)\//.test(r));
 const OWNER_ONLY = new Set(['POST /sessions/bind', 'POST /sessions/unbind', 'POST /effects/reconcile', 'POST /effects/sweep', 'POST /kill-switch', 'POST /budgets', 'POST /agents/readiness', 'POST /tenants',
@@ -32,7 +35,7 @@ const OWNER_ONLY = new Set(['POST /sessions/bind', 'POST /sessions/unbind', 'POS
 // auth.py BROKER_ROUTES (§7.3)
 export const BROKER_ROUTES = Object.freeze(['POST /sessions/binding', 'POST /preflight', 'POST /effects/reserve', 'POST /effects/in_flight', 'POST /effects/confirm', 'POST /effects/unknown',
   'POST /effects/fail', 'POST /effects/retry', 'POST /effects/get', 'POST /approvals/consume', 'POST /usage', 'POST /broker/events',
-  'POST /egress/grants/check', 'POST /fingerprints/check']);
+  'POST /business/fingerprints/check', 'POST /business/fingerprints/reserve', 'POST /business/fingerprints/resolve', 'POST /egress/grants/check']);
 
 const HOST_SESSION_KEY = /^[A-Za-z0-9:_.-]{1,200}$/;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_.:|-]{0,127}$/;
@@ -48,7 +51,7 @@ const MODELS = {
   'POST /preflight': { ...SK, agent_id: str(P.AGENT), tenant_id: opt(P.TENANT), task_id: opt(P.UUID), operation: opt(P.ACTION) },
   'POST /budget/check': { agent_id: str(P.AGENT) },
   'POST /usage': { ...SK, tenant_id: opt(P.TENANT), agent_id: str(P.AGENT), task_id: opt(P.UUID), cost_usd: { num: true, req: true }, tokens_in: { num: true }, tokens_out: { num: true }, tokens_cached: { num: true }, tokens_cache_write: { num: true } },
-  'POST /effects/reserve': { ...SK, tenant_id: opt(P.TENANT), task_id: opt(P.UUID), step: str(P.STEP), payload_digest: str(P.HEX64), approval_request_id: opt(P.UUID), action: opt(P.ACTION), lease_seconds: { num: true, min: 30, max: 3600 } },
+  'POST /effects/reserve': { ...SK, tenant_id: opt(P.TENANT), task_id: opt(P.UUID), step: str(P.STEP), payload_digest: str(P.HEX64), approval_request_id: opt(P.UUID), action: opt(P.ACTION), lease_seconds: { num: true, min: 30, max: 3600 }, business: { obj: true } },
   'POST /effects/get': { ...SK, tenant_id: opt(P.TENANT), effect_id: str(P.UUID) },
   'POST /effects/in_flight': { ...SK, tenant_id: opt(P.TENANT), effect_id: str(P.UUID), lease_seconds: { num: true, min: 30, max: 3600 } },
   'POST /effects/confirm': { ...SK, tenant_id: opt(P.TENANT), effect_id: str(P.UUID), effect_ref: str(P.REF) },
@@ -65,8 +68,9 @@ const MODELS = {
     tenant_id: opt(P.TENANT), task_id: opt(P.UUID), duration_ms: { num: true, min: 0, max: 86_400_000 }, at: opt(/^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$/) },
   'POST /egress/grants/check': { ...SK, agent_id: str(P.AGENT), host: str(/^[a-z0-9.-]{1,253}$/), tenant_id: opt(P.TENANT) },
   'POST /egress/request': { ...SK, agent_id: str(P.AGENT), domain: str(/^[a-z0-9.-]{1,253}$/), reason: str(/^[\s\S]{1,500}$/), ttl_hours: { num: true, min: 1, max: 168 }, tenant_id: opt(P.TENANT) },
-  'POST /fingerprints/check': { ...SK, tenant_id: opt(P.TENANT), task_id: opt(P.UUID), action: str(P.ACTION), fingerprint: str(P.HEX64), spec: str(/^basht-bfp-v[0-9]+$/), ref: opt(P.REF),
-    expires_at: opt(/^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$/), override_token: opt(/^[A-Za-z0-9_-]{16,128}$/) },
+  'POST /business/fingerprints/check': { ...SK, tenant_id: opt(P.TENANT), business: { obj: true, req: true } },
+  'POST /business/fingerprints/reserve': { ...SK, tenant_id: opt(P.TENANT), business: { obj: true, req: true }, proposal_ref: str(P.REF), action: str(P.ACTION), payload_digest: str(P.HEX64) },
+  'POST /business/fingerprints/resolve': { ...SK, tenant_id: opt(P.TENANT), fingerprint_id: str(P.UUID), outcome: str(/^(confirmed|failed|unknown)$/), effect_ref: opt(P.REF) },
   'POST /usage/model-events': { ...SK, tenant_id: opt(P.TENANT), agent_id: str(P.AGENT), event_id: str(/^[A-Za-z0-9_.:-]{8,128}$/), run_id: opt(RUN_ID), provider: str(/^[A-Za-z0-9_.:-]{1,64}$/), model: str(/^[A-Za-z0-9_.:\/-]{1,128}$/),
     tokens_in: { num: true, min: 0, req: true }, tokens_out: { num: true, min: 0, req: true }, tokens_cached: { num: true, min: 0 }, tokens_cache_write: { num: true, min: 0 }, at: opt(/^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$/) },
   'POST /broker/events': { ...SK, event: str(/^[a-z][a-z0-9_.]{1,40}$/), outcome: str(/^[a-z][a-z0-9_:-]{0,59}$/), effect_id: opt(P.UUID), params_digest: opt(P.HEX64), risk: opt(/^[a-z][a-z0-9_()-]{0,39}$/), tenant_id: opt(P.TENANT) },
@@ -107,6 +111,44 @@ function verifyGw({ keys, method, target, headers, body, seen, nowS }) {
   return [200, { gw, agent, broker: gw === 'BROKER' }];
 }
 
+// ---- JS port of the CP's app/hq/business.py compute() (P2 Track C), for the contract mock only ----
+class FpInvalid extends Error { constructor(r) { super(r); this.reason = r; } }
+const AR_DIAC = /[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]/g;
+const AR_FOLD = { 'أ': 'ا', 'إ': 'ا', 'آ': 'ا', 'ٱ': 'ا', 'ى': 'ي', 'ة': 'ه', 'ؤ': 'و', 'ئ': 'ي' };
+const normText = (v) => { if (typeof v !== 'string') throw new FpInvalid('text_expected'); return v.normalize('NFKC').toLowerCase().replace(AR_DIAC, '').replace(/[أإآٱىةؤئ]/g, (c) => AR_FOLD[c]).replace(/\p{Cf}/gu, '').split(/\s+/).filter(Boolean).join(' '); };
+function normAmount(v) {
+  if (typeof v === 'boolean' || !['number', 'string'].includes(typeof v)) throw new FpInvalid('amount_expected');
+  const t = String(v).trim().replace(/,/g, ''); const m = /^([+-]?)(\d*)(?:\.(\d*))?$/.exec(t);
+  if (!m || (m[2] === '' && !m[3])) throw new FpInvalid('amount_expected');
+  const int = m[2].replace(/^0+(?=\d)/, '') || '0'; const frac = (m[3] ?? '').replace(/0+$/, '');
+  const out = frac ? int + '.' + frac : int; return out === '0' ? '0' : (m[1] === '-' ? '-' : '') + out;
+}
+const normDate = (v) => { const m = typeof v === 'string' ? /^(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?$/.exec(v.trim()) : null; if (!m) throw new FpInvalid('date_expected'); return `${m[1]}-${m[2]}-${m[3]}`; };
+const fpRef = (v, what) => { if (v && typeof v === 'object') { if (v.id !== undefined && v.id !== null && v.id !== '') return 'id:' + normText(String(v.id)); if (v.name) return 'name:' + normText(v.name); throw new FpInvalid(what + '_required'); } if ((typeof v === 'string' || typeof v === 'number') && String(v).trim()) return 'ref:' + normText(String(v)); throw new FpInvalid(what + '_required'); };
+const fpCurrency = (v) => { if (v === undefined || v === null || v === '') return ''; if (typeof v !== 'string' || !/^[A-Za-z]{3}$/.test(v.trim())) throw new FpInvalid('currency_invalid'); return v.trim().toUpperCase(); };
+const pyJson = (o) => (o === null ? 'null' : Array.isArray(o) ? '[' + o.map(pyJson).join(',') + ']' : typeof o === 'object' ? '{' + Object.keys(o).sort().map((k) => JSON.stringify(k) + ':' + pyJson(o[k])).join(',') + '}' : JSON.stringify(o));
+const fpSha = (o) => createHash('sha256').update(pyJson(o)).digest('hex');
+const IGN = new Set(['id', 'ids', 'uuid', 'notes', 'note', 'comment', 'comments', 'memo', 'remarks', 'idempotency_key', 'request_id', 'client_msg_id', 'nonce', 'ts', 'timestamp', 'created_at', 'updated_at', 'effect_id', 'task_id', 'trace_id', 'run_id']);
+const canonGeneric = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).filter((k) => !IGN.has(k) && !/(?:_ids?|Ids?)$/.test(k)).sort().map((k) => [k, canonGeneric(v[k])]))
+  : Array.isArray(v) ? v.map(canonGeneric) : typeof v === 'boolean' || v === null ? v : typeof v === 'number' ? 'n:' + normAmount(v) : normText(v));
+function fpLines(v, kind) {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) throw new FpInvalid('lines_invalid');
+  return v.map((l) => (kind === 'journal' ? [fpRef(l.account, 'account'), normAmount(l.debit ?? 0), normAmount(l.credit ?? 0)]
+    : [l.item_id !== undefined && l.item_id !== null && l.item_id !== '' ? 'id:' + normText(String(l.item_id)) : 'text:' + normText(l.description ?? l.name ?? ''), normAmount(l.quantity ?? 1), normAmount(l.unit_price ?? l.price ?? 0), normAmount(l.discount ?? 0), normAmount(l.tax ?? l.tax_rate ?? 0)]))
+    .sort((a, b) => (pyJson(a) < pyJson(b) ? -1 : 1));
+}
+export function cpBusinessCompute(b) {
+  if (!b || typeof b !== 'object') throw new FpInvalid('business_expected');
+  const kind = b.kind; let body;
+  if (['invoice', 'estimate', 'credit_note'].includes(kind)) body = { counterparty: fpRef(b.counterparty, 'counterparty'), date: normDate(b.date), currency: fpCurrency(b.currency), total: normAmount(b.total), lines: fpSha(fpLines(b.lines, kind)) };
+  else if (kind === 'payment') body = { target: fpRef(b.target, 'target'), target_type: normText(String(b.target_type ?? '')), amount: normAmount(b.amount), date: normDate(b.date), currency: fpCurrency(b.currency) };
+  else if (kind === 'journal') body = { date: normDate(b.date), currency: fpCurrency(b.currency), lines: fpSha(fpLines(b.lines, kind)) };
+  else if (kind === 'generic') { if (!b.payload || typeof b.payload !== 'object' || !Object.keys(b.payload).length) throw new FpInvalid('payload_required'); body = { payload: canonGeneric(b.payload) }; }
+  else throw new FpInvalid('kind_invalid');
+  return [kind, fpSha({ v: 1, kind, ...body })];
+}
+
 const EXECUTING = new Set(['assigned', 'in_progress', 'awaiting_approval', 'effect_pending']);
 const UNRESOLVED = new Set(['pending', 'in_flight', 'unknown']);
 class HQError extends Error { constructor(status, code, extra = {}) { super(code); this.status = status; this.code = code; this.extra = extra; } }
@@ -121,7 +163,7 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
     grants: grants.map((g) => ({ grant_id: randomUUID(), status: 'active', task_ids: [], ...g })),
     kill: new Set(), holds: [], bindings: new Map(), budgetDeny: new Set(), effects: new Map(), approvals: new Map(), requests: [], refused: [],
     toolEvents: [], brokerEvents: [], down: 0, toolEventMinute: new Map(),
-    egressGrants: [], egressRequests: [], fingerprints: new Map(), overrides: new Map(), modelEvents: new Map(), usageTotals: new Map(),
+    egressGrants: [], egressRequests: [], fingerprints: [], overrides: [], modelEvents: new Map(), usageTotals: new Map(),
   };
   const seen = new Set();
   const canRead = (agent, tenant) => agent === 'owner' || Boolean(st.access.get(agent)?.has(tenant));
@@ -172,6 +214,15 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
     if (s.bound && e.task_id !== s.task) throw new HQError(409, 'effect_not_bound');
     return leaseCheck(e);
   };
+  const fpBlocking = (tenant, kind, fp, excludeEffect) => st.fingerprints.find((f) => f.tenant_id === tenant && f.kind === kind && f.fingerprint === fp && (excludeEffect === undefined || f.effect_id !== excludeEffect)
+    && (f.source === 'effect' ? ['pending', 'in_flight', 'confirmed', 'unknown'].includes([...st.effects.values()].find((e) => e.effect_id === f.effect_id)?.state ?? f.state) : ['reserved', 'confirmed', 'unknown'].includes(f.state)));
+  const fpCompute = (b, tenant) => { try { return cpBusinessCompute(b); } catch (e) { if (e instanceof FpInvalid) throw new HQError(422, 'business_fingerprint_invalid', { reason: e.reason }); throw e; } };
+  function fpGuard(tenant, kind, fp, digest, task, excludeEffect) {
+    const block = fpBlocking(tenant, kind, fp, excludeEffect); if (!block) return null;
+    const ov = st.overrides.find((o) => !o.used && o.tenant_id === tenant && o.kind === kind && o.fingerprint === fp && o.payload_digest === digest && (!o.task_id || o.task_id === task) && o.expires_at > nowS());
+    if (ov) { ov.used = true; return ov.override_id; }
+    throw new HQError(409, 'duplicate_business_operation', { kind, fingerprint: fp, blocking_fingerprint_id: block.fingerprint_id, blocking_state: block.source === 'effect' ? ([...st.effects.values()].find((e) => e.effect_id === block.effect_id)?.state ?? block.state) : block.state, blocking_source: block.source, blocking_task_id: block.task_id ?? undefined });
+  }
   const executor = (p) => { if (p.agent === 'miyar' || p.agent === 'haseen') throw new HQError(403, 'oversight_has_no_execution_powers'); };
   const brokerOnly = (p) => { if (!p.broker) throw new HQError(403, 'effect_outcome_broker_only'); };
   const open = (e) => e.state === 'pending' || e.state === 'in_flight';
@@ -210,10 +261,14 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
       const blocking = [...st.effects.values()].map(leaseCheck).find((e) => e.tenant_id === s.tenant && e.task_id === s.task && e.action_class === cls && UNRESOLVED.has(e.state));
       if (blocking) throw new HQError(409, 'effect_unresolved', { blocking_effect_id: blocking.effect_id, blocking_state: blocking.state, action_class: cls });
       const reasons = preflightReasons(p.agent, s.tenant, s.task); if (reasons.length) throw new HQError(423, 'effect_paused', { reasons });
+      let fpNew = null;
+      if (b.business) { const [kind, fp] = fpCompute(b.business, s.tenant); const ov = fpGuard(s.tenant, kind, fp, b.payload_digest, s.task); fpNew = { kind, fp, ov }; }
       const e = { tenant_id: s.tenant, effect_id: randomUUID(), idempotency_key: key, agent_id: p.agent, task_id: s.task, step: b.step, action_class: cls, payload_digest: b.payload_digest, approval_request_id: b.approval_request_id ?? null,
         state: 'pending', attempt: 1, effect_ref: null, last_error: null, reconcile_result: null, reconciled_by: null, reconciled_at: null, lease_until: nowS() + (b.lease_seconds ?? leaseSeconds), created_at: nowS(), updated_at: nowS(), reserved_by: p.broker ? 'broker' : 'agent:' + p.agent };
       if (b.approval_request_id) H['POST /approvals/consume'](p, { session_key: b.session_key, tenant_id: s.tenant, task_id: s.task, request_id: b.approval_request_id, action: b.action ?? b.step, payload_digest: b.payload_digest });
-      st.effects.set(k, e); return { execute: true, effect: pub(e) };
+      st.effects.set(k, e);
+      if (fpNew) st.fingerprints.push({ fingerprint_id: randomUUID(), tenant_id: s.tenant, kind: fpNew.kind, fingerprint: fpNew.fp, action_class: cls, source: 'effect', effect_id: e.effect_id, task_id: s.task, agent_id: p.agent, payload_digest: b.payload_digest, state: 'pending', override_id: fpNew.ov });
+      return { execute: true, effect: pub(e) };
     },
     'POST /effects/get': (p, b) => pub(effectOf(p, b, scope(p, b))),
     'POST /effects/in_flight': (p, b) => {
@@ -288,19 +343,27 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
       const r = { request_id: randomUUID(), agent_id: b.agent_id, tenant_id: s.tenant, task_id: s.task, domain: b.domain, reason: b.reason, ttl_hours: b.ttl_hours ?? 24, status: 'pending' };
       st.egressRequests.push(r); return { request_id: r.request_id, status: 'pending', domain: r.domain };
     },
-    'POST /fingerprints/check': (p, b) => {
-      executor(p); const s = scope(p, b);
-      const k = s.tenant + '|' + b.fingerprint; const cur = st.fingerprints.get(k);
-      const live = cur && (!cur.expires_at || Date.parse(cur.expires_at) > nowS() * 1000);
-      const mine = live && cur.agent_id === p.agent && (cur.task_id ?? null) === (s.task ?? null);
-      if (!live || mine) { const row = { fingerprint_id: cur?.fingerprint_id ?? randomUUID(), agent_id: p.agent, task_id: s.task ?? null, ref: b.ref ?? null, action: b.action, at: new Date(nowS() * 1000).toISOString(), expires_at: b.expires_at ?? null }; st.fingerprints.set(k, row); return { duplicate: false, claimed: true, fingerprint_id: row.fingerprint_id }; }
-      if (b.override_token) {
-        const o = st.overrides.get(b.override_token);
-        if (!o || o.tenant_id !== s.tenant || o.fingerprint !== b.fingerprint) throw new HQError(409, 'override_not_found');
-        if (o.used) throw new HQError(409, 'override_already_used');
-        o.used = true; return { duplicate: true, overridden: true, fingerprint_id: cur.fingerprint_id };
-      }
-      throw new HQError(409, 'duplicate_business_effect', { first_task_id: cur.task_id ?? 'none', first_agent_id: cur.agent_id, first_ref: cur.ref ?? 'none', first_at: cur.at, fingerprint_id: cur.fingerprint_id });
+    'POST /business/fingerprints/check': (p, b) => {
+      const s = scope(p, b); const [kind, fp] = fpCompute(b.business, s.tenant); const block = fpBlocking(s.tenant, kind, fp);
+      const state = block?.source === 'effect' ? ([...st.effects.values()].find((e) => e.effect_id === block.effect_id)?.state ?? block.state) : block?.state;
+      return { kind, fingerprint: fp, duplicate: Boolean(block), ...(block ? { blocking_state: state, blocking_source: block.source, blocking_fingerprint_id: block.fingerprint_id } : {}) };
+    },
+    'POST /business/fingerprints/reserve': (p, b) => {
+      brokerOnly(p); const s = scope(p, b); const [kind, fp] = fpCompute(b.business, s.tenant);
+      const ex = st.fingerprints.find((f) => f.tenant_id === s.tenant && f.proposal_ref === b.proposal_ref);
+      if (ex) { if (ex.kind !== kind || ex.fingerprint !== fp || ex.payload_digest !== b.payload_digest || ex.action_class !== b.action) throw new HQError(409, 'proposal_ref_reused_with_different_operation'); return { reserved: false, replay: true, fingerprint: ex }; }
+      const ov = fpGuard(s.tenant, kind, fp, b.payload_digest, null);
+      const row = { fingerprint_id: randomUUID(), tenant_id: s.tenant, kind, fingerprint: fp, action_class: b.action, source: 'legacy', agent_id: p.agent, proposal_ref: b.proposal_ref, payload_digest: b.payload_digest, state: 'reserved', override_id: ov, task_id: null };
+      st.fingerprints.push(row); return { reserved: true, replay: false, fingerprint: row };
+    },
+    'POST /business/fingerprints/resolve': (p, b) => {
+      brokerOnly(p); const s = scope(p, b);
+      const row = st.fingerprints.find((f) => f.tenant_id === s.tenant && f.fingerprint_id === b.fingerprint_id && f.source === 'legacy'); if (!row) throw new HQError(404, 'fingerprint_not_found');
+      const state = { confirmed: 'confirmed', failed: 'released', unknown: 'unknown' }[b.outcome];
+      if (state === 'confirmed' && !b.effect_ref) throw new HQError(422, 'effect_ref_required');
+      if (row.state === 'unknown') throw new HQError(409, 'fingerprint_requires_owner_reconcile');
+      if (row.state !== 'reserved') throw new HQError(409, 'illegal_fingerprint_transition', { state: row.state });
+      row.state = state; if (state === 'confirmed') row.effect_ref = b.effect_ref; return row;
     },
     'POST /usage/model-events': (p, b) => {
       if (p.broker) throw new HQError(403, 'broker_route_forbidden');
@@ -360,7 +423,8 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
       budgetAllow: (agent) => st.budgetDeny.delete(agent),
       grantEgress: ({ agent_id, domain, tenant_id = null, task_id = null, ttl = 3600 }) => { const g = { grant_id: randomUUID(), agent_id, domain, tenant_id, task_id: task_id?.toLowerCase() ?? null, valid_until: nowS() + ttl, active: true }; st.egressGrants.push(g); return g; },
       revokeEgress: (grant_id) => { for (const g of st.egressGrants) if (!grant_id || g.grant_id === grant_id) g.active = false; },
-      issueOverride: (tenant_id, fingerprint) => { const token = 'ovr_' + randomUUID().replace(/-/g, ''); st.overrides.set(token, { tenant_id, fingerprint, used: false }); return token; },
+      /** POST /business/overrides (owner): single use, bound to (tenant, kind, fingerprint, payload_digest[, task]) */
+      override: ({ tenant_id, kind, fingerprint, payload_digest, task_id = null, ttl = 3600 }) => { const o = { override_id: randomUUID(), tenant_id, kind, fingerprint, payload_digest, task_id, used: false, expires_at: nowS() + ttl }; st.overrides.push(o); return o; },
       readiness: (agent, r) => st.agents.set(agent, r),
       expireLeases: () => { for (const e of st.effects.values()) if (open(e)) e.lease_until = nowS() - 1; },
     },

@@ -2,101 +2,64 @@
 //
 // The broker already refuses an identical request (request hash), detects duplicates that are ALREADY in Daftra (remote scan in
 // daftra-proposal.mjs) and serialises executions of one (tenant, task, type) (hq-execution.mjs). What it could not see: the SAME
-// business effect proposed twice before either reaches Daftra — two tasks, two agents (mizan and main), or a task retried with a
-// slightly different payload (other notes, other draft flag, another idempotency key). A BUSINESS FINGERPRINT identifies the effect
-// by what it means to the business (counterparty, document date, amounts, lines), not by its bytes, and the control plane keeps the
-// one register across tasks and agents of a tenant.
+// business operation proposed twice before either reaches Daftra — two tasks, two agents (mizan and main's legacy skill), or a task
+// retried with a slightly different payload (other notes, other draft flag, another idempotency key).
 //
-// Spec `basht-bfp-v1` (computed here from the AUTHENTICATED proposal the broker built — never from model text):
-//   fingerprint = sha256hex("basht-bfp-v1\n" + tenant_id + "\n" + action_class + "\n" + canonical(key))
-//   action_class = "daftra." + proposal type (the same class as the effects ledger, hq-execution.mjs)
-//   canonical(v) = JSON with sorted keys, no whitespace, strings NFKC + trimmed + inner whitespace collapsed + lower-cased,
-//                  decimals as canonical decimal strings ("100.50" -> "100.5", "7.000" -> "7"), absent values as null
-//   key by type (only the fields that make two documents "the same business event"; notes, draft/offline flags, unique_id,
-//   transaction ids, treasury and payment-method labels are deliberately NOT part of it):
-//     sales_invoice | estimate   { party:"client:<id>", date, currency, lines:[[item, product_id, qty, unit_price, discount]] sorted }
-//     purchase_invoice           { party:"supplier:<id>", date, currency, lines:[...] sorted }
-//     expense                    { date, amount, category, supplier, vendor }
-//     invoice_payment            { invoice:<id>, date, amount }
-//     client_payment             { party:"client:<id>", date, amount }
-//     client_create | supplier_create   { email } if present, else { business_name, first_name, last_name, phone }
-//     product_create             { barcode } if present, else { product_code } if present, else { name }
-//     category_create            { name, parent }
-//     *_update                   no fingerprint (an update targets one record; the stale-edit check covers it)
-//   A document without a date uses "created:<UTC day of the proposal>" (Daftra would date it that day).
-// Vectors are pinned in broker/hq/test/hq-p2-integration.test.mjs. If the control plane documents another canonicalisation, this file
-// is the single place to change (the CP stores and compares the hex value only).
-import { createHash } from 'node:crypto';
+// Contract (control plane P2 Track C, services/api/app/hq/business.py, HQ track 0005): the CONTROL PLANE computes the fingerprint
+// from a BUSINESS DESCRIPTION the broker sends; the broker never sends a fingerprint. This module builds that description from the
+// AUTHENTICATED proposal the broker itself built (never from model text):
+//   kind invoice | estimate   { kind, counterparty: {id: "client:<id>" | "supplier:<id>"}, date, currency, total, lines: [{item_id |
+//                               description, quantity, unit_price, discount}] }        (purchase invoices are kind invoice, supplier party)
+//   kind payment              { kind, target: {id: "invoice:<id>" | "client:<id>"}, target_type, amount, date }
+//   kind generic              { kind, payload: { type: "<proposal type>", ...business fields } } — expenses and party / catalog
+//                               creates (the CP drops id / notes / *_id keys from generic payloads, so the payload uses plain names)
+//   *_update                  no description (an update targets one record; the stale-edit check covers it)
+// Where it is used (hq-broker-router.mjs / hq-execution.mjs):
+//   propose time   POST /business/fingerprints/check (dry run) for attested AND legacy proposals: a live duplicate refuses the
+//                  proposal early (DUPLICATE_BUSINESS_OPERATION) unless the request names an owner override (x-basht-hq-override);
+//   execute time   attested + bound: the description rides on POST /effects/reserve (the CP refuses 409 duplicate_business_operation
+//                  and consumes a matching single-use owner override in the same transaction); legacy (main's console approvals):
+//                  POST /business/fingerprints/reserve before the send, /business/fingerprints/resolve after it.
+export const DAFTRA_KIND = Object.freeze({ sales_invoice: 'invoice', estimate: 'estimate', purchase_invoice: 'invoice', invoice_payment: 'payment', client_payment: 'payment',
+  expense: 'generic', client_create: 'generic', supplier_create: 'generic', product_create: 'generic', category_create: 'generic' });
+export const actionClassOf = (type) => 'daftra.' + String(type).replace(/[^a-z0-9_]/g, '_');
+const id = (v) => (v === undefined || v === null || v === '' ? undefined : String(v).trim());
+const txt = (v) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+const dayOf = (date, createdAt) => txt(date) ?? String(createdAt ?? '').slice(0, 10);
+const clean = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+const lines = (rows) => (Array.isArray(rows) ? rows : []).map((l) => clean({
+  ...(id(l.product_id) ? { item_id: id(l.product_id) } : { description: txt(l.item ?? l.description) ?? '' }),
+  quantity: l.quantity ?? 1, unit_price: l.unit_price ?? 0, discount: l.discount ?? 0,
+}));
 
-export const FINGERPRINT_SPEC = 'basht-bfp-v1';
-const sha = (s) => createHash('sha256').update(s, 'utf8').digest('hex');
-
-export const normText = (v) => (v === undefined || v === null || v === '' ? null : String(v).normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase());
-/** Canonical decimal string, or null. "100.50" -> "100.5"; "007" -> "7"; "-0.0" -> "0". Non-numeric text is kept as text. */
-export function normDecimal(v) {
-  if (v === undefined || v === null || v === '') return null;
-  const s = String(v).trim();
-  const m = /^([+-]?)(\d*)(?:\.(\d*))?$/.exec(s);
-  if (!m || (m[2] === '' && (m[3] ?? '') === '')) return normText(s);
-  const int = m[2].replace(/^0+(?=\d)/, '') || '0';
-  const frac = (m[3] ?? '').replace(/0+$/, '');
-  const out = frac ? `${int}.${frac}` : int;
-  return out === '0' ? '0' : (m[1] === '-' ? '-' : '') + out;
-}
-const normId = (v) => (v === undefined || v === null || v === '' ? null : String(v).trim());
-
-function canonical(v) {
-  if (v === null || v === undefined) return 'null';
-  if (Array.isArray(v)) return '[' + v.map(canonical).join(',') + ']';
-  if (typeof v === 'object') return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}';
-  if (typeof v === 'number') { if (!Number.isSafeInteger(v)) throw new Error('fingerprint keys carry integers or decimal strings only'); return String(v); }
-  return JSON.stringify(String(v));
-}
-
-const lines = (rows) => (Array.isArray(rows) ? rows : []).map((l) => [normText(l.item ?? l.description), normId(l.product_id), normDecimal(l.quantity), normDecimal(l.unit_price), normDecimal(l.discount)])
-  .sort((a, b) => (canonical(a) < canonical(b) ? -1 : canonical(a) > canonical(b) ? 1 : 0));
-const dayOf = (date, createdAt) => normText(date) ?? ('created:' + String(createdAt ?? '').slice(0, 10));
-
-/** The business key of a proposal, or null when the type has no fingerprint. `proposal` = { type, request: { body }, created_at }. */
-export function businessKey(proposal) {
+/** The control plane's business description of a proposal, or null when the type has none. `proposal` = the stored proposal. */
+export function businessOf(proposal) {
   const { type } = proposal ?? {}; const body = proposal?.request?.body ?? {}; const at = proposal?.created_at;
+  const total = proposal?.totals?.total;
   switch (type) {
     case 'sales_invoice': case 'estimate': {
       const inv = body.Invoice ?? {};
-      return { party: 'client:' + normId(inv.client_id), date: dayOf(inv.date, at), currency: normText(inv.currency_code), lines: lines(body.InvoiceItem) };
+      return clean({ kind: DAFTRA_KIND[type], counterparty: { id: 'client:' + id(inv.client_id) }, date: dayOf(inv.date, at), currency: txt(inv.currency_code), total: total ?? '0', lines: lines(body.InvoiceItem) });
     }
     case 'purchase_invoice': {
       const po = body.PurchaseOrder ?? {};
-      return { party: 'supplier:' + normId(po.supplier_id), date: dayOf(po.date, at), currency: normText(po.currency_code), lines: lines(body.PurchaseOrderItem) };
+      return clean({ kind: 'invoice', counterparty: { id: 'supplier:' + id(po.supplier_id) }, date: dayOf(po.date, at), currency: txt(po.currency_code), total: total ?? '0', lines: lines(body.PurchaseOrderItem) });
     }
+    case 'invoice_payment': { const p = body.InvoicePayment ?? {}; return { kind: 'payment', target: { id: 'invoice:' + id(p.invoice_id) }, target_type: 'invoice', amount: p.amount, date: dayOf(p.date, at) }; }
+    case 'client_payment': { const p = body.ClientPayment ?? {}; return { kind: 'payment', target: { id: 'client:' + id(p.client_id) }, target_type: 'client', amount: p.amount, date: dayOf(p.date, at) }; }
     case 'expense': {
       const e = body.Expense ?? {};
-      return { date: dayOf(e.date, at), amount: normDecimal(e.amount), category: normId(e.expense_category_id), supplier: normId(e.supplier_id), vendor: normText(e.vendor) };
+      return { kind: 'generic', payload: clean({ type, date: dayOf(e.date, at), amount: e.amount, category: id(e.expense_category_id), supplier: id(e.supplier_id), vendor: txt(e.vendor) }) };
     }
-    case 'invoice_payment': { const p = body.InvoicePayment ?? {}; return { invoice: normId(p.invoice_id), date: dayOf(p.date, at), amount: normDecimal(p.amount) }; }
-    case 'client_payment': { const p = body.ClientPayment ?? {}; return { party: 'client:' + normId(p.client_id), date: dayOf(p.date, at), amount: normDecimal(p.amount) }; }
     case 'client_create': case 'supplier_create': {
       const c = body.Client ?? body.Supplier ?? {};
-      return normText(c.email) ? { email: normText(c.email) } : { business_name: normText(c.business_name), first_name: normText(c.first_name), last_name: normText(c.last_name), phone: normText(c.phone1) };
+      return { kind: 'generic', payload: txt(c.email) ? { type, email: txt(c.email) } : clean({ type, business_name: txt(c.business_name), first_name: txt(c.first_name), last_name: txt(c.last_name), phone: txt(c.phone1) }) };
     }
     case 'product_create': {
       const p = body.Product ?? {};
-      if (normText(p.barcode)) return { barcode: normText(p.barcode) };
-      if (normText(p.product_code)) return { product_code: normText(p.product_code) };
-      return { name: normText(p.name) };
+      return { kind: 'generic', payload: txt(p.barcode) ? { type, barcode: txt(p.barcode) } : txt(p.product_code) ? { type, product_code: txt(p.product_code) } : { type, name: txt(p.name) ?? '' } };
     }
-    case 'category_create': { const c = body.Category ?? {}; return { name: normText(c.name), parent: normId(c.parent_id) ?? '0' }; }
+    case 'category_create': { const c = body.Category ?? {}; return { kind: 'generic', payload: { type, name: txt(c.name) ?? '', parent: id(c.parent_id) ?? '0' } }; }
     default: return null;
   }
 }
-
-export const actionClassOf = (type) => 'daftra.' + String(type).replace(/[^a-z0-9_]/g, '_');
-
-/** { fingerprint, action, spec } or null (no fingerprint for this type). */
-export function fingerprintOf(proposal, tenantId) {
-  const key = businessKey(proposal);
-  if (!key) return null;
-  const action = actionClassOf(proposal.type);
-  return { fingerprint: sha(FINGERPRINT_SPEC + '\n' + String(tenantId ?? '') + '\n' + action + '\n' + canonical(key)), action, spec: FINGERPRINT_SPEC };
-}
-export const _internals = { canonical, lines };

@@ -31,11 +31,12 @@ export const OVERSIGHT_AGENTS = Object.freeze(['miyar', 'haseen']);
 // §7.3: the only routes the BROKER principal may call
 export const BROKER_ROUTES = Object.freeze(['/sessions/binding', '/preflight', '/effects/reserve', '/effects/in_flight', '/effects/confirm', '/effects/unknown',
   '/effects/fail', '/effects/retry', '/effects/get', '/approvals/consume', '/usage', '/broker/events',
-  // P2 (engine track I): temporary egress domain grants and the cross-task business-fingerprint register
-  '/egress/grants/check', '/fingerprints/check']);
-// P2 routes the engine calls (CP track: business fingerprints, usage ingestion, egress domain grants). Bodies are documented at each
-// client method below; the CP's docs/hq/HQ-CONTROL-PLANE-COORDINATION.md is the source of truth once it lists them.
-export const P2_ROUTES = Object.freeze(['/egress/grants/check', '/egress/request', '/fingerprints/check', '/usage/model-events']);
+  // P2 (CP Track C auth.py BROKER_ROUTES: hq_business_check / _legacy_reserve / _legacy_resolve, hq_egress_check)
+  '/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve', '/egress/grants/check']);
+// P2 routes the engine calls (CP Track C: business fingerprints, usage ingestion, egress domain grants). Business routes follow the CP's
+// router.py (P2-C, uncommitted at the time of writing); egress / usage / budget-precheck bodies are the engine's proposal until the CP
+// coordination doc lists them (docs/hq/HQ-CONTROL-PLANE-COORDINATION.md §5.1 step 7).
+export const P2_ROUTES = Object.freeze(['/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve', '/egress/grants/check', '/egress/request', '/usage/model-events']);
 export const BROKER_ONLY_ROUTES = Object.freeze(['/effects/in_flight', '/effects/confirm', '/effects/fail', '/effects/retry', '/broker/events']);
 const AGENT_RE = /^[a-z][a-z0-9_-]{1,31}$/;
 const SESSION_RE = /^[A-Za-z0-9:_.-]{1,200}$/;
@@ -106,7 +107,7 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     let json = null; try { json = text ? JSON.parse(text) : {}; } catch { throw new ControlPlaneError('control-plane reply is not JSON', { status: res.status, code: 'CP_BAD_REPLY' }); }
     if (res.status < 200 || res.status >= 300) {
       const d = json?.detail && typeof json.detail === 'object' ? json.detail : {};
-      const extra = {}; for (const k of ['blocking_effect_id', 'blocking_state', 'action_class', 'state', 'first_task_id', 'first_agent_id', 'first_ref', 'first_at', 'fingerprint_id']) if (typeof d[k] === 'string') extra[k] = d[k];
+      const extra = {}; for (const k of ['blocking_effect_id', 'blocking_state', 'action_class', 'state', 'kind', 'fingerprint', 'blocking_fingerprint_id', 'blocking_source', 'blocking_task_id', 'reason']) if (typeof d[k] === 'string') extra[k] = d[k];
       throw new ControlPlaneError('control plane refused (' + res.status + ')', { status: res.status, code: typeof d.code === 'string' ? d.code : 'CP_HTTP_' + res.status, reasons: Array.isArray(d.reasons) ? d.reasons.filter((r) => typeof r === 'string') : undefined, extra: Object.keys(extra).length ? extra : undefined });
     }
     return json;
@@ -154,11 +155,17 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     // an agent asks the owner for a domain (gateway principal; the CP creates a pending owner decision, never a grant)
     //   {session_key?, agent_id, domain, reason, ttl_hours?, tenant_id?} -> { request_id, status: "pending", domain }
     requestEgress: (agent, { domain, reason, ttl_hours, tenant_id, session_key }, o) => request('POST', '/egress/request', withSession(defined({ agent_id: agent, domain, reason, ttl_hours, tenant_id }), session_key), as(agent, o)),
-    // cross-task business fingerprint register (BROKER): check AND claim in one call
-    //   {session_key?, tenant_id?, task_id?, action, fingerprint, spec, ref?, expires_at?, override_token?}
-    //   -> { duplicate: false, claimed: true, fingerprint_id } | { duplicate: true, overridden: true, ... } | 409 duplicate_business_effect {first_*}
-    checkFingerprint: (agent, { tenant_id, task_id, action, fingerprint, spec, ref, expires_at, override_token, session_key }, o) =>
-      request('POST', '/fingerprints/check', withSession(defined({ tenant_id, task_id, action, fingerprint, spec, ref, expires_at, override_token }), session_key), as(agent, o)),
+    // cross-task business fingerprints (CP computes the fingerprint from `business`; app/hq/business.py)
+    //   check   (dry run)  {session_key?, tenant_id?, business} -> { kind, fingerprint, duplicate, blocking_state?, blocking_source?, ... }
+    //   reserve (BROKER, legacy proposals) {session_key?, tenant_id?, business, proposal_ref, action, payload_digest}
+    //           -> { reserved, replay, fingerprint: { fingerprint_id, ... } } | 409 duplicate_business_operation {kind, fingerprint, blocking_*}
+    //   resolve (BROKER) {session_key?, tenant_id?, fingerprint_id, outcome: confirmed|failed|unknown, effect_ref?} -> fingerprint row
+    //   (attested, bound effects carry `business` on /effects/reserve instead)
+    businessCheck: (agent, { tenant_id, business, session_key }, o) => request('POST', '/business/fingerprints/check', withSession(defined({ tenant_id, business }), session_key), as(agent, o)),
+    businessReserve: (agent, { tenant_id, business, proposal_ref, action, payload_digest, session_key }, o) =>
+      request('POST', '/business/fingerprints/reserve', withSession(defined({ tenant_id, business, proposal_ref, action, payload_digest }), session_key), as(agent, o)),
+    businessResolve: (agent, { tenant_id, fingerprint_id, outcome, effect_ref, session_key }, o) =>
+      request('POST', '/business/fingerprints/resolve', withSession(defined({ tenant_id, fingerprint_id, outcome, effect_ref }), session_key), as(agent, o)),
     // provider-reported model usage (gateway principal; advisory for budgets the CP prices; idempotent on event_id)
     //   {session_key?, agent_id, event_id, run_id?, provider, model, tokens_in, tokens_out, tokens_cached?, tokens_cache_write?, at, tenant_id?}
     recordModelUsage: (agent, body, o) => request('POST', '/usage/model-events', withSession(defined({ agent_id: agent, ...body, session_key: undefined }), body?.session_key), as(agent, o)),
