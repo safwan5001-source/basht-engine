@@ -462,7 +462,10 @@ that throws or answers garbage closes everything (`verify_failed`). The gate sta
 once** when the gateway exits (`gateway_exit`) or the wrapper restarts it (`gateway_restart`); a pass that started before that can
 never reopen it. Passes: at every gateway start the wrapper does (boot, restart, auto-restart), then every 5 minutes while open
 (`BASHT_THREADS_VERIFY_EVERY_MS`), every minute while closed. Each pass costs one `config.get`, two `plugins.inspect` calls and two
-CLI runtime inspections (about 5 s of CPU each). State changes are logged: `[threads-protection] threads protection verified (…)`,
+CLI runtime inspections (about 5 s of CPU each). **Bounded (Codex P2 on `7cd9e08`):** every pass has a 120 s deadline (`verify_timeout`: closed, and the next pass can run); the
+`gateway call` reads are killed at 30 s and each runtime inspection at 60 s (`SIGKILL`, a failed read); and an open state whose last
+pass is older than the interval + 150 s reads as closed (`/status` `state:"stale"`, reason `verification_stale`), so a hung pass or a
+timer that never fires can never keep the threads open. State changes are logged: `[threads-protection] threads protection verified (…)`,
 `… DRIFT (…): <check>:<reason>; thread routes closed, legacy unaffected` (warn), `… not verified (…)` (warn).
 
 **Closed:** every `/threads/*` answers `404 {"ok":false,"error":"threads_unavailable","reason":"<check>:<reason>"}` (the API's own

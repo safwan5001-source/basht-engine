@@ -264,7 +264,50 @@ test("item 3 detection: a plugin file or the allowlist edited after the wrapper 
   // the server's gate (no `expected`) takes the hashes once at creation: expectedProtection is not re-read per pass
   const src = nfs.readFileSync(new URL("./threads-protection.js", import.meta.url), "utf8");
   assert.match(src, /const exp = enabled \? \(expected \?\? expectedProtection\(\)\) : null;/);
-  assert.match(src, /result = await verify\(\{ env, gatewayCall, runCli, expected: exp \}\);/);
+  assert.match(src, /verify\(\{ env, gatewayCall, runCli, expected: exp \}\)/);
   assert.match(EXP.sha.guard, /^[0-9a-f]{64}$/);
   nfs.rmSync(d, { recursive: true, force: true });
+});
+
+test("Codex P2: a pass that hangs closes the gate at its deadline (verify_timeout) and a later pass can run and reopen it", async () => {
+  const w = world();
+  const d = deps(w);
+  let hang = false;
+  const hung = { ...d, gatewayCall: async (m, p) => { if (hang) return new Promise(() => {}); return d.gatewayCall(m, p); } };
+  const deadlines = [];
+  const g = createThreadsProtection({ enabled: true, ...hung, setTimer: () => null, clearTimer: () => {}, passTimeoutMs: 1000,
+    deadlineTimer: (fn, ms) => { const t = { fn, ms }; deadlines.push(t); return t; }, clearDeadline: (t) => { t.cleared = true; } });
+  await g.kick("boot");
+  assert.equal(g.isOpen(), true);
+  assert.equal(deadlines.at(-1).cleared, true, "a pass that answered clears its deadline");
+  hang = true;
+  const p = g.kick("periodic");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(deadlines.at(-1).ms, 1000);
+  deadlines.at(-1).fn(); // the deadline fires while every read is still hanging
+  await p;
+  assert.equal(g.isOpen(), false);
+  assert.ok(g.status().checks.every((c) => !c.ok && c.reason === "verify_timeout"));
+  assert.match(g.reason(), /:verify_timeout$/);
+  hang = false;
+  await g.kick("periodic"); // not stuck behind the hung pass
+  assert.equal(g.isOpen(), true);
+});
+
+test("Codex P2: an open state without a fresh pass reads as closed (verification_stale), in isOpen, reason and /status", async () => {
+  const w = world();
+  let t = 1_000_000;
+  const g = createThreadsProtection({ enabled: true, ...deps(w), now: () => t, everyMs: 300_000, passTimeoutMs: 120_000,
+    setTimer: () => null, clearTimer: () => {} });
+  await g.kick();
+  assert.equal(g.isOpen(), true);
+  t += 300_000 + 120_000 + 30_000; // exactly the limit: still fresh
+  assert.equal(g.isOpen(), true);
+  t += 1;
+  assert.equal(g.isOpen(), false);
+  assert.equal(g.reason(), "verification_stale");
+  const s = g.status();
+  assert.equal(s.state, "stale"); assert.equal(s.verified, false); assert.equal(s.reason, "verification_stale");
+  await g.kick("periodic");
+  assert.equal(g.isOpen(), true); assert.equal(g.status().state, "verified");
 });

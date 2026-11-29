@@ -762,7 +762,12 @@ const threadsGate = BASHT_THREADS_ON && String(process.env.BASHT_APP_TOKEN ?? ""
   enabled: true, env: process.env, log,
   everyMs: verifyEveryFromEnv(process.env), retryMs: Math.min(verifyEveryFromEnv(process.env), RETRY_CLOSED_MS),
   gatewayCall: (method, params) => (PROTECTION_RPC.includes(method) ? appBridgeCliCall(method, params) : Promise.reject(new Error(`gateway call ${method} is not allowed`))),
-  runCli: (args) => runCmd(OPENCLAW_NODE, clawArgs(args)),
+  // Bounded: a runtime inspection that hangs is killed after 60 s and counts as a failed read (the pass itself has a 120 s deadline).
+  runCli: async (args) => {
+    const r = await runCmd(OPENCLAW_NODE, clawArgs(args), { timeout: 60_000, killSignal: "SIGKILL" });
+    if (r.signal) throw new Error(`openclaw ${args[0]} ${args[1]} killed (${r.signal})`);
+    return r;
+  },
 }) : null;
 const pendingWriteLink = BASHT_THREADS_ON ? createGatewayWriteLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log }) : null;
 let gatewayWriteLink = null;
@@ -1237,7 +1242,7 @@ function runCmd(cmd, args, opts = {}) {
       resolve({ code: 127, output: out });
     });
 
-    proc.on("close", (code) => resolve({ code: code ?? 0, output: out }));
+    proc.on("close", (code, signal) => resolve({ code: code ?? 0, output: out, signal: signal ?? null }));
   });
 }
 

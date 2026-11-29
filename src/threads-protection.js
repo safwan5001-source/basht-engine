@@ -13,7 +13,8 @@
 // Anything else (a check fails, a read fails, the verifier throws, the gateway is restarting, nothing verified yet) = CLOSED. A closed
 // gate never touches the legacy conversation, the other routes or the gateway: /status keeps answering, legacy /send keeps working.
 //
-// Re-verified every 5 minutes while open (every minute while closed, so a recovery shows quickly), at once after every gateway
+// Every pass has a deadline (PASS_TIMEOUT_MS: a hung read = "verify_timeout", closed), and an open state older than one interval
+// plus that deadline reads as closed ("verification_stale"). Re-verified every 5 minutes while open (every minute while closed, so a recovery shows quickly), at once after every gateway
 // (re)start the wrapper does, and closed immediately when the gateway exits. A change of state is logged (drift = warn).
 // /status carries `threadsProtection` (state, checks with ok + reason code, time): ids and reason codes only, never a config value,
 // a path, a token or an error text.
@@ -29,6 +30,8 @@ export const THREAD_TOOLS_ID = "basht-thread-tools";
 export const CHECK_IDS = Object.freeze(["admin_tools_mode", "tools_deny", "resume_guard", "thread_tools"]);
 export const VERIFY_EVERY_MS = 5 * 60_000;
 export const RETRY_CLOSED_MS = 60_000;
+/** A pass that has not answered by then counts as failed ("verify_timeout"); its CLI children have their own, shorter kill timeouts. */
+export const PASS_TIMEOUT_MS = 120_000;
 /** BASHT_THREADS_VERIFY_EVERY_MS: the open-gate interval, an integer clamped to [30 s, 1 h]; anything else = 5 min. Retry = min(it, 1 min). */
 export function verifyEveryFromEnv(env = process.env) {
   const v = Number(env?.BASHT_THREADS_VERIFY_EVERY_MS);
@@ -145,7 +148,8 @@ export async function verifyProtection({ env, gatewayCall, runCli, expected = ex
  * The gate starts CLOSED ("pending") and opens only after a pass where every check is ok.
  */
 export function createThreadsProtection({ enabled, env = process.env, gatewayCall, runCli, log, now = Date.now, expected,
-  verify = verifyProtection, everyMs = VERIFY_EVERY_MS, retryMs = RETRY_CLOSED_MS, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  verify = verifyProtection, everyMs = VERIFY_EVERY_MS, retryMs = RETRY_CLOSED_MS, setTimer = setTimeout, clearTimer = clearTimeout,
+  passTimeoutMs = PASS_TIMEOUT_MS, deadlineTimer = setTimeout, clearDeadline = clearTimeout }) {
   let state = enabled ? "pending" : "off";
   let reason = enabled ? "not_verified_yet" : "threads_off";
   let checks = [];
@@ -157,6 +161,10 @@ export function createThreadsProtection({ enabled, env = process.env, gatewayCal
   let started = false;
   let generation = 0; // bumped by invalidate(): a pass that started before it can never open the gate
   const exp = enabled ? (expected ?? expectedProtection()) : null; // ONCE, at wrapper start: the boot-time file hashes
+  // An open gate is only as good as its last pass: without a fresh one (a hung pass, a timer that never fired) it reads as closed.
+  const maxAgeMs = everyMs + passTimeoutMs + 30_000;
+  const fresh = () => checkedAt !== null && now() - checkedAt <= maxAgeMs;
+  const open = () => enabled && state === "verified" && fresh();
 
   const schedule = (ms) => {
     if (!started) return;
@@ -177,11 +185,20 @@ export function createThreadsProtection({ enabled, env = process.env, gatewayCal
   async function pass(cause) {
     const gen = generation;
     let result;
+    let deadline = null;
     try {
-      result = await verify({ env, gatewayCall, runCli, expected: exp });
+      const timedOut = new Promise((_, reject) => {
+        deadline = deadlineTimer(() => reject(Object.assign(new Error("verify timeout"), { timeout: true })), passTimeoutMs);
+        deadline?.unref?.();
+      });
+      timedOut.catch(() => {});
+      result = await Promise.race([Promise.resolve().then(() => verify({ env, gatewayCall, runCli, expected: exp })), timedOut]);
       if (!Array.isArray(result) || result.length !== CHECK_IDS.length || !CHECK_IDS.every((id, i) => result[i]?.id === id)) throw new Error("bad result");
-    } catch {
-      result = CHECK_IDS.map((id) => ({ id, ok: false, reason: "verify_failed" }));
+    } catch (e) {
+      const why = e?.timeout === true ? "verify_timeout" : "verify_failed";
+      result = CHECK_IDS.map((id) => ({ id, ok: false, reason: why }));
+    } finally {
+      if (deadline) clearDeadline(deadline);
     }
     if (gen !== generation) return; // the gateway went away during this pass: its answer is stale
     checks = result.map(({ id, ok, reason: r }) => ({ id, ok: ok === true, reason: ok === true ? null : String(r ?? "unknown").slice(0, 64) }));
@@ -206,11 +223,14 @@ export function createThreadsProtection({ enabled, env = process.env, gatewayCal
 
   return {
     /** true only while the last pass verified every check (and nothing invalidated it since). */
-    isOpen: () => enabled && state === "verified",
-    /** For /status (flag on only): ids and reason codes, no config values. */
-    status: () => ({ state, verified: enabled && state === "verified", reason, checkedAt, changedAt,
-      checks: checks.map((c) => ({ ...c })), everyMs }),
-    reason: () => (state === "verified" ? null : reason),
+    isOpen: open,
+    /** For /status (flag on only): ids and reason codes, no config values. A verified state without a fresh pass shows as "stale". */
+    status: () => {
+      const stale = state === "verified" && !fresh();
+      return { state: stale ? "stale" : state, verified: open(), reason: stale ? "verification_stale" : reason, checkedAt, changedAt,
+        checks: checks.map((c) => ({ ...c })), everyMs };
+    },
+    reason: () => (open() ? null : state === "verified" ? "verification_stale" : reason),
     /** Start the periodic verification with a pass at once; once started, the same as kick(). */
     start(cause = "start") { if (!enabled) return Promise.resolve(); started = true; return run(cause); },
     /** Verify now (after a gateway start/restart the wrapper did). */
