@@ -336,6 +336,11 @@
             }
           }
         }
+      },
+      "cpAgentSecretEnvPrefix": {
+        "type": "string",
+        "pattern": "^[A-Z][A-Z0-9_]{2,40}_$",
+        "description": "P2-C per-agent TD-A sub-keys: env-var NAME prefix; <prefix><AGENT> holds the CP HQ_GATEWAY_TDA_SECRET_<AGENT> (HQ_TDA_KEY_MODE optional|required). The domain key stays the fallback."
       }
     }
   }

@@ -288,3 +288,19 @@ test('search adapters: rate limiter windows; http-json adapter refuses plain htt
   assert.equal((await prov.search({ query: 'q a', count: 3 })).length, 1);
   assert.equal(new URL(seen[0].u).searchParams.get('q'), 'q a'); assert.equal(seen[0].h.Authorization, undefined);
 });
+
+test('per-agent TD-A sub-keys (CP P2-C HQ_TDA_KEY_MODE): an agent signs with its own key under basht-hq-gw-agent-v1; it cannot assert another agent; domain key fallback unless required', async () => {
+  const DOM = 'tda-domain-key-0123456789-0123456789-0123456789'; const MZ = 'tda-mizan-own-key-0123456789-0123456789-01234';
+  for (const mode of ['optional', 'required']) {
+    const mock = await startMockControlPlane({ keys: { 'TD-A': [DOM], tdaKeyMode: mode, agentKeys: { mizan: [MZ] } }, access: { mizan: ['nebras'], rawaj: ['nebras'] } });
+    try {
+      const c = createControlPlaneClient({ baseUrl: mock.url, gateway: 'TD-A', secretEnv: 'HQ_DOM', agentSecretEnvPrefix: 'HQ_AGENT_', env: { HQ_DOM: DOM, HQ_AGENT_MIZAN: MZ } });
+      assert.equal((await c.checkBudget('mizan')).agent_id, 'mizan', mode + ': mizan with its own key');
+      const r = await c.checkBudget('rawaj').then(() => 'ok', (e) => e.code);
+      assert.equal(r, mode === 'optional' ? 'ok' : 'hq_gateway_unconfigured', mode + ': rawaj has no own key -> domain key (optional) / refused (required)');
+      const thief = createControlPlaneClient({ baseUrl: mock.url, gateway: 'TD-A', secretEnv: 'HQ_DOM', agentSecretEnvPrefix: 'HQ_AGENT_', env: { HQ_DOM: 'x'.repeat(40), HQ_AGENT_MAIN: MZ } });
+      assert.equal(await thief.checkBudget('main').then(() => 'ok', (e) => e.code), mode === 'optional' ? 'service_auth_failed' : 'hq_gateway_unconfigured', 'mizan\'s key never verifies for main');
+    } finally { await mock.close(); }
+  }
+  assert.throws(() => createControlPlaneClient({ baseUrl: 'http://127.0.0.1:9', gateway: 'BROKER', secretEnv: 'X_Y', agentSecretEnvPrefix: 'HQ_AGENT_' }), /TD-A only/);
+});

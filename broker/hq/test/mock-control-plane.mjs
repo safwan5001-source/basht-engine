@@ -100,12 +100,17 @@ function verifyGw({ keys, method, target, headers, body, seen, nowS }) {
   const gw = g('x-hq-gw'), agent = g('x-hq-agent'), ts = g('x-hq-ts'), nonce = g('x-hq-nonce'), sig = g('x-hq-sig');
   if (!gw || !agent || !ts || !nonce || !sig) return [401, 'service_auth_failed'];
   if (!['TD-A', 'TD-B', 'BROKER'].includes(gw) || !/^[a-z][a-z0-9_-]{1,31}$/.test(agent) || !/^[0-9]{1,12}$/.test(ts) || !/^[A-Za-z0-9_-]{22,64}$/.test(nonce) || !/^[0-9a-f]{64}$/.test(sig)) return [401, 'service_auth_failed'];
-  const ks = keys[gw] ?? []; if (!ks.length) return [503, gw === 'BROKER' ? 'hq_broker_unconfigured' : 'hq_gateway_unconfigured'];
+  const mode = keys.tdaKeyMode ?? 'domain';                                        // CP auth.py HQ_TDA_KEY_MODE
+  const agentKs = gw === 'TD-A' && mode !== 'domain' ? (keys.agentKeys?.[agent] ?? []) : [];
+  const ks = gw === 'TD-A' && mode === 'required' ? [] : (keys[gw] ?? []);
+  if (!ks.length && !agentKs.length) return [503, gw === 'BROKER' ? 'hq_broker_unconfigured' : 'hq_gateway_unconfigured'];
   if (Math.abs(nowS() - Number(ts)) > 60) return [401, 'service_auth_failed'];
   const spec = gw === 'BROKER' ? 'basht-hq-broker-v1' : 'basht-hq-gw-v1';
   const msg = [spec, gw, method.toUpperCase(), target, ts, nonce, sha(body), agent].join('\n');
+  const agentMsg = ['basht-hq-gw-agent-v1', 'TD-A', method.toUpperCase(), target, ts, nonce, sha(body), agent].join('\n');
   const got = Buffer.from(sig);
-  if (!ks.some((k) => { const w = Buffer.from(createHmac('sha256', k).update(msg).digest('hex')); return w.length === got.length && timingSafeEqual(w, got); })) return [401, 'service_auth_failed'];
+  const match = (k, m) => { const w = Buffer.from(createHmac('sha256', k).update(m).digest('hex')); return w.length === got.length && timingSafeEqual(w, got); };
+  if (!ks.some((k) => match(k, msg)) && !agentKs.some((k) => match(k, agentMsg))) return [401, 'service_auth_failed'];
   const nk = (gw === 'BROKER' ? 'hq-broker:' : 'hq-gw:') + nonce;
   if (seen.has(nk)) return [401, 'service_auth_failed'];
   seen.add(nk);

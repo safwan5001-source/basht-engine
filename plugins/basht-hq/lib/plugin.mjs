@@ -25,6 +25,7 @@ export const DEFAULTS = Object.freeze({
   mode: 'enforce', observeAgents: [], observeUntil: null, mainAgentId: 'main', missingAgentId: 'main-fast-path',
   gateway: 'TD-A',                                   // the control plane's gateway principal (x-hq-gw) and the attestation gateway id
   controlPlaneUrl: null, cpSecretEnv: 'BASHT_HQ_CP_SECRET',          // value = the control plane's HQ_GATEWAY_TDA_SECRET
+  cpAgentSecretEnvPrefix: null,                       // P2-C: e.g. "BASHT_HQ_CP_SECRET_" -> <prefix>MIZAN = the CP's HQ_GATEWAY_TDA_SECRET_MIZAN
   defaultTenantId: null, preflightTtlMs: 5_000, cpTimeoutMs: 3_000,
   bindingCacheTtlMs: 10_000,                          // R4 L1: positive binding cache, capped at 10 s and at the binding's expires_at
   auditToControlPlane: true,                          // after_tool_call -> POST /gateway/tool-events (bounded queue; the log line stays)
@@ -72,7 +73,7 @@ export function registerBashtHq(api, { env = process.env, fetcher, now = Date.no
 
   let cp = null;
   if (cfg.controlPlaneUrl) {
-    try { cp = createControlPlaneClient({ baseUrl: cfg.controlPlaneUrl, gateway: cfg.gateway, secretEnv: cfg.cpSecretEnv, env, fetcher, timeoutMs: cfg.cpTimeoutMs, now }); }
+    try { cp = createControlPlaneClient({ baseUrl: cfg.controlPlaneUrl, gateway: cfg.gateway, secretEnv: cfg.cpSecretEnv, agentSecretEnvPrefix: cfg.cpAgentSecretEnvPrefix ?? null, env, fetcher, timeoutMs: cfg.cpTimeoutMs, now }); }
     catch (e) { warn({ evt: 'hq_config_invalid', what: 'control plane', error: e.message }); }
   } else warn({ evt: 'hq_config_incomplete', missing: ['controlPlaneUrl'] });
 

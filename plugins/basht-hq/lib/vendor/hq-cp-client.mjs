@@ -22,6 +22,9 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 
 export const CP_SPEC = 'basht-hq-gw-v1';
 export const CP_BROKER_SPEC = 'basht-hq-broker-v1';
+// P2-C (CP auth.py, HQ_TDA_KEY_MODE optional|required): a TD-A agent's OWN sub-key HQ_GATEWAY_TDA_SECRET_<AGENT> signs the same canonical
+// string under this context (headers unchanged, x-hq-gw: TD-A); it verifies only for the agent it is named after.
+export const CP_AGENT_SPEC = 'basht-hq-gw-agent-v1';
 export const CP_PREFIX = '/internal/v1/hq';
 export const CP_MAX_SKEW_S = 60;
 export const BROKER_PRINCIPAL = 'BROKER';
@@ -47,8 +50,9 @@ export class ControlPlaneError extends Error {
 }
 
 const specOf = (principal) => (principal === BROKER_PRINCIPAL ? CP_BROKER_SPEC : CP_SPEC);
-export const cpCanonical = ({ gateway, method, target, ts, nonce, bodySha256, agent }) =>
-  [specOf(gateway), gateway, String(method).toUpperCase(), target, String(ts), nonce, bodySha256, agent].join('\n');
+export const cpCanonical = ({ gateway, method, target, ts, nonce, bodySha256, agent, agentKey = false }) =>
+  [agentKey ? CP_AGENT_SPEC : specOf(gateway), gateway, String(method).toUpperCase(), target, String(ts), nonce, bodySha256, agent].join('\n');
+export const agentKeyEnv = (prefix, agent) => prefix + String(agent).toUpperCase().replace(/-/g, '_');
 export const cpSign = (secret, canonical) => createHmac('sha256', secret).update(canonical).digest('hex');
 /** Same static binding rule as app/hq/auth.py assertion_allowed() (BROKER = the TD-A rule). */
 export function assertionAllowed(gateway, agent) {
@@ -73,17 +77,21 @@ function validateBaseUrl(raw) {
  * createControlPlaneClient({ baseUrl, gateway, secretEnv, env, fetcher, timeoutMs, now })
  *   request(method, path, body, { agent, signal }) -> parsed JSON; path is relative to /internal/v1/hq (e.g. '/preflight')
  */
-export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv = 'BASHT_HQ_CP_SECRET', env = process.env, fetcher = fetch, timeoutMs = 3_000, now = Date.now } = {}) {
+export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv = 'BASHT_HQ_CP_SECRET', agentSecretEnvPrefix = null, env = process.env, fetcher = fetch, timeoutMs = 3_000, now = Date.now } = {}) {
   const base = baseUrl ? validateBaseUrl(baseUrl) : null;
   if (!PRINCIPALS.includes(gateway)) throw new Error('principal must be TD-A, TD-B or BROKER');
   const isBroker = gateway === BROKER_PRINCIPAL;
   if (!/^[A-Z][A-Z0-9_]{2,63}$/.test(String(secretEnv))) throw new Error('secretEnv must be an environment variable NAME');
+  if (agentSecretEnvPrefix !== null && (gateway !== 'TD-A' || !/^[A-Z][A-Z0-9_]{2,40}_$/.test(String(agentSecretEnvPrefix)))) throw new Error('agentSecretEnvPrefix: TD-A only, an env-var NAME prefix ending in _');
 
   async function request(method, path, body, { agent, signal } = {}) {
     if (!base) throw new ControlPlaneError('control plane is not configured', { code: 'CP_NOT_CONFIGURED' });
-    const secret = env[secretEnv];
-    if (typeof secret !== 'string' || Buffer.byteLength(secret) < 32) throw new ControlPlaneError('gateway key is not configured', { code: 'CP_NOT_CONFIGURED' });
     if (typeof agent !== 'string' || !AGENT_RE.test(agent)) throw new ControlPlaneError('a host-resolved agent id is required', { code: 'CP_BAD_AGENT' });
+    // per-agent TD-A sub-key when one is configured for THIS agent (CP HQ_TDA_KEY_MODE optional|required), else the domain key
+    const own = agentSecretEnvPrefix ? env[agentKeyEnv(agentSecretEnvPrefix, agent)] : undefined;
+    const agentKey = typeof own === 'string' && Buffer.byteLength(own) >= 32;
+    const secret = agentKey ? own : env[secretEnv];
+    if (typeof secret !== 'string' || Buffer.byteLength(secret) < 32) throw new ControlPlaneError('gateway key is not configured', { code: 'CP_NOT_CONFIGURED' });
     if (!assertionAllowed(gateway, agent)) throw new ControlPlaneError(`gateway ${gateway} cannot assert ${agent}`, { code: 'agent_not_in_gateway_domain', status: 403 });
     if (!/^\/[a-z][a-z0-9/_-]{0,80}$/.test(path)) throw new ControlPlaneError('bad control-plane path', { code: 'CP_BAD_PATH' });
     if (isBroker && !BROKER_ROUTES.includes(path)) throw new ControlPlaneError('the broker principal may not call ' + path, { code: 'broker_route_forbidden', status: 403 });
@@ -92,7 +100,7 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     const target = CP_PREFIX + path;
     const payload = body === undefined ? '' : JSON.stringify(body);
     const ts = Math.floor(now() / 1000); const nonce = randomBytes(24).toString('base64url');
-    const sig = cpSign(secret, cpCanonical({ gateway, method, target, ts, nonce, bodySha256: sha(payload), agent }));
+    const sig = cpSign(secret, cpCanonical({ gateway, method, target, ts, nonce, bodySha256: sha(payload), agent, agentKey }));
     const timeout = AbortSignal.timeout(timeoutMs);
     let res;
     try {
