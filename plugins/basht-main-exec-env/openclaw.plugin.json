@@ -1,0 +1,56 @@
+{
+  "id": "basht-main-exec-env",
+  "name": "BASHT main exec environment allowlist",
+  "description": "resolve_exec_env hook: the sandboxed exec of main receives only allowlisted, non-gateway variables (never the Gateway token, the HQ control-plane or attestation keys, provider keys or other secrets).",
+  "categories": [
+    "other"
+  ],
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "agents": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "minItems": 1,
+        "default": [
+          "main"
+        ],
+        "description": "agents whose SANDBOXED exec receives the allowlisted variables"
+      },
+      "allow": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[A-Z_][A-Z0-9_]{0,127}$"
+        },
+        "default": [
+          "DAFTRA_BASE_URL",
+          "DAFTRA_BROKER_URL",
+          "DAFTRA_BROKER_TOKEN",
+          "DAFTRA_WRITES_ENABLED",
+          "DAFTRA_MAX_WRITES_PER_HOUR",
+          "CHROMIUM_PATH",
+          "TZ",
+          "LANG"
+        ],
+        "description": "exact variable NAMES copied from the Gateway environment; hard-denied names (gateway token, HQ keys, provider keys, secrets) are dropped whatever this says"
+      },
+      "set": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "default": {},
+        "description": "static non-secret values; hard-denied names are dropped, except OPENCLAW_WORKSPACE_DIR as an absolute path (e.g. {\"OPENCLAW_WORKSPACE_DIR\": \"/data/workspace\"})"
+      }
+    }
+  }
+}

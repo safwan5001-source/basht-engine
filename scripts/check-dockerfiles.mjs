@@ -85,6 +85,22 @@ test('marketing installer is shipped and called fail-soft with an explicit fixed
   assert.match(installer, /mv -Tn/, 'never clobber an existing skill');
 });
 
+test('main exec sandbox (DEC-05): shipped inert, users created, no baked SSH keys, entrypoint gated by BASHT_MAIN_EXEC_SANDBOX=1', () => {
+  const docker = dockerfileLines('Dockerfile').join('\n'); const entry = read('entrypoint.sh');
+  assert.match(docker, /\bopenssh-server\b/); assert.match(docker, /\bacl\b/);
+  assert.match(docker, /useradd --system -U -M .* basht-sbx/); assert.match(docker, /usermod -p '\*' basht-sbx/, 'sandbox user is never password-usable');
+  assert.match(docker, /rm -f \/etc\/ssh\/ssh_host_\*/, 'no SSH host key is baked into the image');
+  assert.match(docker, /^COPY --chmod=755 scripts\/main-exec-sandbox\.sh \.\/main-exec-sandbox\.sh$/m);
+  assert.match(docker, /^COPY plugins\/basht-main-exec-env \.\/plugins\/basht-main-exec-env$/m);
+  assert.match(docker, /chown root:root \/app\/main-exec-sandbox\.sh/, 'the script root runs at boot is not writable by the Gateway user');
+  assert.ok(!/^(ENV|ARG)\s+BASHT_MAIN_EXEC_SANDBOX/m.test(docker), 'flag defaults to off: never set in the image');
+  const gate = (re) => { const i = entry.search(re); assert.ok(i > 0, String(re)); return i; };
+  const mig = gate(/main-exec-sandbox\.sh migrate/), prep = gate(/main-exec-sandbox\.sh prepare/), sup = gate(/main-exec-sandbox\.sh supervise/), skill = gate(/\/app\/skill-sync\.sh \/app\/skills/), ex = gate(/exec gosu openclaw/);
+  assert.ok(mig < skill && skill < prep && prep < sup && sup < ex, 'migrate, skill syncs, prepare, supervise, then the unchanged launch');
+  assert.equal((code('entrypoint.sh').match(/BASHT_MAIN_EXEC_SANDBOX/g) ?? []).length, 1, 'one gate');
+  assert.match(entry, /\[ "\$\{BASHT_MAIN_EXEC_SANDBOX:-0\}" = "1" \]/, 'only the literal 1 enables it');
+});
+
 // ---------------------------------------------------------------- broker image
 test('Dockerfile.broker: minimal, pinned, non-root drop, healthcheck, only the skill scripts', () => {
   const lines = dockerfileLines('Dockerfile.broker'); const t = lines.join('\n');
