@@ -452,3 +452,25 @@ test("the two counting reads (sessions.list, cron.list) are read-only and closed
   }
   link.stop();
 });
+
+test("review I3: watch() reports up (every hello), down (a drop of an up link) and config.changed / plugins.changed; a throwing watcher is harmless", async () => {
+  const gw = fakeGateway();
+  const link = createGatewayLink({ url: "ws://x", token: TOKEN, WebSocketImpl: gw.FakeWS, random: () => 0 });
+  const seen = [];
+  link.watch(() => { throw new Error("watcher bug"); });
+  const off = link.watch((w) => seen.push(w));
+  link.start();
+  await until(() => link.isUp());
+  gw.last().event("config.changed", { path: "/data/.openclaw/openclaw.json", hash: "h", ts: 1 });
+  gw.last().event("plugins.changed", { generation: 3 });
+  gw.last().event("tick", {});
+  await tick();
+  gw.last().close();
+  await until(() => !link.isUp());
+  await until(() => link.isUp(), 5000);
+  assert.deepEqual(seen, ["up", "config.changed", "plugins.changed", "down", "up"]);
+  assert.ok(!link.events(0).events.some((e) => /config|plugins/.test(e.type)), "nothing of these events goes into the ring");
+  off(); gw.last().close(); await until(() => !link.isUp());
+  assert.deepEqual(seen.length, 5, "unsubscribed");
+  link.stop();
+});

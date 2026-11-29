@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import express from "express";
 import httpProxy from "http-proxy";
@@ -22,12 +22,14 @@ import {
   isGatewayStartupReady,
 } from "./gateway-readiness.js";
 import { applyAgentDefaults, seedPersonaFiles } from "./agent-persona.js";
-import { createAppBridge, parseTranscribeOutput } from "./app-bridge.js";
+import { MIN_TOKEN_LENGTH as APP_MIN_TOKEN_LENGTH, createAppBridge, parseTranscribeOutput } from "./app-bridge.js";
 import { CONTROL_READ_RPC, CONTROL_WRITE_RPC, validateControlRpc } from "./app-control.js";
 import { createGatewayLink } from "./gateway-link.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
+import { applyAgentAdminTools } from "./agent-admin-tools.js";
 import { validateSessionRpc } from "./session-rpc-guard.js";
 import { threadsEnabled } from "./thread-keys.js";
+import { PROTECTION_RPC, RETRY_CLOSED_MS, createThreadsProtection, verifyEveryFromEnv } from "./threads-protection.js";
 import { signingConfigFromEnv } from "./app-bridge-signing.js";
 import { registerBackupRoute } from "./backup.js";
 import { recoverRestoredGatewayLock } from "./gateway-lock-recovery.js";
@@ -39,6 +41,8 @@ import { rebuildForwardedHeaders } from "./proxy-headers.js";
 import { startStorageDiagnostics } from "./storage-diagnostics.js";
 
 const PORT = Number.parseInt(process.env.PORT ?? "8080", 10);
+/** This wrapper's app dir (the repo root: /app in the image). */
+const APP_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const STATE_DIR =
   process.env.OPENCLAW_STATE_DIR?.trim() ||
   path.join(os.homedir(), ".openclaw");
@@ -482,6 +486,9 @@ async function startGateway() {
       ...process.env,
       OPENCLAW_STATE_DIR: STATE_DIR,
       OPENCLAW_WORKSPACE_DIR: WORKSPACE_DIR,
+      // the resume guard's tamper protection (review #3 item 3) protects this app dir; the gateway runs a CAPTURED copy of each
+      // plugin (<state>/tmp/plugin-captures/…), so the plugin cannot find the app from its own import.meta.url
+      BASHT_APP_DIR: APP_DIR,
     },
   });
   gatewayProc = proc;
@@ -504,6 +511,7 @@ async function startGateway() {
     const uptime = Date.now() - gatewayLastStartTime;
     const wasCurrentProcess = gatewayProc === proc;
     if (wasCurrentProcess) gatewayProc = null;
+    if (wasCurrentProcess) threadsGate?.invalidate("gateway_exit"); // fail closed until the next pass verifies the new gateway
     if (
       wasCurrentProcess &&
       !shuttingDown &&
@@ -529,6 +537,8 @@ async function startGateway() {
             `gateway still reachable at ${probe.endpoint}; assuming OpenClaw restarted itself`,
           );
           gatewayRestartCount = 0;
+          // review I3: a gateway this wrapper did not start: verify the protections on it now (the gate closed at the exit above)
+          void threadsGate?.kick("gateway_self_restart");
           return;
         }
 
@@ -585,6 +595,8 @@ async function ensureGatewayRunning() {
       } catch (err) {
         log.warn("persona", `skipped: ${err.message}`);
       }
+      // D-B4-12: deny the agent's plugin/gateway admin tools (only when BASHT_AGENT_ADMIN_TOOLS says so; never throws)
+      await applyAgentAdminTools((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { stateDir: STATE_DIR });
       await startGateway();
       const ready = await waitForGatewayReady({ timeoutMs: 60_000 });
       if (!ready) {
@@ -592,6 +604,8 @@ async function ensureGatewayRunning() {
           gatewayPausedFor ? `Gateway start cancelled: paused for ${gatewayPausedFor}` : "Gateway did not become ready in time",
         );
       }
+      // the threads readiness gate (flag on only): verify the protections on THIS gateway (boot, restart, auto-restart), then every 5 min
+      void threadsGate?.start("gateway_start");
     })().finally(() => {
       gatewayStarting = null;
     });
@@ -609,6 +623,7 @@ function isGatewayReady() {
 }
 
 async function restartGateway() {
+  threadsGate?.invalidate("gateway_restart");
   await stopGatewayProcess();
   gatewayRestartCount = 0;
   // Also after first-time onboarding / a raw config save: the app bridge needs the gateway's chat endpoint (no-op without the bridge).
@@ -742,6 +757,23 @@ async function appBridgeTranscribe(filePath) {
 // Flag off: no write link is created and the admin link behaves exactly as before.
 const BASHT_THREADS_ON = threadsEnabled(process.env);
 const pendingLink = createGatewayLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log, threads: BASHT_THREADS_ON });
+// Owner review #3 (item 1): the readiness gate. With the flag on, the thread routes and capability ids exist only while the last pass
+// verified every protection (src/threads-protection.js says exactly what a pass reads). Its only gateway RPCs are config.get and
+// plugins.inspect (read-only), plus the CLI reads `openclaw plugins inspect <id> --runtime --json` (which carries the running gateway's
+// plugins.list view) and `openclaw config get tools.deny --json`. Flag off: never created, nothing runs. Review I4: created only when
+// the bridge itself will be (the same MIN_TOKEN_LENGTH test as createAppBridge; checked again below once the bridge exists).
+const appTokenOk = String(process.env.BASHT_APP_TOKEN ?? "").trim().length >= APP_MIN_TOKEN_LENGTH;
+const threadsGateCandidate = BASHT_THREADS_ON && appTokenOk ? createThreadsProtection({
+  enabled: true, env: process.env, log,
+  everyMs: verifyEveryFromEnv(process.env), retryMs: Math.min(verifyEveryFromEnv(process.env), RETRY_CLOSED_MS),
+  gatewayCall: (method, params) => (PROTECTION_RPC.includes(method) ? appBridgeCliCall(method, params) : Promise.reject(new Error(`gateway call ${method} is not allowed`))),
+  // Bounded: a runtime inspection that hangs is killed after 60 s and counts as a failed read (the pass itself has a 120 s deadline).
+  runCli: async (args) => {
+    const r = await runCmd(OPENCLAW_NODE, clawArgs(args), { timeout: 60_000, killSignal: "SIGKILL" });
+    if (r.signal) throw new Error(`openclaw ${args[0]} ${args[1]} killed (${r.signal})`);
+    return r;
+  },
+}) : null;
 const pendingWriteLink = BASHT_THREADS_ON ? createGatewayWriteLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log }) : null;
 let gatewayWriteLink = null;
 const appBridge = createAppBridge({
@@ -753,14 +785,19 @@ const appBridge = createAppBridge({
   gatewayCall: appBridgeGatewayCall,
   link: pendingLink,
   writeLink: pendingWriteLink,
+  threadsGate: threadsGateCandidate,
   stateDir: STATE_DIR,
   workspaceDir: WORKSPACE_DIR,
   transcribe: appBridgeTranscribe,
   // Optional request signing ("basht-bridge-v1"): unset mode = `optional` (a signed request is verified, an unsigned one still passes; no secret = nothing to verify). See docs/BASHT_APP_BRIDGE.md ("Signing").
   signing: signingConfigFromEnv(process.env, (msg) => log.warn("app-bridge", msg)),
 });
-if (appBridge) { gatewayLink = pendingLink; gatewayLink.start(); }
-if (appBridge && pendingWriteLink) { gatewayWriteLink = pendingWriteLink; gatewayWriteLink.start(); }
+const threadsGate = appBridge ? threadsGateCandidate : null; // review I4: no bridge, no gate (nothing verifies, nothing is spawned)
+// review I3: an in-process gateway restart or plugin reload is not a process exit: a link that drops closes the gate at once, a link
+// that (re)connects and the gateway's config.changed / plugins.changed events re-verify soon (coalesced: one pass for a burst)
+const onGatewayChange = (what) => (what === "down" ? threadsGate?.invalidate("gateway_link_down") : threadsGate?.nudge(`gateway_${String(what).replace(".", "_")}`));
+if (appBridge) { gatewayLink = pendingLink; if (threadsGate) gatewayLink.watch(onGatewayChange); gatewayLink.start(); }
+if (appBridge && pendingWriteLink) { gatewayWriteLink = pendingWriteLink; if (threadsGate) gatewayWriteLink.watch(onGatewayChange); gatewayWriteLink.start(); }
 delete process.env.BASHT_APP_TOKEN; // like SETUP_PASSWORD: never inherited by the gateway, its tools or CLI children
 delete process.env.BASHT_BRIDGE_SIGNING_SECRET; // same for the signing secrets
 delete process.env.BASHT_BRIDGE_SIGNING_SECRET_PREVIOUS;
@@ -1214,7 +1251,7 @@ function runCmd(cmd, args, opts = {}) {
       resolve({ code: 127, output: out });
     });
 
-    proc.on("close", (code) => resolve({ code: code ?? 0, output: out }));
+    proc.on("close", (code, signal) => resolve({ code: code ?? 0, output: out, signal: signal ?? null }));
   });
 }
 

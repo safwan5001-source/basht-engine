@@ -75,7 +75,7 @@ test("features: the voice contract ids first, in order, then the new ids; the fi
   const r = await withBridge({});
   assert.deepEqual(r.json.features, [...CONTRACT.features, ...EXTRA_FEATURES]);
   assert.deepEqual(r.json.features.slice(0, 4), ["voice.speak.v2", "voice.transcribe.v1", "voice.status.v1", "signing.v1"]);
-  assert.deepEqual([...EXTRA_FEATURES], ["history.images.v1", "media.inline.v1", "media.guard.v1", "runs.runId.v1", "errorCode.rate_limited.v1"]);
+  assert.deepEqual([...EXTRA_FEATURES], ["history.images.v1", "media.inline.v1", "media.guard.v1", "runs.runId.v1", "errorCode.rate_limited.v1", "search.post.v1"]);
   assert.deepEqual([...FEATURES], CONTRACT.features, "the shared voice list is not changed by this batch");
   for (const id of EXTRA_FEATURES) assert.ok(!CONTRACT.features.includes(id), `${id} must not be in the voice fixture`);
   assert.equal(new Set(r.json.features).size, r.json.features.length);

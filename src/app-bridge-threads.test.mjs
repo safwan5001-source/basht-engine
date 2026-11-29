@@ -102,7 +102,9 @@ function fakeHttp() {
 }
 
 const W = 40; // the accept window in these tests (the real default, RECENT_ACCEPT_MS = 3 s, is tested on its own)
-async function bridge({ threads = true, link = fakeLink(), writeLink = fakeWriteLink(), httpGw = fakeHttp(), gatewayCall, now, recentAcceptMs = W, stateDir, log } = {}) {
+// the readiness gate (src/threads-protection.js), verified open: these tests are about the thread routes, not the gate
+const OPEN_GATE = Object.freeze({ isOpen: () => true, reason: () => null, status: () => ({ state: "verified", verified: true, reason: null, checks: [] }) });
+async function bridge({ threads = true, link = fakeLink(), writeLink = fakeWriteLink(), httpGw = fakeHttp(), gatewayCall, now, recentAcceptMs = W, stateDir, log, threadsGate = OPEN_GATE } = {}) {
   const calls = [];
   const gc = gatewayCall ?? (async (method, params) => {
     calls.push({ method, params });
@@ -122,7 +124,7 @@ async function bridge({ threads = true, link = fakeLink(), writeLink = fakeWrite
     return ack;
   };
   const router = createAppBridge({ token: APP_TOKEN, gatewayUrl: "http://gw.invalid", gatewayToken: "synthetic-gateway-token-0123456789abcdef",
-    configPath: "/nonexistent/openclaw.json", fetchImpl: httpGw.fetch, gatewayCall: gc, link, writeLink, ...(stateDir ? { stateDir } : {}), ...(log ? { log } : {}), env: threads ? { BASHT_THREADS: "on" } : {}, ...(recentAcceptMs === null ? {} : { recentAcceptMs }), ...(now ? { now } : {}) });
+    configPath: "/nonexistent/openclaw.json", fetchImpl: httpGw.fetch, gatewayCall: gc, link, writeLink, ...(stateDir ? { stateDir } : {}), ...(log ? { log } : {}), env: threads ? { BASHT_THREADS: "on" } : {}, threadsGate, ...(recentAcceptMs === null ? {} : { recentAcceptMs }), ...(now ? { now } : {}) });
   const app = express(); app.use("/app/v1", router);
   const server = http.createServer(app);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -165,6 +167,72 @@ test("flag on: /status advertises exactly the plan's capability ids and the clos
     assert.deepEqual(s.json.threads.definiteRefusals, [...DEFINITE_REFUSALS]);
     assert.equal(s.json.threads.writeLink, "up");
   } finally { await b.close(); }
+});
+
+// ------------------------------------------------- readiness gate (owner review #3, item 1) -------------------------------------------
+const GATE_ROUTES = [["POST", `/threads/${A}/send`, { message: "x", clientMsgId: K1 }], ["GET", `/threads/${A}/history`], ["GET", `/threads/legacy/runs/${K1}`],
+  ["POST", "/threads/search", { q: "x", tids: [A] }], ["POST", `/threads/${A}/restore`, {}], ["GET", `/threads/${A}/model`], ["GET", "/threads/state"],
+  ["POST", "/threads/legacy/reset", {}], ["GET", `/threads/${A}/sends/${K1}`]];
+const closedGate = (reason, checks = []) => ({ isOpen: () => false, reason: () => reason,
+  status: () => ({ state: "failed", verified: false, reason, checks }) });
+
+for (const [label, gate, reason] of [
+  ["no gate at all", null, "no_gate"],
+  ["a gate that failed a check", closedGate("tools_deny:deny_missing_runtime", [{ id: "tools_deny", ok: false, reason: "deny_missing_runtime" }]), "tools_deny:deny_missing_runtime"],
+  ["a gate not verified yet", closedGate("not_verified_yet"), "not_verified_yet"],
+  ["a gate whose isOpen throws", { isOpen: () => { throw new Error("x"); }, reason: () => "verify_failed", status: () => ({ state: "failed", verified: false, reason: "verify_failed", checks: [] }) }, "verify_failed"],
+]) {
+  test(`gate closed (${label}): no capability ids, threadsProtection in /status, every /threads/* is 404 threads_unavailable + reason, legacy works`, async () => {
+    const b = await bridge({ threadsGate: gate });
+    try {
+      const s = await b.call("GET", "/status");
+      assert.equal(s.status, 200);
+      for (const f of THREAD_FEATURES) assert.ok(!s.json.features.includes(f), `${f} must be absent`);
+      assert.equal(s.json.threads, undefined); assert.equal(s.json.writeLinkProfile, undefined);
+      assert.equal(s.json.threadsProtection.verified, false);
+      assert.equal(s.json.threadsProtection.reason, reason);
+      for (const [m, p, body] of GATE_ROUTES) {
+        const r = await b.call(m, p, body);
+        assert.equal(r.status, 404, p); assert.deepEqual(r.json, { ok: false, error: "threads_unavailable", reason }, p);
+      }
+      assert.equal(b.writeLink.sends.length, 0, "nothing written");
+      assert.ok(DEFINITE_REFUSALS.includes("threads_unavailable"), "a definite refusal: nothing reached the engine");
+      // legacy is untouched: /send, /history, /sessions answer as before
+      const l = await b.call("POST", "/send", { message: "hi" });
+      assert.equal(l.status, 202, l.text);
+      assert.equal(b.httpGw.chats[0].headers["x-openclaw-session-key"], "app:owner");
+      assert.equal((await b.call("GET", "/sessions")).status, 200);
+    } finally { await b.close(); }
+  });
+}
+
+test("gate: the SAME bridge opens and closes with the gate (recovery and drift), no restart; flag off never shows threadsProtection", async () => {
+  let open = false;
+  const gate = { isOpen: () => open, reason: () => (open ? null : "resume_guard:guard_disabled"),
+    status: () => ({ state: open ? "verified" : "failed", verified: open, reason: open ? null : "resume_guard:guard_disabled", checks: [] }) };
+  const b = await bridge({ threadsGate: gate });
+  try {
+    assert.equal((await b.call("GET", `/threads/${A}/model`)).json.error, "threads_unavailable");
+    open = true; // recovery
+    let s = await b.call("GET", "/status");
+    assert.deepEqual(s.json.features.slice(-3), [...THREAD_FEATURES]);
+    assert.equal(s.json.threadsProtection.verified, true);
+    assert.equal((await send(b, A, K1)).status, 202);
+    open = false; // drift
+    s = await b.call("GET", "/status");
+    for (const f of THREAD_FEATURES) assert.ok(!s.json.features.includes(f));
+    const r = await send(b, A, K2);
+    assert.equal(r.status, 404); assert.equal(r.json.reason, "resume_guard:guard_disabled");
+    assert.equal(b.writeLink.sends.length, 1, "nothing written while closed");
+  } finally { await b.close(); }
+  const off = await bridge({ threads: false, threadsGate: gate });
+  try {
+    open = true;
+    const s = await off.call("GET", "/status");
+    assert.equal(s.json.threadsProtection, undefined, "flag off: exactly as before");
+    for (const f of THREAD_FEATURES) assert.ok(!s.json.features.includes(f), "an open gate never turns the flag on");
+    assert.deepEqual((await off.call("GET", `/threads/${A}/model`)).json, { ok: false, error: "not_found" });
+  } finally { await off.close(); }
 });
 
 test("flag off: legacy /send is byte-for-byte the old path (no cap read, no busyThread), app:owner over HTTP", async () => {
@@ -1092,6 +1160,117 @@ test("BUG-5: a new conversation's session hash is captured after the ack (bounde
     assert.deepEqual(r.json, { ok: false, error: "resend_not_allowed", reason: "session_changed" });
     assert.equal(b2.writeLink.sends.length, 0);
   } finally { await b2.close(); }
+});
+
+test("engine follow-up (a): the run view carries sessionSha256; a first send whose 202 had null gets it once the run ends", async () => {
+  const link = fakeLink(); link.autoSession = false;
+  const key = `agent:main:app:owner:${A}`;
+  const b = await bridge({ link });
+  try {
+    const s = await send(b, A, K1);
+    assert.equal(s.status, 202);
+    assert.equal(s.json.sessionSha256, null, "the session was not visible within the bounded retries (the first-turn gap)");
+    let r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.ok("sessionSha256" in r.json, "the field is always present");
+    assert.equal(r.json.sessionSha256, null, "still running and no session yet: null, never a guess");
+    link.sessions[key] = { key, sessionId: "sid-first", lastRunId: K1 };
+    await sleep(1600);
+    r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.equal(r.json.status, "running");
+    assert.equal(r.json.sessionSha256, null, "only a terminal run is attributed to a session");
+    link.history[key] = { messages: [userRow(K1, "row0001", Date.now()), { role: "assistant", content: [{ type: "text", text: "done" }], timestamp: Date.now(), __openclaw: { id: "row0002" } }] };
+    link.waits[K1] = "ok";
+    b.writeLink.emit("chat", { runId: K1, sessionKey: key, seq: 1, state: "final", message: { role: "assistant", content: [{ type: "text", text: "done" }] } });
+    await sleep(1600);
+    r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.equal(r.json.status, "done");
+    assert.equal(r.json.sessionSha256, await sha("sid-first"), "proven: lastRunId K, K's row read now, same session before and after");
+    const describes = link.requests.filter((q) => q.method === "sessions.describe").length;
+    r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+    assert.equal(r.json.sessionSha256, await sha("sid-first"));
+    assert.equal(link.requests.filter((q) => q.method === "sessions.describe").length, describes, "cached: no describe per poll");
+    // a run this process holds no send record of (e.g. after a bridge restart): proven once, then cached
+    const b2 = await bridge({ link });
+    try {
+      const d0 = link.requests.filter((q) => q.method === "sessions.describe").length;
+      let v = await b2.call("GET", `/threads/${A}/runs/${K1}`);
+      assert.equal(v.json.sessionSha256, await sha("sid-first"));
+      const d1 = link.requests.filter((q) => q.method === "sessions.describe").length;
+      assert.ok(d1 >= d0 + 2, "two describes bracket the evidence read");
+      v = await b2.call("GET", `/threads/${A}/runs/${K1}`);
+      assert.equal(v.json.sessionSha256, await sha("sid-first"));
+      assert.equal(link.requests.filter((q) => q.method === "sessions.describe").length, d1, "cached per run");
+    } finally { await b2.close(); }
+    // a send whose 202 already had the hash returns that same hash in the view without a new read
+    await sleep(W + 20);
+    const s2 = await send(b, A, K2);
+    r = await b.call("GET", `/threads/${A}/runs/${K2}`);
+    assert.equal(r.json.sessionSha256, s2.json.sessionSha256);
+  } finally { await b.close(); }
+});
+
+test("Codex P2 (e3b4f55): a settled run is never given a REPLACED session's hash; only positive evidence fills it", async () => {
+  const key = `agent:main:app:owner:${A}`;
+  const settle = async (b, K) => { b.writeLink.emit("chat", { runId: K, sessionKey: key, seq: 1, state: "final", message: { role: "assistant", content: [{ type: "text", text: "done" }] } }); };
+  const firstSend = async (link) => {
+    link.autoSession = false;
+    const b = await bridge({ link });
+    const s = await send(b, A, K1);
+    assert.equal(s.json.sessionSha256, null);
+    await settle(b, K1); // the terminal event arrives BEFORE the first run poll: settled live record, no row read
+    return b;
+  };
+  const resendCheck = async (b) => (await b.call("POST", `/threads/${A}/sends/${K1}/resend`, { message: "hello", originalAt: Date.now() - 1000, sessionSha256: null })).json;
+  // (1) the session was replaced: a new session id, its last run is not K, its history does not hold K
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-replacement", lastRunId: "11111111-2222-3333-4444-555555555555" };
+      link.history[key] = { messages: [] };
+      const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+      assert.ok(["done", "unknown"].includes(r.json.status));
+      assert.equal(r.json.sessionSha256, null, "a replacement's hash is never attributed to the old run");
+      const d0 = link.requests.filter((q) => q.method === "sessions.describe").length;
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, null);
+      assert.equal(link.requests.filter((q) => q.method === "sessions.describe").length, d0, "a failed proof is not retried on every poll");
+      await sleep(W + 20);
+      const rc = await resendCheck(b);
+      assert.deepEqual(rc, { ok: false, error: "resend_not_allowed", reason: "session_changed" }, `the send record kept null: the resend fails closed ${JSON.stringify(rc)}`);
+    } finally { await b.close(); } }
+  // (2) the replacement still names K as its last run (an entry carried over) but K's row is not in its history
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-replacement", lastRunId: K1 };
+      link.history[key] = { messages: [userRow(K2, "row0009", Date.now())] };
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, null, "no row of K: no proof");
+    } finally { await b.close(); } }
+  // (3) K's row is there but the entry's last run is another one
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-x", lastRunId: K2 };
+      link.history[key] = { messages: [userRow(K1, "row0001", Date.now())] };
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, null);
+    } finally { await b.close(); } }
+  // (4) the session changes between the two describes that bracket the evidence read
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-a", lastRunId: K1 };
+      link.history[key] = () => { link.sessions[key] = { key, sessionId: "sid-b", lastRunId: K1 }; return { messages: [userRow(K1, "row0001", Date.now())] }; };
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, null, "replaced during the read");
+    } finally { await b.close(); } }
+  // (6) the entry named another run when the proof started (K only became "last" during the read): no proof
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-y", lastRunId: K2 };
+      link.history[key] = () => { link.sessions[key] = { key, sessionId: "sid-y", lastRunId: K1 }; return { messages: [userRow(K1, "row0001", Date.now())] }; };
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, null);
+    } finally { await b.close(); } }
+  // (5) positive evidence in the current session: filled, and the resend check then compares against it
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-current", lastRunId: K1 };
+      link.history[key] = { messages: [userRow(K1, "row0001", Date.now())] };
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, await sha("sid-current"));
+    } finally { await b.close(); } }
 });
 
 test("round-2 edges: two real finals keep the FIRST; ack 'ok' is done even with history unreadable; a non-final own row keeps 'running'; null-hash resend after a restart is already_received", async () => {

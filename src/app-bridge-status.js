@@ -13,6 +13,7 @@ export const EXTRA_FEATURES = Object.freeze([
   "media.guard.v1", // protected-path guard on downloads
   "runs.runId.v1", // additive runId on user rows of /history
   "errorCode.rate_limited.v1", // additive errorCode "rate_limited" on a failed run
+  "search.post.v1", // POST /search {q}: the same search with the query in the body (GET /search?q= keeps working)
 ]);
 
 const GUARD_ID = "basht-resume-guard";

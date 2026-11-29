@@ -340,6 +340,20 @@ test("search: only readable conversations are searched and returned; snippets ar
   assert.equal((await call(`/search?q=${"x".repeat(201)}`)).status, 400);
 });
 
+test("engine follow-up (b): POST /search {q} is the same search with the query in the body; GET keeps working", async () => {
+  const get = await call(`/search?q=${encodeURIComponent("التقرير")}`);
+  const getParams = rpc.findLast((c) => c.method === "sessions.search").params;
+  const post = await call("/search", { method: "POST", body: { q: "التقرير" } });
+  assert.equal(post.status, 200);
+  assert.deepEqual(post.json, get.json, "the same answer");
+  assert.deepEqual(rpc.findLast((c) => c.method === "sessions.search").params, getParams, "the same engine read");
+  for (const body of [{}, { q: "" }, { q: "x".repeat(201) }, { q: 5 }, { q: ["x"] }, { q: "x", sessionKeys: ["agent:main:whatsapp:direct:x"] }, { query: "x" }]) {
+    assert.equal((await call("/search", { method: "POST", body })).status, 400, JSON.stringify(body).slice(0, 60));
+  }
+  const st = await call("/status");
+  assert.ok(st.json.features.includes("search.post.v1"));
+});
+
 test("search (integration with security L9): main is searched only while it is owner-only", async () => {
   const cfgPath = path.join(dir, "openclaw.json");
   const original = fs.readFileSync(cfgPath, "utf8");

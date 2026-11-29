@@ -246,6 +246,10 @@ export function createGatewayLink({ url, token, log, WebSocketImpl = globalThis.
   let syncGen = 0; // bumps on every (re)connect and drop: a resync that finishes after its connection ended must not mark the next one synced
   let serverVersion = null; // hello-ok `server.version` of the current connection (an engine version label, nothing else)
   let stopped = true;
+  // review I3 (the threads readiness gate): who wants to know that the connection went up/down or that the gateway's config or plugin
+  // registry changed. A listener never breaks the link.
+  const watchers = new Set();
+  const tell = (what) => { for (const fn of watchers) { try { fn(what); } catch { /* ignore */ } } };
 
   const setState = (s, err) => {
     if (state === s) return;
@@ -356,10 +360,12 @@ export function createGatewayLink({ url, token, log, WebSocketImpl = globalThis.
     syncGen += 1; approvalsSynced = false; syncAttempt = 0; clearTimer(syncRetry);
     failInflight("link_down");
     if (stopped) { setState("off"); return; }
-    if (state === "up") { downSince = now(); push({ type: "gateway.down" }); }
+    const wasUp = state === "up";
+    if (wasUp) { downSince = now(); push({ type: "gateway.down" }); }
     lastError = reason ?? lastError;
     setState("down", lastError);
     schedule();
+    if (wasUp) tell("down");
   }
 
   function schedule(delayMs) {
@@ -429,6 +435,7 @@ export function createGatewayLink({ url, token, log, WebSocketImpl = globalThis.
           setState("up");
           armWatchdog();
           resync().catch(() => {});
+          tell("up");
         }).catch((err) => {
           why = err?.code === "UNAVAILABLE" ? "gateway_starting" : str(err?.code, 60) ?? "connect_refused";
           if (err?.retryAfterMs) attempt = 0;
@@ -436,7 +443,10 @@ export function createGatewayLink({ url, token, log, WebSocketImpl = globalThis.
         });
         return;
       }
-      if (helloDone && typeof f.event === "string") onEvent(f.event, f.payload);
+      if (helloDone && typeof f.event === "string") {
+        if (f.event === "config.changed" || f.event === "plugins.changed") tell(f.event); // nothing of the payload is kept
+        onEvent(f.event, f.payload);
+      }
     };
   }
 
@@ -450,6 +460,11 @@ export function createGatewayLink({ url, token, log, WebSocketImpl = globalThis.
       setState("off");
       for (const w of waiters) w();
     },
+    /**
+     * review I3: fn("up" | "down" | "config.changed" | "plugins.changed"): the link (re)connected (a new hello, possibly a gateway
+     * that restarted in-process), dropped, or the gateway announced a config write or a plugin registry change. Returns an unsubscribe.
+     */
+    watch(fn) { if (typeof fn === "function") watchers.add(fn); return () => watchers.delete(fn); },
     /** Connect now instead of waiting for the backoff (e.g. right after the wrapper started the gateway). */
     kick() { if (!stopped && !ws) { clearTimer(retryTimer); attempt = 0; connect(); } },
     isUp: () => state === "up",
