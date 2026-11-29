@@ -445,6 +445,10 @@ export function createBrokerService(options = {}) {
             await removeProposal(p.id);
             return jsonReply(res, 413, { ok: false, error: 'The proposal is too large to be reviewed by a person', refused: 'PROPOSAL_TOO_LARGE' });
           }
+          if (hq) {                                                                 // HQ (flag-gated): cross-task duplicate register
+            try { await hq.checkProposal({ proposal: p, gate: hqGate, req }); }
+            catch (e) { await removeProposal(p.id); if (e instanceof HqRefused) return jsonReply(res, e.status, { ok: false, error: e.message, refused: e.code }); throw e; }
+          }
           indexSet(p.id, p, size);
           let shown = p;
           if (p.status === 'READY_FOR_APPROVAL' && (declined.get(p.request_hash) ?? 0) > now()) {       // the operator already said no to this exact request

@@ -37,9 +37,11 @@ export const RISK_TABLE = Object.freeze({
   hq__escalate: R('internal-write', { task: 'optional' }),
   hq__evidence_request: R('internal-write', { task: 'required', allow: ['miyar'] }),
   hq__oversight_alert: R('internal-write', { allow: ['miyar', 'haseen'] }),
+  hq__egress_request: R('internal-write', { task: 'optional', deny: NEW_ONLY }),       // P2: asks the OWNER for a domain (CP pending decision)
 
   // ---- broker tools (executed by this plugin, identity attested to the broker) ----
   broker__web_fetch: R('read', { egress: 'url' }), broker__web_fetch_allowlisted: R('read', { egress: 'url' }),
+  broker__web_search: R('read', { egress: 'query', deny: NEW_ONLY }),                  // P2: DLP on the query here AND at the broker; never main
   'broker__daftra_read*': R('read'), 'broker__daftra_report*': R('read'), broker__daftra_invoice_pdf: R('read'), broker__daftra_status: R('read'),
   'broker__daftra_propose*': R('financial', { task: 'required', grant: true }),
   broker__github_branch_create: R('internal-write', { task: 'required', grant: true, deny: NEW_ONLY }),

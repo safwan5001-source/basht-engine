@@ -37,7 +37,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const TENANT_RE = /^[a-z][a-z0-9-]{1,47}$/;
 const matchesAny = (tool, patterns) => patterns.some((p) => (p.endsWith('*') ? tool.startsWith(p.slice(0, -1)) : tool === p));
 
-export function createPolicy({ mode = 'enforce', observeAgents = [], observeUntil = null, mainAgentId = 'main', missingAgentId = 'main-fast-path', defaultTenantId = null, agentAllowlists = {}, requireSessionBinding = true,
+export function createPolicy({ mode = 'enforce', observeAgents = [], observeUntil = null, mainAgentId = 'main', missingAgentId = 'main-fast-path', defaultTenantId = null, agentAllowlists = {}, requireSessionBinding = true, denyNativeWebSearch = false,
   injectParams = (tool) => isGoverned(tool), cp = null, preflight = null, bindings = null, egress, log = () => {}, now = Date.now } = {}) {
   if (!['observe', 'enforce'].includes(mode)) throw new Error('mode must be observe or enforce');
   const observers = new Set((Array.isArray(observeAgents) ? observeAgents : []).filter((a) => typeof a === 'string'));
@@ -66,6 +66,8 @@ export function createPolicy({ mode = 'enforce', observeAgents = [], observeUnti
     const entry = classify(tool);
     if (!entry) return block('UNCLASSIFIED', `tool ${tool} is not in the BASHT HQ risk table`);
     if (!isMain && tool === 'web_fetch') return block('NATIVE_WEB_FETCH_DENIED', 'native web_fetch cannot re-check redirects: use broker__web_fetch', entry.risk);
+    // P2 item 8: once the broker's search is available the new agents search through it (query DLP + rate limits + annotated results)
+    if (!isMain && tool === 'web_search' && denyNativeWebSearch) return block('NATIVE_WEB_SEARCH_DENIED', 'native web_search is replaced by broker__web_search for this agent', entry.risk);
     if (entry.allow && !entry.allow.includes(agent)) return block('AGENT_NOT_ALLOWED', `${agent} may not use ${tool}`, entry.risk);
     if (entry.deny && entry.deny.includes(agent)) return block('AGENT_NOT_ALLOWED', `${agent} may not use ${tool}`, entry.risk);
     const params = event.params ?? {};
@@ -74,8 +76,22 @@ export function createPolicy({ mode = 'enforce', observeAgents = [], observeUnti
       if (typeof value !== 'string' || !value) return block('EGRESS_PARAM_MISSING', `missing ${entry.egress}`, entry.risk);
       if (!egress) return block('EGRESS_NOT_CONFIGURED', 'egress policy is not configured', entry.risk);
       const r = entry.egress === 'url' ? egress.checkUrl(agent, value) : egress.checkText(agent, value, 'query');
+      // P2: a broker fetch outside the curated list may be covered by a TEMPORARY owner grant — asked of the CP below (async)
+      if (!r.ok && r.code === 'HOST_NOT_ALLOWED' && entry.egress === 'url' && tool.startsWith('broker__web_fetch') && cp) {
+        let host = null; try { host = new URL(value).hostname.toLowerCase().replace(/\.$/, ''); } catch { /* invalid: checkUrl would have said so */ }
+        if (host) {
+          const rest = syncRest(event, ctx, entry, agent, isMain, tool, params);
+          if (rest.action === 'block') return rest;
+          return { ...rest, grantHost: host, grantUrl: value, grantReason: r.reason, agent, isMain, sessionKey: ctx.sessionKey, risk: entry.risk };
+        }
+      }
       if (!r.ok) return block(r.code, r.reason, entry.risk);
     }
+    return syncRest(event, ctx, entry, agent, isMain, tool, params);
+  }
+
+  function syncRest(event, ctx, entry, agent, isMain, tool, params) {
+    const governed = isGoverned(tool);
     const effectful = !(entry.risk === 'read' || entry.risk === 'egress');
     if (!effectful) {
       const st = preflight?.agentState(agent, isMain ? undefined : (typeof ctx.sessionKey === 'string' && ctx.sessionKey ? ctx.sessionKey : undefined));
@@ -98,6 +114,19 @@ export function createPolicy({ mode = 'enforce', observeAgents = [], observeUnti
   }
 
   async function decideAsync(p, signal) {
+    if (p.grantHost) {                                                              // P2: temporary domain grant (owner-approved)
+      const risk = p.pending?.risk ?? p.risk ?? 'read';
+      try {
+        const sk = p.isMain ? undefined : (typeof p.sessionKey === 'string' && p.sessionKey ? p.sessionKey : undefined);
+        const g = await cp.checkEgressGrant(p.agent, { host: p.grantHost, session_key: sk, tenant_id: sk ? undefined : p.tenantId ?? defaultTenantId ?? undefined }, { signal });
+        if (!g?.active) return block('HOST_NOT_ALLOWED', p.grantReason + ' (no active temporary grant: ask the owner with hq__egress_request)', risk);
+        const again = egress.checkUrl(p.agent, p.grantUrl, { extraDomains: [typeof g.domain === 'string' ? g.domain : p.grantHost] });   // nested URLs etc.
+        if (!again.ok) return block(again.code, again.reason, risk);
+      } catch (e) { return block('CP_UNAVAILABLE', 'temporary egress grant check failed (' + (e?.code ?? e?.name ?? 'error') + ')', risk); }
+      const { grantHost, grantReason, grantUrl, ...rest } = p;
+      if (!rest.pending) return rest.action === 'allow' ? rest : allow(risk);
+      return decideAsync(rest, signal);
+    }
     const risk = p.pending.risk;
     if (!cp || !preflight) return block('CP_NOT_CONFIGURED', 'control plane is not configured', risk);
     try {
@@ -165,7 +194,7 @@ export function createPolicy({ mode = 'enforce', observeAgents = [], observeUnti
         else {
           const di = decideSync(inner, ctx);
           if (di.fast) d = allow('read');
-          else if (!di.pending) d = di.action === 'block' ? { ...di, reason: 'dispatch_action -> ' + inner.toolName + ': ' + di.reason } : allow(di.risk);
+          else if (!di.pending && !di.grantHost) d = di.action === 'block' ? { ...di, reason: 'dispatch_action -> ' + inner.toolName + ': ' + di.reason } : allow(di.risk);
           else {
             return decideAsync(di, ctx?.abortSignal).catch((e) => block('HQ_INTERNAL', 'policy error (' + (e?.name ?? 'error') + ')'))
               .then((r) => { const out = r.action === 'block' ? { ...r, reason: 'dispatch_action -> ' + inner.toolName + ': ' + r.reason } : allow(r.risk); record(event, ctx, out, t0); return toResult(out, ctx); });
@@ -174,7 +203,7 @@ export function createPolicy({ mode = 'enforce', observeAgents = [], observeUnti
       }
     } catch (e) { d = block('HQ_INTERNAL', 'policy error (' + (e?.name ?? 'error') + ')'); }
     if (d.fast) return undefined;
-    if (!d.pending) { record(event, ctx, d, t0); return toResult(d, ctx); }
+    if (!d.pending && !d.grantHost) { record(event, ctx, d, t0); return toResult(d, ctx); }
     return decideAsync(d, ctx?.abortSignal).catch((e) => block('HQ_INTERNAL', 'policy error (' + (e?.name ?? 'error') + ')')).then((r) => { record(event, ctx, r, t0); return toResult(r, ctx); });
   }
 

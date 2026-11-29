@@ -22,14 +22,17 @@ export const R1_ROUTES = Object.freeze([
   'POST /sessions/bind', 'POST /sessions/binding', 'POST /sessions/unbind', 'POST /gateway/tool-events', 'POST /audit/gateway-events',
   'POST /broker/events', 'POST /oversight/scope', 'POST /audit/heads',
 ]);
-export const PROPOSED_ROUTES = Object.freeze([]);
-const ALL_ROUTES = [...R1_ROUTES];
+// P2 (engine track I) — the engine's view of the CP track's new routes (business fingerprints, usage ingestion, egress domain grants).
+// Marked PROPOSED until the control plane's coordination doc lists them; hq-p2-integration.test.mjs exercises them.
+export const PROPOSED_ROUTES = Object.freeze(['POST /egress/grants/check', 'POST /egress/request', 'POST /fingerprints/check', 'POST /usage/model-events']);
+const ALL_ROUTES = [...R1_ROUTES, ...PROPOSED_ROUTES];
 const OVERSIGHT_ROUTES = R1_ROUTES.filter((r) => / \/(oversight|audit)\//.test(r));
 const OWNER_ONLY = new Set(['POST /sessions/bind', 'POST /sessions/unbind', 'POST /effects/reconcile', 'POST /effects/sweep', 'POST /kill-switch', 'POST /budgets', 'POST /agents/readiness', 'POST /tenants',
   'POST /tenants/access', 'POST /approvals/decide', 'POST /knowledge/approve', 'POST /oversight/scope', 'POST /audit/heads']);
 // auth.py BROKER_ROUTES (§7.3)
 export const BROKER_ROUTES = Object.freeze(['POST /sessions/binding', 'POST /preflight', 'POST /effects/reserve', 'POST /effects/in_flight', 'POST /effects/confirm', 'POST /effects/unknown',
-  'POST /effects/fail', 'POST /effects/retry', 'POST /effects/get', 'POST /approvals/consume', 'POST /usage', 'POST /broker/events']);
+  'POST /effects/fail', 'POST /effects/retry', 'POST /effects/get', 'POST /approvals/consume', 'POST /usage', 'POST /broker/events',
+  'POST /egress/grants/check', 'POST /fingerprints/check']);
 
 const HOST_SESSION_KEY = /^[A-Za-z0-9:_.-]{1,200}$/;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_.:|-]{0,127}$/;
@@ -60,6 +63,12 @@ const MODELS = {
   'POST /gateway/tool-events': { tool: str(/^[A-Za-z][A-Za-z0-9_.:-]{0,99}$/), risk: str(/^[a-z][a-z0-9_()-]{0,39}$/), params_digest: str(P.HEX64), outcome: str(/^(ok|error|unknown)$/),
     agent_id: opt(P.AGENT), gateway: opt(/^(TD-A|TD-B)$/), run_id: opt(RUN_ID), tool_call_id: opt(RUN_ID), session_key: opt(HOST_SESSION_KEY), session_key_digest: opt(/^[0-9a-f]{32}$/),
     tenant_id: opt(P.TENANT), task_id: opt(P.UUID), duration_ms: { num: true, min: 0, max: 86_400_000 }, at: opt(/^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$/) },
+  'POST /egress/grants/check': { ...SK, agent_id: str(P.AGENT), host: str(/^[a-z0-9.-]{1,253}$/), tenant_id: opt(P.TENANT) },
+  'POST /egress/request': { ...SK, agent_id: str(P.AGENT), domain: str(/^[a-z0-9.-]{1,253}$/), reason: str(/^[\s\S]{1,500}$/), ttl_hours: { num: true, min: 1, max: 168 }, tenant_id: opt(P.TENANT) },
+  'POST /fingerprints/check': { ...SK, tenant_id: opt(P.TENANT), task_id: opt(P.UUID), action: str(P.ACTION), fingerprint: str(P.HEX64), spec: str(/^basht-bfp-v[0-9]+$/), ref: opt(P.REF),
+    expires_at: opt(/^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$/), override_token: opt(/^[A-Za-z0-9_-]{16,128}$/) },
+  'POST /usage/model-events': { ...SK, tenant_id: opt(P.TENANT), agent_id: str(P.AGENT), event_id: str(/^[A-Za-z0-9_.:-]{8,128}$/), run_id: opt(RUN_ID), provider: str(/^[A-Za-z0-9_.:-]{1,64}$/), model: str(/^[A-Za-z0-9_.:\/-]{1,128}$/),
+    tokens_in: { num: true, min: 0, req: true }, tokens_out: { num: true, min: 0, req: true }, tokens_cached: { num: true, min: 0 }, tokens_cache_write: { num: true, min: 0 }, at: opt(/^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$/) },
   'POST /broker/events': { ...SK, event: str(/^[a-z][a-z0-9_.]{1,40}$/), outcome: str(/^[a-z][a-z0-9_:-]{0,59}$/), effect_id: opt(P.UUID), params_digest: opt(P.HEX64), risk: opt(/^[a-z][a-z0-9_()-]{0,39}$/), tenant_id: opt(P.TENANT) },
 };
 function validate(route, body) {
@@ -112,6 +121,7 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
     grants: grants.map((g) => ({ grant_id: randomUUID(), status: 'active', task_ids: [], ...g })),
     kill: new Set(), holds: [], bindings: new Map(), budgetDeny: new Set(), effects: new Map(), approvals: new Map(), requests: [], refused: [],
     toolEvents: [], brokerEvents: [], down: 0, toolEventMinute: new Map(),
+    egressGrants: [], egressRequests: [], fingerprints: new Map(), overrides: new Map(), modelEvents: new Map(), usageTotals: new Map(),
   };
   const seen = new Set();
   const canRead = (agent, tenant) => agent === 'owner' || Boolean(st.access.get(agent)?.has(tenant));
@@ -263,6 +273,44 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
       const ev = { seq: st.toolEvents.length + 1, gateway: p.gw, agent_id: p.agent, ...b, tenant_id: binding?.tenant_id ?? b.tenant_id ?? null, task_id: binding?.task_id ?? null };
       delete ev.session_key; st.toolEvents.push(ev); return { seq: ev.seq };
     },
+    // ---- P2 ----
+    'POST /egress/grants/check': (p, b) => {
+      if (p.agent !== b.agent_id) throw new HQError(403, 'grant_check_of_another_agent');
+      const s = b.session_key || p.agent === 'main' ? scope(p, b) : (() => { throw new HQError(403, 'session_binding_required'); })();
+      const g = st.egressGrants.find((x) => x.active && x.agent_id === b.agent_id && (!x.tenant_id || x.tenant_id === s.tenant) && (!x.task_id || x.task_id === s.task)
+        && (b.host === x.domain || b.host.endsWith('.' + x.domain)) && x.valid_until > nowS());
+      return g ? { active: true, grant_id: g.grant_id, domain: g.domain, valid_until: new Date(g.valid_until * 1000).toISOString() } : { active: false, reason: 'no_active_egress_grant' };
+    },
+    'POST /egress/request': (p, b) => {
+      if (p.broker) throw new HQError(403, 'broker_route_forbidden');
+      if (p.agent !== b.agent_id) throw new HQError(403, 'request_of_another_agent');
+      const s = scope(p, b);
+      const r = { request_id: randomUUID(), agent_id: b.agent_id, tenant_id: s.tenant, task_id: s.task, domain: b.domain, reason: b.reason, ttl_hours: b.ttl_hours ?? 24, status: 'pending' };
+      st.egressRequests.push(r); return { request_id: r.request_id, status: 'pending', domain: r.domain };
+    },
+    'POST /fingerprints/check': (p, b) => {
+      executor(p); const s = scope(p, b);
+      const k = s.tenant + '|' + b.fingerprint; const cur = st.fingerprints.get(k);
+      const live = cur && (!cur.expires_at || Date.parse(cur.expires_at) > nowS() * 1000);
+      const mine = live && cur.agent_id === p.agent && (cur.task_id ?? null) === (s.task ?? null);
+      if (!live || mine) { const row = { fingerprint_id: cur?.fingerprint_id ?? randomUUID(), agent_id: p.agent, task_id: s.task ?? null, ref: b.ref ?? null, action: b.action, at: new Date(nowS() * 1000).toISOString(), expires_at: b.expires_at ?? null }; st.fingerprints.set(k, row); return { duplicate: false, claimed: true, fingerprint_id: row.fingerprint_id }; }
+      if (b.override_token) {
+        const o = st.overrides.get(b.override_token);
+        if (!o || o.tenant_id !== s.tenant || o.fingerprint !== b.fingerprint) throw new HQError(409, 'override_not_found');
+        if (o.used) throw new HQError(409, 'override_already_used');
+        o.used = true; return { duplicate: true, overridden: true, fingerprint_id: cur.fingerprint_id };
+      }
+      throw new HQError(409, 'duplicate_business_effect', { first_task_id: cur.task_id ?? 'none', first_agent_id: cur.agent_id, first_ref: cur.ref ?? 'none', first_at: cur.at, fingerprint_id: cur.fingerprint_id });
+    },
+    'POST /usage/model-events': (p, b) => {
+      if (p.broker) throw new HQError(403, 'broker_route_forbidden');
+      if (p.agent !== b.agent_id) throw new HQError(403, 'usage_of_another_agent');
+      const s = b.session_key || p.agent === 'main' ? scope(p, { ...b, tenant_id: b.tenant_id ?? (p.agent === 'main' ? 'basht-internal' : undefined) }, { needTenant: false }) : (() => { throw new HQError(403, 'session_binding_required'); })();
+      if (st.modelEvents.has(b.event_id)) return { recorded: false, duplicate: true };
+      st.modelEvents.set(b.event_id, { ...b, tenant_id: s.tenant, task_id: s.task, gateway: p.gw });
+      const tot = (st.usageTotals.get(b.agent_id) ?? 0) + b.tokens_in + b.tokens_out; st.usageTotals.set(b.agent_id, tot);
+      return { recorded: true, duplicate: false, agent_id: b.agent_id, tokens_total: tot, decision: st.budgetDeny.has(b.agent_id) ? 'deny' : 'allow' };
+    },
     'POST /broker/events': (p, b) => {
       if (!p.broker) throw new HQError(403, 'broker_principal_only');
       const s = b.session_key ? scope(p, b) : { tenant: b.tenant_id ?? null };
@@ -309,6 +357,10 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
       hold: (h) => st.holds.push({ active: true, ...h }),
       lift: () => { for (const h of st.holds) h.active = false; },
       budgetDeny: (agent) => st.budgetDeny.add(agent),
+      budgetAllow: (agent) => st.budgetDeny.delete(agent),
+      grantEgress: ({ agent_id, domain, tenant_id = null, task_id = null, ttl = 3600 }) => { const g = { grant_id: randomUUID(), agent_id, domain, tenant_id, task_id: task_id?.toLowerCase() ?? null, valid_until: nowS() + ttl, active: true }; st.egressGrants.push(g); return g; },
+      revokeEgress: (grant_id) => { for (const g of st.egressGrants) if (!grant_id || g.grant_id === grant_id) g.active = false; },
+      issueOverride: (tenant_id, fingerprint) => { const token = 'ovr_' + randomUUID().replace(/-/g, ''); st.overrides.set(token, { tenant_id, fingerprint, used: false }); return token; },
       readiness: (agent, r) => st.agents.set(agent, r),
       expireLeases: () => { for (const e of st.effects.values()) if (open(e)) e.lease_until = nowS() - 1; },
     },
