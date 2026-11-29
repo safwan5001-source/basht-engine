@@ -22,6 +22,7 @@
 //   GET  /history?…&before=|around=-> earlier rows (also across a reset) / a window around one message; rows carry id, media, kind
 //   POST /app/v1/new               -> «محادثة جديدة»: sessions.reset on the app session (nothing deleted; earlier rows stay readable)
 //   GET  /app/v1/search?q=         -> sessions.search over the readable conversations only
+//   POST /app/v1/search {q}        -> the same, with the query in the body (feature search.post.v1)
 //   GET  /app/v1/media?key&msg&ref -> one image/file of one message of a readable conversation (engine-owned files only)
 //   /app/v1/automations*, /usage, /memory/*, /capabilities -> src/app-control.js (B5–B7: read-mostly views, two cron switches)
 //   /app/v1/threads/*              -> src/app-bridge-threads.js (B4 independent conversations) ONLY while BASHT_THREADS=on; else 404
