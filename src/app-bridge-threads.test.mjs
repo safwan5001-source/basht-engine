@@ -1105,7 +1105,7 @@ test("engine follow-up (a): the run view carries sessionSha256; a first send who
     let r = await b.call("GET", `/threads/${A}/runs/${K1}`);
     assert.ok("sessionSha256" in r.json, "the field is always present");
     assert.equal(r.json.sessionSha256, null, "still running and no session yet: null, never a guess");
-    link.sessions[key] = { key, sessionId: "sid-first" };
+    link.sessions[key] = { key, sessionId: "sid-first", lastRunId: K1 };
     await sleep(1600);
     r = await b.call("GET", `/threads/${A}/runs/${K1}`);
     assert.equal(r.json.status, "running");
@@ -1116,30 +1116,93 @@ test("engine follow-up (a): the run view carries sessionSha256; a first send who
     await sleep(1600);
     r = await b.call("GET", `/threads/${A}/runs/${K1}`);
     assert.equal(r.json.status, "done");
-    assert.equal(r.json.sessionSha256, await sha("sid-first"), "known once the run ended in the conversation's current session");
+    assert.equal(r.json.sessionSha256, await sha("sid-first"), "proven: lastRunId K, K's row read now, same session before and after");
     const describes = link.requests.filter((q) => q.method === "sessions.describe").length;
     r = await b.call("GET", `/threads/${A}/runs/${K1}`);
     assert.equal(r.json.sessionSha256, await sha("sid-first"));
     assert.equal(link.requests.filter((q) => q.method === "sessions.describe").length, describes, "cached: no describe per poll");
-    // a run this process holds no send record of (e.g. after a bridge restart): read once, then cached
+    // a run this process holds no send record of (e.g. after a bridge restart): proven once, then cached
     const b2 = await bridge({ link });
     try {
       const d0 = link.requests.filter((q) => q.method === "sessions.describe").length;
       let v = await b2.call("GET", `/threads/${A}/runs/${K1}`);
       assert.equal(v.json.sessionSha256, await sha("sid-first"));
       const d1 = link.requests.filter((q) => q.method === "sessions.describe").length;
-      assert.ok(d1 > d0);
+      assert.ok(d1 >= d0 + 2, "two describes bracket the evidence read");
       v = await b2.call("GET", `/threads/${A}/runs/${K1}`);
       assert.equal(v.json.sessionSha256, await sha("sid-first"));
       assert.equal(link.requests.filter((q) => q.method === "sessions.describe").length, d1, "cached per run");
     } finally { await b2.close(); }
     // a send whose 202 already had the hash returns that same hash in the view without a new read
-    link.sessions[key] = { key, sessionId: "sid-first" };
     await sleep(W + 20);
     const s2 = await send(b, A, K2);
     r = await b.call("GET", `/threads/${A}/runs/${K2}`);
     assert.equal(r.json.sessionSha256, s2.json.sessionSha256);
   } finally { await b.close(); }
+});
+
+test("Codex P2 (e3b4f55): a settled run is never given a REPLACED session's hash; only positive evidence fills it", async () => {
+  const key = `agent:main:app:owner:${A}`;
+  const settle = async (b, K) => { b.writeLink.emit("chat", { runId: K, sessionKey: key, seq: 1, state: "final", message: { role: "assistant", content: [{ type: "text", text: "done" }] } }); };
+  const firstSend = async (link) => {
+    link.autoSession = false;
+    const b = await bridge({ link });
+    const s = await send(b, A, K1);
+    assert.equal(s.json.sessionSha256, null);
+    await settle(b, K1); // the terminal event arrives BEFORE the first run poll: settled live record, no row read
+    return b;
+  };
+  const resendCheck = async (b) => (await b.call("POST", `/threads/${A}/sends/${K1}/resend`, { message: "hello", originalAt: Date.now() - 1000, sessionSha256: null })).json;
+  // (1) the session was replaced: a new session id, its last run is not K, its history does not hold K
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-replacement", lastRunId: "11111111-2222-3333-4444-555555555555" };
+      link.history[key] = { messages: [] };
+      const r = await b.call("GET", `/threads/${A}/runs/${K1}`);
+      assert.ok(["done", "unknown"].includes(r.json.status));
+      assert.equal(r.json.sessionSha256, null, "a replacement's hash is never attributed to the old run");
+      const d0 = link.requests.filter((q) => q.method === "sessions.describe").length;
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, null);
+      assert.equal(link.requests.filter((q) => q.method === "sessions.describe").length, d0, "a failed proof is not retried on every poll");
+      await sleep(W + 20);
+      const rc = await resendCheck(b);
+      assert.deepEqual(rc, { ok: false, error: "resend_not_allowed", reason: "session_changed" }, `the send record kept null: the resend fails closed ${JSON.stringify(rc)}`);
+    } finally { await b.close(); } }
+  // (2) the replacement still names K as its last run (an entry carried over) but K's row is not in its history
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-replacement", lastRunId: K1 };
+      link.history[key] = { messages: [userRow(K2, "row0009", Date.now())] };
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, null, "no row of K: no proof");
+    } finally { await b.close(); } }
+  // (3) K's row is there but the entry's last run is another one
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-x", lastRunId: K2 };
+      link.history[key] = { messages: [userRow(K1, "row0001", Date.now())] };
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, null);
+    } finally { await b.close(); } }
+  // (4) the session changes between the two describes that bracket the evidence read
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-a", lastRunId: K1 };
+      link.history[key] = () => { link.sessions[key] = { key, sessionId: "sid-b", lastRunId: K1 }; return { messages: [userRow(K1, "row0001", Date.now())] }; };
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, null, "replaced during the read");
+    } finally { await b.close(); } }
+  // (6) the entry named another run when the proof started (K only became "last" during the read): no proof
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-y", lastRunId: K2 };
+      link.history[key] = () => { link.sessions[key] = { key, sessionId: "sid-y", lastRunId: K1 }; return { messages: [userRow(K1, "row0001", Date.now())] }; };
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, null);
+    } finally { await b.close(); } }
+  // (5) positive evidence in the current session: filled, and the resend check then compares against it
+  { const link = fakeLink(); const b = await firstSend(link);
+    try {
+      link.sessions[key] = { key, sessionId: "sid-current", lastRunId: K1 };
+      link.history[key] = { messages: [userRow(K1, "row0001", Date.now())] };
+      assert.equal((await b.call("GET", `/threads/${A}/runs/${K1}`)).json.sessionSha256, await sha("sid-current"));
+    } finally { await b.close(); } }
 });
 
 test("round-2 edges: two real finals keep the FIRST; ack 'ok' is done even with history unreadable; a non-final own row keeps 'running'; null-hash resend after a restart is already_received", async () => {
