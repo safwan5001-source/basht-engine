@@ -68,10 +68,12 @@ test('inert by default: the plugin ships in the image but ONLY the BASHT_HQ_PLUG
   const docker = readFileSync(join(repo, 'Dockerfile'), 'utf8');
   const copies = docker.split('\n').filter((l) => /^COPY\s+(\.|plugins)\b/.test(l));
   assert.deepEqual(copies, ['COPY plugins/basht-main-exec-env ./plugins/basht-main-exec-env', 'COPY plugins/basht-hq ./plugins/basht-hq']);
+  assert.ok(/^COPY hq-agents \.\/hq-agents$/m.test(docker), 'hq-agents ships by its exact directory');
   // the server wires exactly the switch module, and the switch does nothing when the variable is unset
   const server = readFileSync(join(repo, 'src/server.js'), 'utf8');
   assert.equal((server.match(/basht-hq/g) ?? []).length, 0, 'server.js must not name the plugin directly');
   assert.equal((server.match(/applyHqPlugin/g) ?? []).length, 2, 'import + one call');
+  assert.equal((server.match(/applyHqAgents/g) ?? []).length, 2, 'agents switch: import + one call');
   const { hqPluginMode } = await import(pathToFileURL(join(repo, 'src/hq-plugin.js')).href);
   assert.equal(hqPluginMode({}), null);
 });

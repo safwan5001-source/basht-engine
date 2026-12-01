@@ -1,0 +1,146 @@
+{
+ "id": "mimar",
+ "gateway": "TD-A",
+ "entry": {
+  "name": "معمار MIMAR — Engineering",
+  "identity": {
+   "name": "معمار MIMAR",
+   "emoji": "🏗️"
+  },
+  "skills": [],
+  "subagents": {
+   "allowAgents": []
+  },
+  "memory": {
+   "search": {
+    "enabled": false,
+    "provider": "none",
+    "sources": [
+     "memory"
+    ],
+    "rememberAcrossConversations": false
+   }
+  },
+  "tools": {
+   "profile": "minimal",
+   "alsoAllow": [
+    "web_search",
+    "web_fetch",
+    "hq__task_read",
+    "hq__task_update",
+    "hq__task_create",
+    "hq__grant_request",
+    "hq__knowledge_search",
+    "hq__knowledge_propose",
+    "hq__artifact_put",
+    "hq__note_put",
+    "hq__compute",
+    "hq__escalate",
+    "broker__github_branch_create",
+    "broker__github_commit_files",
+    "broker__github_pr_open",
+    "broker__railway_read*"
+   ],
+   "deny": [
+    "group:runtime",
+    "group:sessions",
+    "group:ui",
+    "group:automation",
+    "group:nodes",
+    "group:messaging",
+    "exec",
+    "process",
+    "code_execution",
+    "bash",
+    "browser",
+    "terminal",
+    "canvas",
+    "computer",
+    "nodes",
+    "gateway",
+    "openclaw",
+    "plugins",
+    "cron",
+    "automations",
+    "message",
+    "sessions_send",
+    "sessions_spawn",
+    "sessions_list",
+    "sessions_history",
+    "sessions_search",
+    "subagents",
+    "session_status",
+    "write",
+    "edit",
+    "apply_patch",
+    "skill_workshop",
+    "skill_library",
+    "intent",
+    "image_generate",
+    "video_generate",
+    "music_generate",
+    "tts",
+    "file_write",
+    "file_fetch",
+    "dir_list",
+    "dir_fetch",
+    "deep_research",
+    "github_read",
+    "github_search",
+    "github_publish",
+    "github_identity_status",
+    "node_inference",
+    "talk_voice",
+    "transcripts",
+    "mobile_ui",
+    "agents_list",
+    "agents_wait",
+    "ask_user",
+    "decision_evaluate",
+    "skills_search",
+    "skills_read",
+    "presence",
+    "dashboard",
+    "portal",
+    "show_widget",
+    "screen",
+    "theme",
+    "progress_card",
+    "get_goal",
+    "create_goal",
+    "update_goal",
+    "ls",
+    "secrets",
+    "hq__evidence_request",
+    "hq__oversight_alert",
+    "hq__audit_read",
+    "broker__web_fetch_allowlisted",
+    "broker__daftra_read*",
+    "broker__daftra_report*",
+    "broker__daftra_invoice_pdf",
+    "broker__daftra_propose*",
+    "broker__awj_read*",
+    "broker__github_security_read*",
+    "broker__media_*",
+    "broker__ledger_read",
+    "broker__openclaw_config_redacted_read",
+    "broker__ads_*",
+    "read",
+    "memory_search",
+    "memory_get"
+   ],
+   "fs": {
+    "workspaceOnly": true
+   },
+   "elevated": {
+    "enabled": false
+   },
+   "agentToAgent": {
+    "send": []
+   }
+  },
+  "params": {
+   "cacheRetention": "long"
+  }
+ }
+}

@@ -88,6 +88,8 @@ COPY --chmod=644 scripts/main-exec-sandbox-runtime-id.mjs scripts/main-exec-sand
 COPY plugins/basht-main-exec-env ./plugins/basht-main-exec-env
 # BASHT HQ governance plugin: shipped INERT. Nothing loads it unless BASHT_HQ_PLUGIN=on (src/hq-plugin.js) with BASHT_HQ_PLUGIN_CONFIG.
 COPY plugins/basht-hq ./plugins/basht-hq
+# First-team agent specs + workspace templates: shipped INERT; nothing is created unless BASHT_HQ_AGENTS says so (src/hq-agents.js).
+COPY hq-agents ./hq-agents
 
 # Sandbox identity for main's exec: a distinct unprivileged uid, key-only (password '*', never usable interactively), sharing only the
 # group that owns main's workspace. sshd host keys are generated per boot under /run (never baked into the image).

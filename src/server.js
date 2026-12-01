@@ -29,6 +29,7 @@ import { createGatewayWriteLink } from "./gateway-write-link.js";
 import { applyAgentAdminTools } from "./agent-admin-tools.js";
 import { applyProtectionPlugins } from "./protection-plugins.js";
 import { applyHqPlugin } from "./hq-plugin.js";
+import { applyHqAgents } from "./hq-agents.js";
 import { validateSessionRpc } from "./session-rpc-guard.js";
 import { threadsEnabled } from "./thread-keys.js";
 import { PROTECTION_RPC, RETRY_CLOSED_MS, createThreadsProtection, markPluginNotFound, verifyEveryFromEnv } from "./threads-protection.js";
@@ -601,6 +602,8 @@ async function ensureGatewayRunning() {
       await applyProtectionPlugins((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR });
       // BASHT HQ: load/unload the HQ governance plugin (only when BASHT_HQ_PLUGIN says so; never throws; src/hq-plugin.js)
       await applyHqPlugin((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR });
+      // BASHT HQ: provision/remove the first-team agents (only when BASHT_HQ_AGENTS / BASHT_HQ_AGENTS_REMOVE say so; never touches main; never throws; src/hq-agents.js)
+      await applyHqAgents((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR, dataDir: STATE_DIR ? STATE_DIR.replace(/\/\.openclaw\/?$/, "") : "/data" });
       // D-B4-12: deny the agent's plugin/gateway admin tools (only when BASHT_AGENT_ADMIN_TOOLS says so; never throws)
       await applyAgentAdminTools((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { stateDir: STATE_DIR });
       await startGateway();
