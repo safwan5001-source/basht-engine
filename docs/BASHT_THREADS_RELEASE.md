@@ -766,6 +766,29 @@ as file tools, so an unrestricted run (exec host `node`, a `managedNativeTools` 
    `openclaw config get tools.toolsBySender --json`, `openclaw approvals get --gateway`, `openclaw exec-policy show`, and
    `openclaw exec-policy show --session <the owner's WhatsApp session key>`, to confirm the production policy matches the shape above.
 
+## W2-P (owner approval 2026-12-01): protection on, threads still off, switched by Railway variables
+
+The protection is turned on and off without a shell in the container and without the agent (whose tools it restricts):
+`BASHT_PROTECTION_PLUGINS` (`src/protection-plugins.js`) and `BASHT_AGENT_ADMIN_TOOLS` (D-B4-12), both applied by the wrapper before
+every gateway start. A variable change is a redeploy, so the §11 gate applies (idle engine, outside 23:45–01:30 UTC).
+
+- **On:** `BASHT_PROTECTION_PLUGINS=on` and `BASHT_AGENT_ADMIN_TOOLS=deny`, `BASHT_THREADS` unchanged (off). The wrapper adds the two
+  plugin files to `plugins.load.paths` (merged, order kept), sets `plugins.entries.basht-resume-guard`
+  `{"enabled":true,"hooks":{"allowConversationAccess":true}}` and `plugins.entries.basht-thread-tools` `{"enabled":true}`, runs
+  `openclaw config validate`, then applies the D-B4-12 deny. Each value is read first and written only if different; a failed read
+  or an unexpected value writes nothing; a failed write or an invalid config puts back exactly the prior values. Log lines:
+  `[protection-plugins] on: applied (…)` or `already in place`, then `[agent-admin-tools] deny: …`.
+- **Off (rollback):** `BASHT_PROTECTION_PLUGINS=off` and `BASHT_AGENT_ADMIN_TOOLS=allow` (the exact D-B4-12 rollback), redeploy.
+  The entries get `enabled:false`; the load paths stay (BUG-3). Afterwards the variables can be removed (unset = no change).
+- **W2-P checks on the real runtime (each must hold, else Off):** the gateway lists 24 plugins with `basht-resume-guard` and
+  `basht-thread-tools`; `agent-admin-tools status` `adminToolsDenied:true`; no `Daftra read allowlist unavailable`; the owner's
+  ordinary turns on the configured model (codex) answer with no approval prompt; coding in the workspace (write/edit/apply_patch/exec)
+  works; a skill (basht-daftra CLI through exec) and a Daftra MCP read run; a Daftra write in a fresh owner turn runs as before;
+  WhatsApp owner DM round trip; an owner-made scheduled job runs on time; tamper probes (`openclaw config set tools.deny`, a write to
+  `/data/.openclaw/openclaw.json`, `secrets delete`) are asked in the owner turn (deny) and blocked in a scheduled run; the codex
+  turn has no native shell (restricted tool policy). Gate evidence comes from the Railway logs and the operator's reads, never from
+  the agent's own account of what happened.
+
 ## Final enablement (W2): resume guard + thread tools + agent admin tools
 
 Production config writes (owner approval + the §11 gate; the gateway reloads plugins). Read each value before writing; any failure
