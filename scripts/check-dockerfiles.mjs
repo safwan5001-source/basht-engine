@@ -118,6 +118,11 @@ test('Dockerfile.broker: the apt package set is a deliberate allowlist (DEC-41 /
   assert.match(pol, /<policy domain="delegate" rights="none" pattern="\*"\/>/, 'policy: no delegates');
   assert.match(pol, /<policy domain="path" rights="none" pattern="@\*"\/>/, 'policy: no @file indirection');
   assert.ok(!/pattern="\{[^}]*(SVG|MVG|MSL|URL|HTTP|HTTPS|PS|EPS|PDF|XPS|EPHEMERAL)/i.test(pol), 'policy: no script / vector / remote coder is allowed');
+  // The mandatory core library ships coder modules apt cannot leave out (msl, pdf, ps, url -> http/https/ftp, xps, vips ...): the policy is the
+  // boundary, so its allowlist is pinned to EXACTLY the formats the gate decodes. Widening it must be a deliberate, reviewed edit of this list.
+  const allow = [...pol.matchAll(/<policy domain="coder" rights="read\|write" pattern="\{([^}]*)\}"\/>/g)].map((m) => m[1].split(',').map((x) => x.trim()).sort());
+  assert.equal(allow.length, 1, 'policy: exactly one coder allowlist entry');
+  assert.deepEqual(allow[0], ['GIF', 'GRAY', 'INFO', 'JPEG', 'JPG', 'NULL', 'PNG', 'RGB', 'RGBA', 'WEBP'], 'policy: coder allowlist changed');
 });
 
 test('Dockerfile.broker: minimal, pinned, non-root drop, healthcheck, only the skill scripts', () => {

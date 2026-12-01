@@ -26,7 +26,9 @@ RUN apt-get update \
 # hq-attachments.mjs): ImageMagick decodes and re-encodes images, poppler checks and re-renders PDF files, unzip verifies archives.
 # --no-install-recommends keeps the recommended extra-coder package, Ghostscript and the SVG renderer OUT of the image. The gate runs
 # convert ONLY with MAGICK_CONFIGURE_PATH=/app/hq/magick-policy (a coder allowlist: PNG, JPEG, WebP, GIF, raw RGBA; no script, vector,
-# remote or delegate coders), and the code fails CLOSED when a tool is missing. The smoke test proves the policy inside the built image.
+# remote or delegate coders), and the code fails CLOSED when a tool is missing. NOTE: the mandatory core library still ships coder modules for
+# MSL, PDF, PS, XPS, VIPS and HTTP/HTTPS/FTP that no package choice can remove (and links TIFF / HEIF / JPEG 2000 / X11 decoder libraries): the
+# policy is the boundary, and the smoke test proves, inside the built image, that every one of them is refused and that the optional packages are absent.
 
 # Unprivileged runtime user (the entrypoint starts as root only to prepare the volume, then drops to it).
 RUN groupadd --system --gid 10001 broker \

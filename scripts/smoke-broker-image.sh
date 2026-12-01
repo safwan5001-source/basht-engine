@@ -54,26 +54,43 @@ check "image does not contain OpenClaw, Chromium, Python, curl or git" 'docker r
 # DEC-41 / K8 (visual gate + attachment staging tools), proven INSIDE the built image, as the unprivileged broker user
 check "visual tools run as the broker user (convert, pdfinfo, unzip)" 'docker exec -u 10001 "$NAME" sh -c "convert -version >/dev/null && pdfinfo -v >/dev/null 2>&1 && unzip -v >/dev/null"'
 check "the restrictive ImageMagick policy ships in the image" 'docker exec -u 10001 "$NAME" test -s /app/hq/magick-policy/policy.xml'
-# SVG, MVG, MSL and @file must be refused with ImageMagick's own "security policy" message (proof the allowlist is what stops them, not a
-# missing delegate). url: and ephemeral: are not in the coder allowlist at all, so they are unknown formats: they must fail and emit nothing.
+# The mandatory core library (libmagickcore-6.q16-6) ships coder modules that apt cannot leave out (msl, pdf, ps, url -> http/https/ftp, xps, vips ...)
+# and links TIFF / HEIF / JPEG 2000 / X11 decoder libraries. The boundary is therefore the POLICY, not file absence: every one of those coders must be
+# refused with ImageMagick's own "security policy" message. (The coder names are the real ones: http:, https:, ftp: are what url.so registers; there is
+# no "url:" format.) ephemeral: is the coder that DELETES its source after reading: it is probed on a temp file, which must survive.
 read -r -d '' POLICY_PROBE <<'PROBE_EOF' || true
 refused() { "$@" 2>&1 >/dev/null | grep -q "security policy"; }
-unknown() { out="$("$@" 2>/dev/null)"; rc=$?; [ "$rc" -ne 0 ] && [ -z "$out" ]; }
 svg='<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>'
 printf %s "$svg" | refused convert svg:- png:- &&
 printf %s "push graphic-context" | refused convert mvg:- png:- &&
 printf %s "<image/>" | refused convert msl:- png:- &&
+printf %s "%PDF-1.4" | refused convert pdf:- png:- &&
+printf %s "%!PS" | refused convert ps:- png:- &&
+printf %s "%!PS" | refused convert eps:- png:- &&
+printf %s "x" | refused convert xps:- png:- &&
+printf %s "x" | refused convert vips:- png:- &&
+printf %s "hello" | refused convert text:- png:- &&
+refused convert http://127.0.0.1:9/x.png png:- &&
+refused convert https://127.0.0.1:9/x.png png:- &&
+refused convert ftp://127.0.0.1:9/x.png png:- &&
+refused convert inline:data:image/png\;base64,iVBORw0KGgo= png:- &&
+refused convert label:hello png:- &&
 refused convert @/etc/passwd png:- &&
-unknown convert url:http://127.0.0.1:9/x.png png:- &&
-unknown convert ephemeral:/etc/passwd png:-
+{ f="$(mktemp)"; echo probe > "$f"; ! convert "ephemeral:$f" png:- >/dev/null 2>&1 && [ -s "$f" ]; rc=$?; rm -f "$f"; [ "$rc" -eq 0 ]; }
 PROBE_EOF
 policy_probe() { printf %s "$POLICY_PROBE" | docker exec -i -u 10001 -e MAGICK_CONFIGURE_PATH=/app/hq/magick-policy "$NAME" sh -s; }
-check "policy in force in the image: SVG / MVG / MSL / @file refused by the policy, url: and ephemeral: refused" 'policy_probe'
+check "policy in force in the image: every shipped risky coder (SVG, MVG, MSL, PDF, PS, EPS, XPS, VIPS, HTTP(S), FTP, INLINE, LABEL, TEXT, @file) is refused by the policy; ephemeral: leaves its file intact" 'policy_probe'
 check "the visual gate really decodes a PNG inside the image (node + convert under the policy)" 'docker exec -u 10001 "$NAME" node -e "
   import(\"/app/hq/hq-visual-gate.mjs\").then(async (g) => { const cp = require(\"node:child_process\");
     const png = cp.execFileSync(\"convert\", [\"-size\", \"4x4\", \"xc:red\", \"png:-\"]);
     const d = await g.decode(png); process.exit(d.width === 4 && d.height === 4 && d.rgba.length === 64 ? 0 : 1); }).catch(() => process.exit(1))"'
-check "image carries no Ghostscript, SVG renderer or Inkscape (extra decoders stay out)" '! docker run --rm --entrypoint sh "$IMAGE" -c "command -v gs || command -v rsvg-convert || command -v inkscape || ls /usr/lib/*/ImageMagick-*/modules-*/coders/ 2>/dev/null | grep -qiE \"(svg|ps|pdf|msl|url)\.so\"" >/dev/null 2>&1'
+# Optional decoders stay out, asserted at PACKAGE level (dpkg), not by module file names: Recommends of imagemagick-6.q16 are ghostscript, the -extra
+# coder package (which carries svg.so, the SVG renderer, DjVu, EXR, WMF...) and netpbm; --no-install-recommends must have kept all of them out.
+installed_packages() { docker run --rm --entrypoint dpkg-query "$IMAGE" -W -f '${Package}\n'; }
+has_optional_decoders() { installed_packages | grep -Eq '^(ghostscript|gsfonts|libgs[0-9.-]*|libgs-common|librsvg2.*|inkscape|netpbm|libmagickcore-.*-extra|libwmf.*|libdjvulibre.*|libopenexr.*)$'; }
+no_optional_binaries() { docker run --rm --entrypoint sh "$IMAGE" -c 'for b in gs rsvg-convert inkscape; do command -v "$b" >/dev/null 2>&1 && exit 1; done; exit 0'; }
+check "optional decoder packages stay out of the image (no Ghostscript, SVG renderer, Inkscape or the -extra coder package; checked with dpkg)" '! has_optional_decoders'
+check "no gs / rsvg-convert / inkscape binary exists" 'no_optional_binaries'
 echo "# image size (bytes): $(docker image inspect "$IMAGE" --format '{{.Size}}')"
 check "image has no baked-in secrets (docker inspect env)" '! docker inspect "$IMAGE" --format "{{json .Config.Env}}" | grep -qiE "SECRET|TOKEN|PASSWORD|APPROVAL|OPERATOR|DAFTRA_(API|WRITE)"'
 check "image ships no test files" '! docker run --rm --entrypoint sh "$IMAGE" -c "ls /app/scripts" | grep -qE "\.test\.mjs|test-helper"'
