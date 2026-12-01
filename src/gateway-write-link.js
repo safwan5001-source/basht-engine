@@ -8,9 +8,10 @@
 //   not_written  the frame was NOT written (link not up, socket not OPEN, send() threw, closed params refused, frame too large)  DEFINITE
 //   ack_lost     the frame was written, then the socket closed before the answer                                                  UNKNOWN
 //   ack_timeout  the frame was written, no answer within the ack timeout                                                          UNKNOWN
-//   too_large    refused BEFORE writing: an image above hello `policy.attachments.maxImageBytes`, the images above `maxBytes`,
-//                or the encoded frame above `policy.maxPayload` (an oversize frame makes the gateway close the socket with 1009
-//                and no answer, lab L2: it would turn every in-flight write into ack_lost)                                     DEFINITE
+//   too_large    refused BEFORE writing: an image above hello `policy.attachments.maxImageBytes` (image_too_large), any attachment
+//                above `maxBytes` (file_too_large; the engine applies maxBytes PER attachment, B7 lab L2), or the encoded frame
+//                above `policy.maxPayload` (frame_too_large: an oversize frame makes the gateway close the socket with 1009 and no
+//                answer, lab L2: it would turn every in-flight write into ack_lost). The frame check is always the LAST gate.  DEFINITE
 //   bad_params   the closed params did not validate (nothing written)                                                          DEFINITE
 // A gateway answer with ok:false is `refused: true` with the gateway's code/reason/message (classified by the bridge).
 // Never retried here, never re-sent on reconnect, never sent through the CLI instead.
@@ -60,6 +61,13 @@ export const DEFAULT_LIMITS = Object.freeze({ maxPayload: 25 * 1024 * 1024, maxB
 const FRAME_HEADROOM = 4096; // the frame envelope may differ slightly from what is measured here: keep a margin
 const IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif"]);
 const FILE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+/**
+ * B7 (CONTRACT §2.2): the closed list of documents chat.send may carry as `type:"file"`: MIME -> the one extension its generated
+ * name must have. Names are only ever the bridge's own `doc-<n>.<ext>` (n = 1..3). Office, HTML and anything else stay refused
+ * (the engine reads Office as "unsupported", lab L1; the bridge sends their text derivative as doc-<n>.md instead).
+ */
+export const FILE_MIMES = Object.freeze({ "application/pdf": "pdf", "text/plain": "txt", "text/markdown": "md", "text/csv": "csv", "application/json": "json" });
+const DOC_NAME_RE = /^doc-[1-3]\.(pdf|txt|md|csv|json)$/;
 const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 const CONNECT_TIMEOUT_MS = 30_000;
@@ -85,9 +93,11 @@ const ownField = (o, k) => {
 };
 
 function validAttachment(a) {
-  return isPlain(a) && ownData(a) && Object.keys(a).sort().join(",") === "content,fileName,mimeType,type" && a.type === "image"
-    && IMAGE_MIMES.has(a.mimeType) && typeof a.fileName === "string" && FILE_NAME_RE.test(a.fileName)
-    && typeof a.content === "string" && a.content.length > 0 && a.content.length % 4 === 0 && B64_RE.test(a.content);
+  if (!(isPlain(a) && ownData(a) && Object.keys(a).sort().join(",") === "content,fileName,mimeType,type")) return false;
+  if (typeof a.fileName !== "string" || typeof a.mimeType !== "string") return false;
+  const kindOk = (a.type === "image" && IMAGE_MIMES.has(a.mimeType) && FILE_NAME_RE.test(a.fileName))
+    || (a.type === "file" && Object.hasOwn(FILE_MIMES, a.mimeType) && DOC_NAME_RE.test(a.fileName) && a.fileName.endsWith(`.${FILE_MIMES[a.mimeType]}`));
+  return kindOk && typeof a.content === "string" && a.content.length > 0 && a.content.length % 4 === 0 && B64_RE.test(a.content);
 }
 
 /** The closed params of chat.send (own data properties, exact key set, exact shapes). `config` decides the suppress flag. */
@@ -131,16 +141,19 @@ export function limitsFromHello(hello) {
   };
 }
 
-/** null when the attachments fit the limits; else the reason (all checked BEFORE anything is written). */
+/**
+ * null when every attachment fits its limit; else the reason (checked BEFORE anything is written). PER ATTACHMENT, as the engine
+ * applies them (B7 lab L2): an image above maxImageBytes is image_too_large, any attachment above maxBytes is file_too_large. The
+ * message total is bounded by the frame check in write(), which stays the last gate.
+ */
 export function attachmentsTooLarge(attachments, limits) {
   if (!attachments?.length) return null;
-  let total = 0;
   for (const a of attachments) {
     const n = decodedBytes(a.content);
-    if (n > limits.maxImageBytes) return "image_too_large";
-    total += n;
+    if (a.type === "image" && n > limits.maxImageBytes) return "image_too_large";
+    if (n > limits.maxBytes) return "file_too_large";
   }
-  return total > limits.maxBytes ? "images_too_large" : null;
+  return null;
 }
 
 /**
@@ -308,7 +321,7 @@ export function createGatewayWriteLink({ url, token, log, WebSocketImpl = global
       const attachments = ownField(args, "attachments");
       const params = { sessionKey, message, idempotencyKey,
         ...(config.suppressCommandInterpretation ? { suppressCommandInterpretation: true } : {}),
-        // absent or [] = no images; anything else is validated (and refused unless it is 1..8 valid images)
+        // absent or [] = no attachments; anything else is validated (and refused unless it is 1..8 valid images / closed documents)
         ...(attachments === undefined || (Array.isArray(attachments) && Object.getPrototypeOf(attachments) === Array.prototype && attachments.length === 0) ? {} : { attachments }) };
       if (!validChatSendParams(params, config)) return Promise.reject(fail("bad_params"));
       const frame = { sessionKey, message, idempotencyKey,
