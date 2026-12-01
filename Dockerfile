@@ -42,6 +42,27 @@ RUN apt-get update \
   && fc-match 'Noto Naskh Arabic' | grep -qi 'NotoNaskhArabic' \
   && rm -rf /var/lib/apt/lists/*
 
+# BASHT office documents (docs/BASHT_OFFICE.md): one layer with OCR (tesseract, Arabic + English) and a private venv
+# for the safe extractor and the document writers, installed ONLY from tools/office/requirements.txt (exact pins, every
+# wheel SHA-256 checked, binary wheels only, no dependency resolution). Nothing is installed at runtime. No LibreOffice.
+# pip/setuptools are removed afterwards: the venv cannot install anything later.
+COPY tools/office/requirements.txt /tmp/basht-office-requirements.txt
+RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    python3-venv \
+    tesseract-ocr \
+    tesseract-ocr-ara \
+    tesseract-ocr-eng \
+  && rm -rf /var/lib/apt/lists/* \
+  && tesseract --list-langs 2>&1 | grep -qx ara \
+  && tesseract --list-langs 2>&1 | grep -qx eng \
+  && python3 -m venv /opt/basht-office \
+  && /opt/basht-office/bin/pip install --no-cache-dir --disable-pip-version-check --no-deps --require-hashes \
+    --only-binary=:all: -r /tmp/basht-office-requirements.txt \
+  && /opt/basht-office/bin/python -I -c "import openpyxl, docx, pptx, xlsxwriter, pypdf, pypdfium2, defusedxml, xlrd, lxml, PIL" \
+  && /opt/basht-office/bin/python -m pip uninstall -y -q pip setuptools \
+  && rm -f /tmp/basht-office-requirements.txt
+
 RUN npm install -g \
     --allow-scripts=openclaw \
     openclaw@2026.11.10 \
@@ -63,6 +84,10 @@ RUN npm install -g pnpm@11.24.0 \
   && pnpm install --frozen-lockfile --prod
 
 COPY src ./src
+# Safe extractor (parent: standard library; worker: the /opt/basht-office venv). Tests are excluded by .dockerignore.
+COPY tools/office ./tools/office
+# basht-extract <id>: the agent re-reads a stored original by id only (no filesystem path in the command).
+COPY --chmod=755 tools/office/basht-extract /usr/local/bin/basht-extract
 # Self-contained BASHT Daftra skill; entrypoint.sh syncs it into the persistent workspace at boot (skill-sync.sh).
 COPY skills ./skills
 # Canonical transport plan stays in docs/; include exactly that file in the image skill reference tree.
@@ -92,6 +117,10 @@ RUN set -eu; \
     CLAUDE_CONFIG_DIR="$cfg" claude --version | grep -Eq '^2\.1\.332( |$)'; \
     CLAUDE_CONFIG_DIR="$cfg" claude auth --help >/dev/null; \
     test "$(id -un)" = openclaw
+# Extractor self-test as the runtime user, offline: the sandbox must block sockets, subprocesses, fork, dlopen and writes
+# outside its directories, and a generated XLSX/DOCX/PPTX/PDF must extract end to end.
+RUN /opt/basht-office/bin/python -I -S /app/tools/office/safe_extract.py --selftest --python /opt/basht-office/bin/python \
+    | grep -q '"ok": true}$'
 
 RUN NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 

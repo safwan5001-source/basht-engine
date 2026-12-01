@@ -42,6 +42,13 @@ fi
 /app/skill-sync.sh /app/skills "${OPENCLAW_WORKSPACE_DIR:-/data/workspace}" openclaw:openclaw basht-transport-sales \
   || echo "[entrypoint] transport skill sync skipped; OpenClaw starts normally" >&2
 
+# Office documents skill v3 (B7, docs/BASHT_OFFICE.md): installed only while BASHT_FILES=on. The volume's older copy is
+# kept once in the workspace's .skill-backups/ for rollback; the old venv on the volume is never touched.
+if [ "${BASHT_FILES:-}" = "on" ]; then
+  /app/skill-sync.sh /app/skills "${OPENCLAW_WORKSPACE_DIR:-/data/workspace}" openclaw:openclaw basht-office-documents \
+    || echo "[entrypoint] office documents skill sync skipped; OpenClaw starts normally" >&2
+fi
+
 # Marketing installer is allowlisted and add-only: existing workspace copies are NEVER overwritten.
 # A collision is logged for manual review; Gateway still starts normally.
 /app/install-marketing-skills.sh /app/skills "${OPENCLAW_WORKSPACE_DIR:-/data/workspace}" openclaw:openclaw \

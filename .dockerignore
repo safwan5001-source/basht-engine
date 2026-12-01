@@ -15,3 +15,6 @@ skills/**/*.test-helper.mjs
 # memory-flush patch: tests and the E2E rig never ship (only the patch and the read-only doctor are copied)
 patches/**/*.test.mjs
 patches/e2e
+# office extractor: tests and the lock tool never ship (only safe_extract.py, worker.py and requirements.txt are needed)
+tools/office/tests
+tools/office/lock_requirements.py

@@ -52,6 +52,13 @@ if docker info >/dev/null 2>&1; then
 else
   skip "backup tests (src/backup*.test.mjs)" "need a Docker daemon for process inspection: run in GitHub Actions or 'bash scripts/run-backup-tests.sh'"
 fi
+if [ -n "${OFFICE_PYTHON:-}" ] && [ -x "${OFFICE_PYTHON}" ]; then
+  # The Node half (src/office-extract.test.mjs) ran above with the same OFFICE_PYTHON.
+  step "office extractor: generated hostile corpus, basht-extract, skill scripts (python, office venv)" \
+    env OFFICE_PYTHON="$OFFICE_PYTHON" "$OFFICE_PYTHON" -m unittest tools/office/tests/test_*.py
+else
+  skip "office extractor python tests" "set OFFICE_PYTHON to a venv built from tools/office/requirements.txt (docs/BASHT_OFFICE.md)"
+fi
 step "packaging + security invariants" node --test scripts/check-dockerfiles.mjs scripts/test-entrypoint.mjs scripts/check-security-invariants.mjs
 step "marketing installer: synthetic safety and idempotence" node --test scripts/test-marketing-installer.mjs
 

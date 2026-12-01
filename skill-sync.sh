@@ -1,12 +1,14 @@
 #!/bin/bash
 # Idempotently install a supported BASHT skill into the persistent OpenClaw workspace.
-#   skill-sync.sh <skills-source-dir> <workspace-dir> <owner user:group | -> [basht-daftra|basht-accounting|basht-transport-sales]
+#   skill-sync.sh <skills-source-dir> <workspace-dir> <owner user:group | -> [basht-daftra|basht-accounting|basht-transport-sales|basht-office-documents]
 # Copies the selected skill into <workspace-dir>/skills/<name>:
 #   - everything else in the workspace is left untouched; unchanged content is not rewritten;
 #   - symlinks are never followed or copied (a symlink anywhere on the path or in the source => refuse);
 #   - the new tree is staged next to the target and swapped in with renames, so the target is always either the
 #     complete old tree or the complete new tree (a crash leaves a recoverable *.old directory, restored next run);
-#   - a missing source is tolerated (exit 0). Prints no secrets (it handles none).
+#   - a missing source is tolerated (exit 0). Prints no secrets (it handles none);
+#   - basht-office-documents only: an existing workspace copy that is not v3 (the volume's older skill) is kept once in
+#     <workspace-dir>/.skill-backups/basht-office-documents.prev before it is replaced (rollback, docs/BASHT_OFFICE.md).
 set -euo pipefail
 
 SRC_ROOT="${1:?usage: skill-sync.sh <skills-source-dir> <workspace-dir> <owner|->}"
@@ -15,7 +17,7 @@ OWNER="${3:--}"
 NAME="${4:-basht-daftra}"
 say() { echo "[skill-sync] $*" >&2; }
 die() { say "refusing: $*"; exit 1; }
-case "$NAME" in basht-daftra|basht-accounting|basht-transport-sales) ;; *) die "unsupported skill name" ;; esac
+case "$NAME" in basht-daftra|basht-accounting|basht-transport-sales|basht-office-documents) ;; *) die "unsupported skill name" ;; esac
 
 [ -d "$SRC_ROOT" ] || { say "no skills directory at $SRC_ROOT; nothing to do"; exit 0; }
 SRC="$SRC_ROOT/$NAME"
@@ -54,6 +56,20 @@ rm -rf -- "$OLD" "$SK"/."$NAME".new.* 2>/dev/null || true
 if [ -d "$DEST" ] && [ -z "$(find "$DEST" -type l -print -quit)" ] && [ "$(tree_hash "$SRC")" = "$(tree_hash "$DEST")" ]; then
   say "$NAME already up to date"
   exit 0
+fi
+
+if [ "$NAME" = basht-office-documents ] && [ -d "$DEST" ] \
+  && ! { [ -f "$DEST/SKILL.md" ] && [ ! -L "$DEST/SKILL.md" ] && grep -q '^description: "v3\.' "$DEST/SKILL.md"; }; then
+  BK="$WS/.skill-backups"
+  [ ! -L "$BK" ] || die "backup dir is a symlink"
+  mkdir -p -- "$BK"
+  if [ ! -e "$BK/$NAME.prev" ]; then
+    [ -z "$(find "$DEST" -type l -print -quit)" ] || die "existing $NAME contains a symlink; not backed up, not replaced"
+    BTMP="$(mktemp -d "$BK/.$NAME.prev.XXXXXX")"
+    cp -a --no-dereference -- "$DEST/." "$BTMP/"
+    mv -- "$BTMP" "$BK/$NAME.prev"
+    say "previous $NAME kept in $BK/$NAME.prev"
+  fi
 fi
 
 STAGE="$(mktemp -d "$SK/.$NAME.new.XXXXXX")"

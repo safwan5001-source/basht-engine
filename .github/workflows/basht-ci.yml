@@ -37,6 +37,13 @@ jobs:
         run: python3 -m pip install --disable-pip-version-check openpyxl python-docx
       - name: Install shellcheck
         run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Office venv (hash-locked, as in the image) and OCR for the extractor tests
+        run: |
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng
+          python3 -m venv "$RUNNER_TEMP/basht-office"
+          "$RUNNER_TEMP/basht-office/bin/pip" install --disable-pip-version-check --no-deps --require-hashes \
+            --only-binary=:all: -r tools/office/requirements.txt
+          echo "OFFICE_PYTHON=$RUNNER_TEMP/basht-office/bin/python" >> "$GITHUB_ENV"
       - name: BASHT CI (offline suite + pinned OpenClaw checks)
         run: bash scripts/ci-local.sh --with-openclaw
       - name: Summary
