@@ -50,6 +50,17 @@ function audit(ev) {
   try { appendFileSync(join(G.audit, 'events.jsonl'), JSON.stringify(rec) + '\n', { mode: 0o600 }); } catch { /* the stderr line stays */ }
 }
 
+// P3-R M4: a failure that repeats every tick is logged once per path and error, then at most once an hour (state survives ticks).
+function auditOnce(event, path, extra) {
+  const f = join(G.audit, 'failures.json'); let seen = {};
+  try { seen = JSON.parse(readFileSync(f, 'utf8')); } catch { /* first */ }
+  const k = event + '|' + path.slice(0, 300) + '|' + (extra?.error ?? ''); const now = Date.now();
+  if (seen[k] && now - seen[k] < 3_600_000) return;
+  seen[k] = now; const keys = Object.keys(seen); if (keys.length > 1000) for (const x of keys.slice(0, keys.length - 1000)) delete seen[x];
+  try { writeFileSync(f, JSON.stringify(seen), { mode: 0o600 }); } catch { /* best effort */ }
+  audit({ event, path: path.slice(0, 300), ...extra });
+}
+
 // A path the sandbox user can read/traverse anyway ("other" bits only: stricter than the truth, never looser).
 function worldAccessible(p) {
   let cur = p;
@@ -58,6 +69,9 @@ function worldAccessible(p) {
   }
   let st; try { st = statSync(cur); } catch { return false; }
   if (!(st.mode & (st.isDirectory() ? 0o005 : 0o004))) return false;
+  // P3-R M3: world-readable is not enough — a target the GATEWAY user (or anyone but root) can write would let the sandbox user use
+  // the link as a write/read channel into gateway-controlled data. Keep only root-owned targets nobody else can write.
+  if (st.uid !== 0 || (st.mode & 0o022)) return false;
   for (let d = dirname(cur); ; d = dirname(d)) {
     try { if (!(statSync(d).mode & 0o001)) return false; } catch { return false; }
     if (d === dirname(d)) break;
@@ -83,8 +97,9 @@ function quarantineLink(base, name, rel) {
   const { outside, resolved } = classifyLink(logical, target);
   if (!outside) return;
   let owner = null; try { owner = lstatSync(src).uid; } catch { /* gone */ }
-  const dest = join(G.quarantine, `${new Date().toISOString().replace(/[-:.]/g, '')}-${randomBytes(3).toString('hex')}-${name.replace(/[^\w.-]/g, '_')}`);
-  try { renameSync(src, dest); } catch (e) { audit({ event: 'symlink-quarantine-failed', path: [...rel, name].join('/'), target, error: e.code }); return; }
+  // P3-R M4: the quarantine name is bounded (a 240-character link name used to fail with ENAMETOOLONG every tick)
+  const dest = join(G.quarantine, `${new Date().toISOString().replace(/[-:.]/g, '')}-${randomBytes(3).toString('hex')}-${name.replace(/[^\w.-]/g, '_').slice(0, 64)}`);
+  try { renameSync(src, dest); } catch (e) { auditOnce('symlink-quarantine-failed', [...rel, name].join('/'), { target: String(target).slice(0, 200), error: e.code }); return; }
   G.quarantined++;
   let still = false; try { still = lstatSync(dest).isSymbolicLink(); } catch { /* gone */ }
   if (!still) {   // the name was swapped for something else between the check and the rename: put it back, untouched

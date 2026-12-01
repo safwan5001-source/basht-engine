@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 // basht-hq — hq__* tools executed BY THE PLUGIN against the control plane (gateway principal; P2).
 //
 // hq__egress_request: a new agent asks the OWNER for a temporary egress grant on one domain (P2 item 8). The control plane records
@@ -62,7 +63,9 @@ export function makeOrgTool(def, toolContext, { cp, mainAgentId = 'main' } = {})
         if (def.name === 'hq__task_update') r = await cp.taskTransition(agentId, { session_key: sessionKey, to_state: params.status, note: params.note });
         else if (def.name === 'hq__task_report') r = await cp.taskReport(agentId, { session_key: sessionKey, summary: String(params.summary ?? ''), outcome: params.outcome, artifacts: Array.isArray(params.artifacts) ? params.artifacts.map(String) : [] });
         else if (def.name === 'hq__task_delegate') r = await cp.taskDelegate(agentId, { tenant_id: params.tenant_id, assignee: params.assignee, title: params.title, brief: params.brief, parent_task_id: params.parent_task_id,
-          idempotency_key: params.idempotency_key ?? ('dlg-' + String(toolCallId).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 60).padEnd(8, '0')) });
+          // P3-R M6: the key covers the call AND its content, so a replay with a changed brief is a different request (the CP
+          // also refuses a reused key with a different brief)
+          idempotency_key: params.idempotency_key ?? ('dlg-' + createHash('sha256').update([toolCallId, params.tenant_id, params.assignee, params.title, params.brief].join('\u0000')).digest('hex').slice(0, 40)) });
         else r = await cp.orgStatus(agentId);
         return textResult({ ok: true, result: r });
       } catch (e) { return textResult({ ok: false, refused: 'CP_' + String(e?.code ?? 'error').toUpperCase(), error: 'the control plane refused (' + (e?.code ?? e?.status ?? 'error') + ')' }); }

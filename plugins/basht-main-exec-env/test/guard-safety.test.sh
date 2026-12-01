@@ -44,6 +44,15 @@ g; grep -q '"event":"identity-changed".*"file":"SOUL.md"' "$D/.basht-sandbox-aud
 [ "$(cat "$WS/SOUL.md")" = "soul v2 (owner asked)" ] && ok "edit kept (detection only)" || ko "edit reverted"
 g; [ "$(grep -c '"file":"SOUL.md"' "$D/.basht-sandbox-audit/events.jsonl")" = 1 ] && ok "a change is logged once" || ko "duplicate identity events"
 
+# P3-R M3: a world-readable target the GATEWAY user can write is not "harmless" under the private policy -> quarantined
+echo gw-writable > "$T/gwfile"; chown "$GW" "$T/gwfile"; chmod 0644 "$T/gwfile"; chmod o+x "$T"
+sbx "ln -s '$T/gwfile' '$WS/memory/gw.md'" && g; [ ! -L "$WS/memory/gw.md" ] && ok "link to a gateway-writable world-readable file quarantined (M3)" || ko "M3: link kept"
+# a root-owned, non-writable system binary (venv-style link) is kept under the private policy
+sbx "ln -s /bin/sh '$WS/venv-sh'" && g; [ -L "$WS/venv-sh" ] && ok "root-owned read-only system target kept (private policy)" || ko "venv-style link removed"
+# P3-R M4: a 240-character link name is quarantined (bounded quarantine name), not retried forever
+LONG="$(printf 'x%.0s' $(seq 1 240))"
+sbx "ln -s '$ST/openclaw.json' '$WS/memory/$LONG'" && g; [ ! -L "$WS/memory/$LONG" ] && ok "long-named link quarantined (M4)" || ko "M4: long name kept"
+
 # the guard refuses a symlinked audit dir
 rm -rf "$D/.basht-sandbox-audit"; mkdir "$T/elsewhere"; ln -s "$T/elsewhere" "$D/.basht-sandbox-audit"
 if g; then ko "symlinked audit dir must be refused"; else grep -q "must not be a symlink" "$T/err" && ok "symlinked audit dir refused" || ko "refusal message"; fi

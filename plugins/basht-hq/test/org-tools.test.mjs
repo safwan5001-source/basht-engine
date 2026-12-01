@@ -12,7 +12,11 @@ test('org tools: BASHT delegates and reads the board; specialists cannot', async
   const cp = fakeCp();
   const d = await tool('hq__task_delegate', { agentId: 'main', sessionKey: 'agent:main:app:owner' }, cp).execute('call-1', { tenant_id: 'alpha', assignee: 'mizan', title: 'Q4', brief: 'do it' });
   assert.equal(res(d).ok, true); assert.equal(cp.calls[0][0], 'delegate'); assert.equal(cp.calls[0][1], 'main');
-  assert.match(cp.calls[0][2].idempotency_key, /^dlg-call-1/, 'idempotent per tool call (a retried call never delegates twice)');
+  assert.match(cp.calls[0][2].idempotency_key, /^dlg-[0-9a-f]{40}$/);
+  await tool('hq__task_delegate', { agentId: 'main' }, cp).execute('call-1', { tenant_id: 'alpha', assignee: 'mizan', title: 'Q4', brief: 'do it' });
+  await tool('hq__task_delegate', { agentId: 'main' }, cp).execute('call-1', { tenant_id: 'alpha', assignee: 'mizan', title: 'Q4', brief: 'changed' });
+  const keys = cp.calls.filter((c) => c[0] === 'delegate').map((c) => c[2].idempotency_key);
+  assert.equal(keys[0], keys[1], 'a retried identical call reuses its key'); assert.notEqual(keys[1], keys[2], 'a changed brief is a new key (P3-R M6)');
   assert.equal(res(await tool('hq__org_status', { agentId: 'main' }, cp).execute('c2', {})).ok, true);
   for (const name of ['hq__task_delegate', 'hq__org_status']) {
     const r = res(await tool(name, { agentId: 'mizan', sessionKey: 'agent:mizan:hook:hq:x' }, cp).execute('c3', { tenant_id: 'alpha', assignee: 'rawaj', title: 't', brief: 'b' }));
