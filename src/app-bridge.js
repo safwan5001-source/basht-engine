@@ -56,7 +56,7 @@ import { createLiveRoutes } from "./app-bridge-live.js";
 import { FEATURES, REASONS, normalizeSpeechProviderId, readVoiceGuard, speakStatus } from "./app-bridge-voice.js";
 import { createSigningVerifier } from "./app-bridge-signing.js";
 import { createRunsProbe } from "./app-bridge-runs.js";
-import { EXTRA_FEATURES, attachmentLimits, resumeGuardConfigured, wrapperCommit } from "./app-bridge-status.js";
+import { EXTRA_FEATURES, SEARCH_SCOPE_FEATURES, attachmentLimits, resumeGuardConfigured, wrapperCommit } from "./app-bridge-status.js";
 import { createAppControl } from "./app-control.js";
 import { SEND_BODY_LIMIT, cleanLiveText, createRefCache, checkMediaFile, extractMedia, mediaRoots, parseImages, publicMedia, registerMediaRoute, turnContent } from "./app-bridge-media.js";
 import { CURSOR_RE, STEPS_EVERY_MS, anchoredPage, cleanSnippet, createResetLedger, isResetRow, registerConvoRoutes, rowId, stepsFrom } from "./app-bridge-convo.js";
@@ -312,7 +312,7 @@ async function readCompletionStream(body, onText, onEngineRunId) {
  * @returns {import("express").Router | null} null when the bridge is not enabled
  */
 export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, log, fetchImpl = fetch, now = Date.now, gatewayCall: rawGatewayCall, link,
-  writeLink, stateDir, workspaceDir, transcribe, transcribeTimeoutMs = TRANSCRIBE_TIMEOUT_MS, signing, env = process.env, recentAcceptMs, threadsGate }) {
+  writeLink, stateDir, workspaceDir, transcribe, transcribeTimeoutMs = TRANSCRIBE_TIMEOUT_MS, signing, env = process.env, recentAcceptMs, threadsGate, searchDeadlineMs }) {
   const appToken = String(token ?? "").trim();
   if (appToken.length < MIN_TOKEN_LENGTH) return null;
   // B4: independent conversations. OFF unless BASHT_THREADS=on: then nothing below behaves differently from before batch 4.
@@ -423,10 +423,11 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   }
 
   /** Every session row, paged (the gateway caps one page at 100): an allowed conversation must never fall off a truncated page. */
-  async function allSessions() {
+  async function allSessions({ expired } = {}) {
     const rows = [];
     let offset = 0;
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      if (page > 0 && expired?.()) { rows.partial = true; break; } // B6 search deadline: the rows read so far, flagged
       const d = await invoke("sessions_list", { limit: 100, offset, excludeSubagents: true });
       const batch = Array.isArray(d.sessions) ? d.sessions : [];
       rows.push(...batch);
@@ -450,7 +451,7 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
     res.json({
       ok: true, appSession: APP_SESSION_KEY, link: link ? link.status() : { state: "off" },
       // FEATURES is the shared voice contract with the app (src/fixtures/voice-contract.json); EXTRA_FEATURES are the non-voice ids after it
-      features: [...FEATURES, ...EXTRA_FEATURES, ...(threadsOpen() ? THREAD_FEATURES : [])],
+      features: [...FEATURES, ...EXTRA_FEATURES, ...(threadsOpen() ? [...SEARCH_SCOPE_FEATURES, ...THREAD_FEATURES] : [])],
       wrapper: { commit: wrapperCommit(env) }, // 12 hex characters of the build's commit, or null; nothing else from the environment
       attachments: attachmentLimits(), // the limits /send and /media enforce (bytes), from the real constants
       voice: { ...speakStatus(guard, { linkUp: link?.isUp?.() === true, toolPath: !!speechDir }), warnings: guard.warnings },
@@ -1041,7 +1042,7 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
         return serial(() => (gone || res.destroyed || res.writableEnded ? undefined : convo.reset(res)));
       });
     });
-    registerThreadRoutes(router, { link, writeLink, gatewayCall, now, log, gate, legacySerial: serial, legacyResetActive: () => resetState.active,
+    registerThreadRoutes(router, { link, writeLink, gatewayCall, now, log, gate, searchDeadlineMs, legacySerial: serial, legacyResetActive: () => resetState.active,
       // the legacy conversation's paging across resets: the same ledger cursor and anchoredPage() as legacy /history (Codex f0b6276)
       legacyHistory: {
         page: (cursor) => (gatewayCall ? anchoredPage(convoCtx, APP_SESSION_KEY, cursor, "before") : Promise.reject(Object.assign(new Error("no gatewayCall"), { code: "link_down" }))),
@@ -1053,6 +1054,16 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
       boot: () => link?.epoch ?? writeLink?.epoch ?? null,
       mapRows: (key, rows) => mapRows(key, rows, false, { thread: true }),
       messageText, cleanLiveText, cleanSnippet,
+      // B6 search.scope.v2: the extra keys POST /threads/search may query for `include`, from the SAME policy as legacy readableKeys():
+      // the owner's own direct WhatsApp chat(s) (isReadable: exact key shape, owners from the gateway config) and the main session
+      // only while it is owner-only. Never a group, another contact, another agent, nor anything the caller sent.
+      searchScope: async ({ whatsapp = false, main = false, expired } = {}) => {
+        const { owners, mainReadable } = readPolicyFromConfig(configPath);
+        const rows = whatsapp && owners.length ? await allSessions({ expired }) : [];
+        const keys = rows.map((r) => String(r?.key ?? ""))
+          .filter((k) => k.startsWith("agent:main:whatsapp:") && k !== APP_SESSION_KEY && k !== MAIN_SESSION_KEY && isReadable({ key: k }, owners, false));
+        return { whatsapp: [...new Set(keys)], main: main && mainReadable ? MAIN_SESSION_KEY : null, partial: rows.partial === true };
+      },
       models: { mapModel, modelRef, levelIds },
       media: { ...mediaCtx, gatewayCall, cache: refs, log } });
   }

@@ -499,7 +499,52 @@ The admin link now also closes `sessions.describe` to `{key: <qualified app key>
 | `GET /threads/state?tids=a,b` (≤ 100) | Engine state per conversation from `sessions.describe` over the link (works on archived keys, E7): `{exists, archived, archiveReason, lastActivityAt, hasActiveRun}`, `{exists:false}`, or `{unknown:true}` when it could not be read (never "not archived") |
 | `POST /threads/:tid/restore` | Explicit owner action: `sessions.patch {key, archived:false, expectedSessionId}` (restore needs it, lab P3; pinning does not). `{restored}` |
 | `POST /threads/legacy/reset` | The explicit reset of the legacy conversation (the API refuses legacy `/new` while threads are on, F-I9): the same reset as `/new` (`sessions.reset {key: agent:main:app:owner, reason:"new"}`, nothing deleted, the earlier-rows ledger), under the send mutex and the global cap (`409 busy` with `busyThread` while any app conversation runs) and in the legacy settings queue. Only `legacy` |
-| `POST /threads/search {q, tids[≤500]}` | `sessions.search` in batches of 100 qualified keys; results carry `tid`, never a key; `truncated` |
+| `POST /threads/search {q, tids[≤500], include?}` | `sessions.search` in batches of 100 qualified keys; results carry `tid`, never a key; `truncated`. With `include` (non-empty, feature `search.scope.v2`, B6) see "Search scope v2" below |
+
+#### Search scope v2 (`search.scope.v2`, B6)
+
+`POST /threads/search {q, tids?, include?}` — `q` 1–200 characters (control characters become spaces), `tids` 0–500 (**may be empty or
+omitted when `include` is non-empty**), `include` a non-empty array of `"whatsapp_owner"` and/or `"main"` (anything else, a session
+key included, is `400 bad_request`/`bad_include`). A body without `include` (or with `include: []`) is the B4 body and behaves exactly
+as before: no `source` on the rows, batches of 100, limit 20, `tids` required. The API uses the extension only when `/status` lists
+`search.scope.v2` (listed with the thread routes, just before `sessions.multi.v1`).
+
+```
+reply: { ok: true, results: Result[], truncated: boolean, indexing?: true }
+Result: { source: "app" | "whatsapp_owner" | "main", tid: string | null,   // tid only for app
+          messageId, role: "user"|"assistant", at: number(ms), snippet }
+```
+
+- **Keys are the bridge's, never the caller's.** The allowed set of one request is built here: the app keys from `tids`
+  (`src/thread-keys.js`), plus, for `whatsapp_owner`, the sessions of the gateway's session list that `isReadable()` accepts as the
+  owner's own direct WhatsApp chat (exact `agent:main:whatsapp:[<account>:]direct:<owner number>`, owners from
+  `commands.ownerAllowFrom` of the gateway config, the same policy as legacy `readableKeys()`), plus, for `main`,
+  `agent:main:main` **only while `mainIsOwnerOnly()`** (otherwise other senders' direct messages may sit in it). Groups, other
+  contacts, other agents and any other key are never queried; a result whose `sessionKey` is not in the allowed set of its own
+  `sessions.search` batch is dropped silently. No owner configured: no WhatsApp key.
+- Order of keys: WhatsApp chat(s), main, then the app threads; **≤ 200 keys per `sessions.search` call** (`limit` 25 each). Unlike the
+  B4 body there is no early stop: all batches run, rows are sorted newest first (`at`), cut to **25**; `truncated` is true when more
+  than 25 were found or a call returned its whole limit. `indexing: true` is passed through when the engine says its index is
+  still being built (absent otherwise).
+- **Snippets** (`src/snippet-redact.js`, exported as `redactSnippet` / `safeSearchSnippet` so the API can apply the same rules):
+  the existing `cleanSnippet` plus redaction. Input is capped at 4096 characters before redaction (cost is linear: 200 KB of
+  adversarial text is handled in well under 50 ms); zero-width and bidi controls (not ZWNJ/ZWJ/LRM/RLM) are removed first.
+  Absolute container paths (`/data/…`, `/app/…`, `/tmp/…`, and `/home`, `/root`, `/var`, `/etc`, `/opt`, `/usr`, `/mnt`, `/srv`,
+  `/proc`, `/run`, `/workspace`, `~/…`, `file:///…`) become `…` after ANY character that is not a letter, digit, `/`, `.` or `-`
+  (`path:/data/x`, `a>/app/x`, `،/data/x`). Secret-looking material becomes `•••`: `NAME=value` where the name contains
+  KEY/TOKEN/SECRET/PASSWORD/PASSWD/PWD/CREDENTIAL (also Arabic names such as كلمة السر, كلمة المرور, مفتاح, رمز, توكن),
+  `name: value` for password/passwd/pwd/secret/token/api_key/apikey/access_key/private_key/credential/auth names, two-word
+  `api key:` / `private key =`, `Authorization: <Token|Bearer|Basic|Digest> <value>`, `"name": "value"` JSON pairs, Bearer/Basic
+  credentials, `sk-`/`ghp_`/`github_pat_`/`xox*`/`AKIA`/`AIza`/JWT/private-key shapes, URLs with `user:pass@`, and hex runs of 24+
+  or base64 runs of 32+ characters (a UUID or a hyphenated slug without digits is kept). Redaction runs before the 300-character
+  cut. A snippet with no letter or digit left is empty and the result is dropped. This applies to the B4 body as well.
+- **Rate limit**: the B4 body keeps **30 a minute**; the extended body has its own window of **120 a minute** (the API's Arabic
+  query expansion sends up to 4 searches per user search). Requests refused for their shape do not count; the excess is
+  `429 rate_limited`. Nothing about the query, the snippets or the conversations is logged (counts and codes only).
+- **Deadline** (extended body): an overall budget of ~25 s, checked between `sessions.search` batches and between session-list
+  pages. On expiry, or when a batch after the first one fails, the answer is what was gathered with `truncated: true` (the allowed
+  key set is never widened); only when nothing could be read is it an error (`502 engine_unavailable`, also when the session list
+  cannot be read for `whatsapp_owner`).
 
 Settings of the `legacy` tid share the legacy routes' one queue (and forget the legacy describe cache); a thread send to `legacy`
 is `409 busy` while legacy `/new` is under way. An unavailable model is `400 model_unavailable`, as on the legacy route.
@@ -640,7 +685,7 @@ run view likewise keeps the first final reply text; a notice never replaces it (
 
 ### `/status` (flag on only)
 
-`features` gains `sessions.multi.v1`, `send.ws.v1`, `events.thread.v1`; `writeLinkProfile` (`"A"` today, D-B4-10); `threads:
+`features` gains `search.scope.v2` (B6), `sessions.multi.v1`, `send.ws.v1`, `events.thread.v1` (in that order, at the end); `writeLinkProfile` (`"A"` today, D-B4-10); `threads:
 {writeLink: "up"|"down"|…, definiteRefusals: [...], resumeGuard: {configured: true|false|null}}` (`configured` = the D-B4-9 guard
 is in the gateway config with its entry enabled and conversation access granted; a boolean read of the config file only;
 "configured" is not "loaded": `openclaw plugins list` stays the gate check).

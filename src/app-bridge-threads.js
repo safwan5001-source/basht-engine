@@ -11,13 +11,16 @@
 //   GET/POST /threads/:tid/{model,thinking,fast}         per-conversation settings (sessions.describe / sessions.patch)
 //   GET  /threads/state?tids=a,b                         engine state of ≤100 conversations (archived, active run, last activity)
 //   POST /threads/:tid/restore                           an archived conversation back to active (explicit owner action)
-//   POST /threads/search {q, tids[]}                     sessions.search over the given conversations; results carry tid, never a key
+//   POST /threads/search {q, tids[], include?}           sessions.search over the given conversations (+ the owner's direct WhatsApp
+//                                                        chat and/or the main session with include, feature search.scope.v2); results
+//                                                        carry source and tid (null off-app), never a key
 //
 // `tid` is "legacy" (the existing app conversation, agent:main:app:owner) or 32 lowercase hex. The bridge builds the keys itself
 // (src/thread-keys.js) and never forwards one it was given. Nothing here is retried, and nothing is ever re-sent on its own.
 import crypto from "node:crypto";
 import { mediaHandler, parseImages } from "./app-bridge-media.js";
 import { isResetRow, stepsFrom } from "./app-bridge-convo.js";
+import { safeSearchSnippet } from "./snippet-redact.js";
 import { CHAT_HISTORY_MAX, SESSIONS_CAP_PARAMS } from "./gateway-link.js";
 import { CLIENT_MSG_ID_RE, DEFINITE_REFUSALS, commandRefusal, isClientMsgId, parseTid, threadKeys, threadOfKey } from "./thread-keys.js";
 
@@ -41,6 +44,13 @@ const MAX_MESSAGE_CHARS = 8000;
 const MAX_SEARCH_TIDS = 500;
 const SEARCH_BATCH = 100;
 const SEARCH_LIMIT = 20;
+// B6 (search.scope.v2): the extended body (`include`) uses these; the B4 body keeps the two constants above exactly
+export const SEARCH_BATCH_V2 = 200;
+export const SEARCH_LIMIT_V2 = 25;
+export const SEARCH_PER_MINUTE = 30; // the B4 body: as the legacy GET/POST /search
+export const SEARCH_PER_MINUTE_V2 = 120; // the extended body: the API's Arabic query expansion sends up to 4 searches per user search
+export const SEARCH_DEADLINE_MS = 25_000; // overall budget of one extended search (checked between batches and session-list pages)
+export const SEARCH_SOURCES = Object.freeze(["whatsapp_owner", "main"]);
 const MESSAGE_ID_RE = /^[A-Za-z0-9_-]{6,100}$/;
 const LEGACY_CURSOR_RE = /^[A-Za-z0-9_-]{6,100}(?:\.[A-Za-z0-9_-]{6,100})?$/; // = app-bridge-convo.js CURSOR_RE
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -482,28 +492,76 @@ export function registerThreadRoutes(router, ctx) {
     }
   }
 
+  // POST /threads/search {q, tids[], include?}. Without `include` (or an empty one) this is the B4 route exactly: batches of 100,
+  // limit 20, early stop. With `include` (feature "search.scope.v2", B6) the owner's direct WhatsApp chat and/or the main session are
+  // searched too: their keys are built HERE (ctx.searchScope, the legacy readableKeys() policy), never taken from the caller, and
+  // every result must name a key of the exact allowed set built for THIS request, or it is dropped silently.
+  const searchTimes = { v1: [], v2: [] }; // separate windows: the extended body must not eat the old body's 30 a minute
+  const searchDeadlineMs = ctx.searchDeadlineMs ?? SEARCH_DEADLINE_MS;
   router.post("/threads/search", async (req, res) => {
     const q = typeof req.body?.q === "string" ? req.body.q.replace(/[\u0000-\u001f\u007f]/g, " ").trim() : "";
-    const tids = req.body?.tids;
-    if (!q || q.length > 200 || !Array.isArray(tids) || !tids.length || tids.length > MAX_SEARCH_TIDS) return bad(res);
+    const include = req.body?.include;
+    const scoped = include !== undefined && include !== null && !(Array.isArray(include) && include.length === 0);
+    let sources = [];
+    if (scoped) {
+      if (!Array.isArray(include) || include.length > 4 || !include.every((s) => SEARCH_SOURCES.includes(s))) return bad(res, "bad_include");
+      sources = [...new Set(include)];
+    }
+    const tids = scoped && (req.body?.tids === undefined || req.body?.tids === null) ? [] : req.body?.tids;
+    if (!q || q.length > 200 || !Array.isArray(tids) || tids.length > MAX_SEARCH_TIDS || (!tids.length && !scoped)) return bad(res);
     const keys = [];
     for (const t of tids) { const k = threadKeys(t); if (!k) return bad(res, "bad_tid"); if (!keys.some((x) => x.tid === k.tid)) keys.push(k); }
     if (!gatewayCall) return reply(res, 503, "not_available");
+    const t0 = now();
+    const lane = scoped ? "v2" : "v1";
+    searchTimes[lane] = searchTimes[lane].filter((s) => t0 - s < 60_000);
+    if (searchTimes[lane].length >= (scoped ? SEARCH_PER_MINUTE_V2 : SEARCH_PER_MINUTE)) return reply(res, 429, "rate_limited");
+    searchTimes[lane].push(t0);
+    const expired = () => scoped && now() - t0 >= searchDeadlineMs;
+    const limit = scoped ? SEARCH_LIMIT_V2 : SEARCH_LIMIT;
+    const batchSize = scoped ? SEARCH_BATCH_V2 : SEARCH_BATCH;
     try {
+      // the allowed set: key -> { source, tid }. Owner-side keys first (few, and the ones a person looks for), then the app threads.
+      const allowed = new Map();
+      let indexing = false; let cut = false;
+      if (scoped) {
+        const scope = await ctx.searchScope?.({ whatsapp: sources.includes("whatsapp_owner"), main: sources.includes("main"), expired });
+        if (scope?.partial === true) cut = true; // the session list was not read to its end: the answer is never claimed complete
+        const add = (key, source) => { if (typeof key === "string" && key && !allowed.has(key)) allowed.set(key, { source, tid: null }); };
+        if (sources.includes("whatsapp_owner")) for (const key of Array.isArray(scope?.whatsapp) ? scope.whatsapp : []) add(key, "whatsapp_owner");
+        if (sources.includes("main") && scope?.main) add(scope.main, "main");
+      }
+      for (const k of keys) if (!allowed.has(k.qualified)) allowed.set(k.qualified, { source: "app", tid: k.tid });
+      const all = [...allowed.keys()];
+      if (!all.length) return res.json({ ok: true, results: [], truncated: false });
       const results = [];
       let i = 0;
-      for (; i < keys.length && results.length < SEARCH_LIMIT; i += SEARCH_BATCH) {
-        const batch = keys.slice(i, i + SEARCH_BATCH);
-        const byKey = new Map(batch.map((k) => [k.qualified, k.tid]));
-        const r = await gatewayCall("sessions.search", { query: q, sessionKeys: [...byKey.keys()], limit: SEARCH_LIMIT });
-        for (const x of Array.isArray(r?.results) ? r.results : []) {
-          const tid = byKey.get(x?.sessionKey);
-          if (!tid || (x.role !== "user" && x.role !== "assistant") || !MESSAGE_ID_RE.test(String(x.messageId))) continue;
-          const snippet = ctx.cleanSnippet(x.snippet);
-          if (snippet) results.push({ tid, messageId: x.messageId, role: x.role, at: Number(x.timestamp) || 0, snippet });
+      for (; i < all.length && (scoped || results.length < limit); i += batchSize) {
+        if (i > 0 && expired()) { cut = true; break; } // out of time: what was gathered so far, flagged truncated (never unscoped)
+        const batch = all.slice(i, i + batchSize);
+        let r;
+        try { r = await gatewayCall("sessions.search", { query: q, sessionKeys: batch, limit }); } catch (err) {
+          if (!scoped || i === 0) throw err; // nothing could be read: the usual error; a later batch failing keeps what was gathered
+          log?.warn?.("app-bridge", `threads search: batch failed (${err?.code ?? "error"}), partial answer`);
+          cut = true; break;
+        }
+        if (r?.indexing === true) indexing = true;
+        const rows = Array.isArray(r?.results) ? r.results : [];
+        if (scoped && rows.length >= limit) cut = true; // this call may have had more to give
+        const inBatch = new Set(batch);
+        for (const x of rows) {
+          const hit = typeof x?.sessionKey === "string" && inBatch.has(x.sessionKey) ? allowed.get(x.sessionKey) : undefined;
+          if (!hit || (x.role !== "user" && x.role !== "assistant") || !MESSAGE_ID_RE.test(String(x.messageId))) continue;
+          const snippet = safeSearchSnippet(x.snippet, ctx.cleanSnippet);
+          if (!snippet) continue;
+          const row = { tid: hit.tid, messageId: x.messageId, role: x.role, at: Number(x.timestamp) || 0, snippet };
+          results.push(scoped ? { source: hit.source, ...row } : row);
         }
       }
-      res.json({ ok: true, results: results.slice(0, SEARCH_LIMIT), truncated: i < keys.length });
+      // scoped: newest first across all sources (the sort is stable: equal times keep the owner-side-first order)
+      if (scoped) results.sort((a, b) => b.at - a.at);
+      const truncated = scoped ? results.length > limit || cut || i < all.length : i < all.length;
+      res.json({ ok: true, results: results.slice(0, limit), truncated, ...(indexing ? { indexing: true } : {}) });
     } catch (err) {
       if (err?.refused) return reply(res, 400, "rejected");
       failRead(res, err, "search");

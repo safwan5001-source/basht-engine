@@ -16,6 +16,13 @@ export const EXTRA_FEATURES = Object.freeze([
   "search.post.v1", // POST /search {q}: the same search with the query in the body (GET /search?q= keeps working)
 ]);
 
+/**
+ * B6: ids that exist only while the independent-conversation routes are mounted (BASHT_THREADS on and the readiness gate open); the
+ * bridge puts them just before THREAD_FEATURES (src/thread-keys.js), so the thread ids stay last.
+ *   search.scope.v2  POST /threads/search {q, tids[], include?: ("whatsapp_owner"|"main")[]}: results carry `source` and `tid|null`
+ */
+export const SEARCH_SCOPE_FEATURES = Object.freeze(["search.scope.v2"]);
+
 const GUARD_ID = "basht-resume-guard";
 /**
  * B4 (flag on only): is the D-B4-9 resume guard CONFIGURED in the gateway config (a load path ending in the guard file, its entry

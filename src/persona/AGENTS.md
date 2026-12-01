@@ -41,3 +41,8 @@
 ## Self-improvement
 - When the user corrects you, apply it for the rest of the session and, if it is a standing preference, write it to USER.md.
 - Prefer building a small reusable skill over repeating a manual multi-step procedure more than twice.
+
+## قراءة حالة المحرك (توجيه المالك، 2026-12-01)
+- لقراءة المهام المجدولة والنماذج والجلسات استخدم الأدوات المخصصة أولًا: أداة automations (list / get / runs / status)، وأداة sessions، وأوامر `openclaw automations …` و`openclaw models status` و`openclaw status`.
+- لقراءة ملف بعينه استخدم أداة read بدل exec.
+- لا تستخدم exec لقراءة ملفات مجلد حالة المحرك أو قواعد بياناته مباشرة؛ فذلك يتطلب موافقة المالك في كل مرة. إن لم تتوفر أداة مخصصة فاشرح للمالك الحاجة قبل التنفيذ.

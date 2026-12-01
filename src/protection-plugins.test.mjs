@@ -1,7 +1,7 @@
 // W2-P: BASHT_PROTECTION_PLUGINS loads/unloads the two protection plugins before the gateway starts (src/protection-plugins.js).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ENTRY_VALUES, GUARD_ID, LOAD_PATHS, THREAD_TOOLS_ID, applyProtectionPlugins, planProtection, pluginFiles, protectionPluginsMode, sameJson } from "./protection-plugins.js";
+import { ENTRY_VALUES, GUARD_ID, LOAD_PATHS, THREAD_TOOLS_ID, applyProtectionPlugins, mergeOwned, ownedInPlace, planProtection, pluginFiles, protectionPluginsMode, sameJson } from "./protection-plugins.js";
 
 const UNSET = (p) => ({ code: 1, output: JSON.stringify({ ok: false, error: { type: "cli_error", message: `Config path is valid but unset: ${p}. …` } }) });
 const quiet = { info() {}, warn() {} };
@@ -62,11 +62,56 @@ test("on: other load paths and other plugin entries are kept, order kept; values
   assert.equal(again.writes().length, 0);
 });
 
-test("on: a disabled or different entry is set to the exact value", async () => {
-  const f = fakeClaw({ plugins: { load: { paths: [G, T] }, entries: { [GUARD_ID]: { enabled: false }, [THREAD_TOOLS_ID]: { enabled: true, extra: 1 } } } });
+test("on: a disabled entry is merged to enabled (unknown fields kept); an entry with extra fields but the owned ones right is left alone", async () => {
+  const f = fakeClaw({ plugins: { load: { paths: [G, T] }, entries: { [GUARD_ID]: { enabled: false, hooks: { other: 1 }, config: { a: 1 } }, [THREAD_TOOLS_ID]: { enabled: true, extra: 1 } } } });
   const r = await applyProtectionPlugins(f.run, { BASHT_PROTECTION_PLUGINS: "on" }, quiet, { appDir: "/app" });
-  assert.deepEqual(r.written, [`plugins.entries.${GUARD_ID}`, `plugins.entries.${THREAD_TOOLS_ID}`]);
-  assert.deepEqual(f.cfg.plugins.entries, structuredClone(ENTRY_VALUES));
+  assert.deepEqual(r.written, [`plugins.entries.${GUARD_ID}`], "thread-tools: enabled:true plus an extra field is in place");
+  assert.deepEqual(f.cfg.plugins.entries[GUARD_ID], { enabled: true, hooks: { other: 1, allowConversationAccess: true }, config: { a: 1 } });
+  assert.deepEqual(f.cfg.plugins.entries[THREAD_TOOLS_ID], { enabled: true, extra: 1 });
+  // a disabled thread-tools entry is merged too, an entry without the hooks field gets it
+  const g = fakeClaw({ plugins: { load: { paths: [G, T] }, entries: { [GUARD_ID]: { enabled: true, version: "1" }, [THREAD_TOOLS_ID]: { enabled: false, source: "x" } } } });
+  const r2 = await applyProtectionPlugins(g.run, { BASHT_PROTECTION_PLUGINS: "on" }, quiet, { appDir: "/app" });
+  assert.deepEqual(r2.written, [`plugins.entries.${GUARD_ID}`, `plugins.entries.${THREAD_TOOLS_ID}`]);
+  assert.deepEqual(g.cfg.plugins.entries[GUARD_ID], { enabled: true, version: "1", hooks: { allowConversationAccess: true } });
+  assert.deepEqual(g.cfg.plugins.entries[THREAD_TOOLS_ID], { enabled: true, source: "x" });
+  // enabled as a non-boolean or a hooks field that is not an object does not count as in place
+  const h = fakeClaw({ plugins: { load: { paths: [G, T] }, entries: { [GUARD_ID]: { enabled: "true", hooks: "x" }, [THREAD_TOOLS_ID]: { enabled: 1 } } } });
+  await applyProtectionPlugins(h.run, { BASHT_PROTECTION_PLUGINS: "on" }, quiet, { appDir: "/app" });
+  assert.deepEqual(h.cfg.plugins.entries, structuredClone(ENTRY_VALUES));
+});
+
+test("on: entries OpenClaw added fields to are in place: no write, no validate, and the log says nothing was written (idempotent start)", async () => {
+  const entries = { [GUARD_ID]: { enabled: true, hooks: { allowConversationAccess: true, timeoutMs: 5000 }, installedAt: "2026-12-01", version: "9" },
+    [THREAD_TOOLS_ID]: { enabled: true, installedAt: "2026-12-01", config: {} } };
+  const f = fakeClaw({ plugins: { load: { paths: [G, T] }, entries } });
+  const lines = [];
+  const r = await applyProtectionPlugins(f.run, { BASHT_PROTECTION_PLUGINS: "on" }, { info: (_t, l) => lines.push(l), warn: (_t, l) => lines.push(l) }, { appDir: "/app" });
+  assert.deepEqual(r, { mode: "on", changed: false, written: [] });
+  assert.equal(f.writes().length, 0);
+  assert.ok(!f.calls.some((c) => c[1] === "validate"));
+  assert.deepEqual(lines, ["on: already in place; nothing written"]);
+  assert.deepEqual(f.cfg.plugins.entries, entries);
+  // the plan itself, and the owned-field helpers
+  const cur = { [LOAD_PATHS]: { state: "value", value: [G, T] }, [`plugins.entries.${GUARD_ID}`]: { state: "value", value: entries[GUARD_ID] }, [`plugins.entries.${THREAD_TOOLS_ID}`]: { state: "value", value: entries[THREAD_TOOLS_ID] } };
+  assert.deepEqual(planProtection("on", cur, "/app").writes, []);
+  assert.equal(ownedInPlace({ enabled: true, x: 1 }, { enabled: true }), true);
+  assert.equal(ownedInPlace({ enabled: true, hooks: [] }, { enabled: true, hooks: { a: true } }), false);
+  assert.equal(ownedInPlace({ enabled: true }, { enabled: true, hooks: { a: true } }), false);
+  const have = { enabled: false, keep: { n: 1 } }; const snap = structuredClone(have);
+  assert.deepEqual(mergeOwned(have, { enabled: true, hooks: { a: true } }), { enabled: true, keep: { n: 1 }, hooks: { a: true } });
+  assert.deepEqual(have, snap, "mergeOwned does not change its argument");
+});
+
+test("on: a failed merge write or an invalid config puts back the EXACT prior object (extra fields included)", async () => {
+  const prior = { enabled: false, installedAt: "2026-12-01", hooks: { timeoutMs: 1 } };
+  const before = { plugins: { load: { paths: ["/data/x.mjs"] }, entries: { [GUARD_ID]: prior, [THREAD_TOOLS_ID]: { enabled: false, extra: [1, 2] } } } };
+  for (const opts of [{ failSet: `plugins.entries.${THREAD_TOOLS_ID}` }, { failValidate: true }]) {
+    const f = fakeClaw(before, opts);
+    const r = await applyProtectionPlugins(f.run, { BASHT_PROTECTION_PLUGINS: "on" }, quiet, { appDir: "/app" });
+    assert.equal(r.changed, false); assert.ok(r.error);
+    assert.ok(sameJson(f.cfg, before), JSON.stringify(f.cfg));
+    assert.ok(f.writes().some((c) => c[1] === "set" && c[2] === `plugins.entries.${GUARD_ID}`), "the merge was written before it was put back");
+  }
 });
 
 test("on: a failed read or an unexpected value stops before ANY write", async () => {
@@ -157,4 +202,24 @@ test("restore: when an entry cannot be put back, the load paths are left (no ent
   const r = await applyProtectionPlugins(run, { BASHT_PROTECTION_PLUGINS: "on" }, quiet, { appDir: "/app" });
   assert.equal(r.changed, false);
   assert.deepEqual(f.cfg.plugins.load.paths, [G, T], "paths kept because the entries are still there");
+});
+
+test("on: an entry (or the load paths) holding OpenClaw's __OPENCLAW_REDACTED__ placeholder anywhere is unreadable: stop, nothing written, even when a write would be needed", async () => {
+  const M = "__OPENCLAW_REDACTED__";
+  for (const initial of [
+    { plugins: { load: { paths: [G, T] }, entries: { [GUARD_ID]: { enabled: false, config: { apiKey: M } }, [THREAD_TOOLS_ID]: { enabled: true } } } },
+    { plugins: { load: { paths: [G, T] }, entries: { [GUARD_ID]: { enabled: true, hooks: { allowConversationAccess: true } }, [THREAD_TOOLS_ID]: { enabled: true, nested: { a: [M] } } } } },
+    { plugins: { load: { paths: [G, `/x/${M}.mjs`] }, entries: {} } },
+  ]) {
+    const f = fakeClaw(initial);
+    const r = await applyProtectionPlugins(f.run, { BASHT_PROTECTION_PLUGINS: "on" }, quiet, { appDir: "/app" });
+    assert.equal(r.changed, false); assert.match(r.error, /masked value/);
+    assert.equal(f.writes().length, 0, JSON.stringify(initial));
+    assert.ok(sameJson(f.cfg, initial));
+  }
+  // off is unchanged: it writes only `enabled:false`, never a whole masked object
+  const f = fakeClaw({ plugins: { load: { paths: [G, T] }, entries: { [GUARD_ID]: { enabled: true, config: { k: M } } } } });
+  const r = await applyProtectionPlugins(f.run, { BASHT_PROTECTION_PLUGINS: "off" }, quiet, { appDir: "/app" });
+  assert.equal(f.cfg.plugins.entries[GUARD_ID].enabled, false); assert.equal(f.cfg.plugins.entries[GUARD_ID].config.k, M);
+  assert.ok(r.changed);
 });
