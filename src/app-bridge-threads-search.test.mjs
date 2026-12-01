@@ -488,6 +488,23 @@ test("deadline: the session-list paging stops at the deadline: the pages read ar
   } finally { await full.close(); }
 });
 
+test("deadline: nothing readable in time and no app keys is truncated:true, never a definitive empty answer (Codex P2)", async () => {
+  const many = [...Array.from({ length: 250 }, (_, i) => rowOf(`agent:main:cron:job${i}`)), rowOf(OWNER_DM)]; // the WhatsApp row is on the last page
+  const b = await bridge({ rows: many, pages: 100, listDelayMs: 80, searchDeadlineMs: 100 });
+  try {
+    const r = await b.search({ q: "hello", tids: [], include: ["whatsapp_owner"] });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(r.json.results, []);
+    assert.equal(r.json.truncated, true, "an unfinished session list is never a complete 'no matches'");
+    assert.equal(b.searches.length, 0, "no search call without a key");
+  } finally { await b.close(); }
+  const full = await bridge({ rows: many, pages: 100 });
+  try {
+    const r = await full.search({ q: "hello", tids: [], include: ["whatsapp_owner"] });
+    assert.equal(r.json.truncated, false); assert.deepEqual(full.searches[0].sessionKeys, [OWNER_DM]);
+  } finally { await full.close(); }
+});
+
 // ---------------------------------------------------------------- redaction cost ---------------------------------------------------
 
 test("redaction cost: 200 KB adversarial strings are handled in under 50 ms each (input capped at 4096 characters, patterns linear)", () => {

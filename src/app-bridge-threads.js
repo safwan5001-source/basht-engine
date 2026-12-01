@@ -536,7 +536,7 @@ export function registerThreadRoutes(router, ctx) {
       }
       for (const k of keys) if (!allowed.has(k.qualified)) allowed.set(k.qualified, { source: "app", tid: k.tid });
       const all = [...allowed.keys()];
-      if (!all.length) return res.json({ ok: true, results: [], truncated: false });
+      if (!all.length) return res.json({ ok: true, results: [], truncated: cut }); // an incomplete session list with nothing found is never a definitive "no matches"
       const results = [];
       let i = 0;
       for (; i < all.length && (scoped || results.length < limit); i += batchSize) {
