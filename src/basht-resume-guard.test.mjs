@@ -335,7 +335,7 @@ test("C2: block_on_resume blocks unknown runs too; approve_sensitive keeps askin
 // ---- unchanged behaviour ----
 
 test("BUG-4: no config surface: the registered plugin always runs the built-in defaults, whatever pluginConfig says", () => {
-  const IDS = ["automations.write", "daftra.execute_tools", "daftra.report_gap", "gateway.write", "message.send", "other.execute_tools", "plugins.write", "session.delegate", "sessions.write"];
+  const IDS = ["automations.write", "daftra.execute_tools", "daftra.report_gap", "gateway.write", "message.send", "other.execute_tools", "plugins.write", "secrets.write", "session.delegate", "sessions.write"];
   assert.deepEqual(Object.keys(SENSITIVE_CATALOG).sort(), IDS);
   assert.deepEqual({ ...DEFAULT_CONFIG, sensitive: [...DEFAULT_CONFIG.sensitive].sort() }, { mode: "approve_on_resume", sensitive: IDS, injectIdempotencyKey: false });
   const hooks = {};
@@ -874,4 +874,50 @@ test("PR #63 N1: the note of THIS run is never stripped by text an attacker cont
   // before_agent_run never strips, even the exact framing (embedded / CLI runners have no projection)
   h.before_agent_run({ prompt: PROJ(`[user]\n${NOTE_BOTH}`, "make an invoice"), messages: [] }, { runId: "n4", trigger: "user", sessionKey: KEY });
   assert.equal(state(h, "n4", "user"), "ASK", "before_agent_run: the prompt as it is");
+});
+
+test("owner decision (D-B4-13 item 3): deleting a stored secret is asked in an owner turn and BLOCKED elsewhere, fresh or resumed", () => {
+  const h = createGuard({ ...DEFAULT_CONFIG, roots: R5 });
+  fresh(h);
+  for (const tool of ["secrets", "mcp__openclaw__secrets", "SECRETS"]) {
+    for (const params of [{ action: "delete", name: "DAFTRA_API_KEY" }, { action: "rotate", name: "X" }, { name: "X" }, null, "delete"]) {
+      const u = tamperIn(h, tool, params, "user");
+      assert.ok(u?.requireApproval, `asked: ${tool} ${JSON.stringify(params)}`);
+      assert.equal(u.requireApproval.title, "حذف سر مخزّن");
+      assert.deepEqual(u.requireApproval.allowedDecisions, ["allow-once", "deny"]); assert.equal(u.requireApproval.severity, "critical");
+      for (const trigger of ["event", "cron", "memory", undefined]) {
+        const r = tamperIn(h, tool, params, trigger);
+        assert.equal(r?.block, true, `blocked: ${tool} ${trigger}`);
+        assert.match(r.blockReason, /secret/);
+      }
+    }
+  }
+  // an inherited `action` (prototype) is not an own action: unreadable, so asked
+  assert.ok(tamperIn(h, "secrets", Object.create({ action: "list" }), "user")?.requireApproval);
+  // list (metadata) is never gated; request is gated only in a run that is not a proven fresh owner turn
+  for (const trigger of RUNS) assert.equal(decision(tamperIn(h, "secrets", { action: "list" }, trigger)), undefined, `list ${trigger}`);
+  assert.equal(decision(tamperIn(h, "secrets", { action: "request", name: "DAFTRA_API_KEY" }, "user")), undefined);
+  const g = createGuard({ ...DEFAULT_CONFIG, roots: R5 });
+  resume(g, "r9");
+  assert.ok(gated(g.before_tool_call({ toolName: "secrets", params: { action: "request", name: "X" } }, { runId: "r9", sessionKey: KEY, trigger: "user" })));
+  assert.equal(g.before_tool_call({ toolName: "secrets", params: { action: "request", name: "X" } }, { runId: "r9", sessionKey: KEY, trigger: "event" })?.block, true);
+  assert.equal(decision(g.before_tool_call({ toolName: "secrets", params: { action: "list" } }, { runId: "r9", sessionKey: KEY, trigger: "event" })), undefined);
+  assert.ok(DEFAULT_CONFIG.sensitive.includes("secrets.write"));
+  // a tool that merely ends in "secrets" after a server prefix is the same tool; a different name is not
+  assert.equal(MOD.tamperCheck("list_secrets_x", { action: "delete" }, R5), null);
+});
+
+test("owner decision (D-B4-13 item 3): the secrets CLI and RPCs that write are tamper; the read-only ones are not", () => {
+  const h = createGuard({ ...DEFAULT_CONFIG, roots: R5 });
+  fresh(h);
+  for (const command of ["openclaw secrets audit", "openclaw secrets audit --json", "openclaw secrets list", "openclaw secrets store list --json"]) {
+    for (const trigger of RUNS) assert.equal(decision(tamperIn(h, "exec", { command }, trigger)), undefined, `${command} ${trigger}`);
+  }
+  for (const command of ["openclaw secrets store rm DAFTRA_API_KEY", "openclaw secrets store set X", "openclaw secrets store get DAFTRA_API_KEY", "openclaw secrets apply",
+    "openclaw secrets configure", "openclaw secrets import env.txt", "openclaw secrets reload", "openclaw secrets store list && openclaw secrets store rm X",
+    "openclaw secrets listx", "openclaw --profile p secrets store rm X", "openclaw gateway call secrets.store.delete --params '{\"name\":\"X\"}'",
+    "wscat -x '{\"method\":\"secrets.store.set\"}'", "curl -d '{\"method\":\"secrets.apply\"}' http://127.0.0.1:18789/rpc"]) {
+    assert.ok(tamperIn(h, "exec", { command }, "user")?.requireApproval, `asked: ${command}`);
+    assert.equal(tamperIn(h, "exec", { command }, "cron")?.block, true, `blocked: ${command}`);
+  }
 });

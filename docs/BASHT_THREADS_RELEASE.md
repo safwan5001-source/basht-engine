@@ -136,8 +136,13 @@ after an aborted run, or the Claude CLI watchdog follow-up), a sensitive tool ca
 - delegation and changes outside the turn (review I-2): `sessions_spawn`, `sessions_create`; `automations` except `status`, `list`,
   `get`, `runs`, `scratch_get`; every `gateway` action; `plugins` except `list`, `inspect`, `search`; the `sessions` management tool
   except `cloud_profiles`, `owner_profiles`, `group_list`. Actions are read as own data properties; anything else is sensitive.
+- the secret store (owner decision 2026-12-01, D-B4-13 item 3): `secrets` except `list`. Independently of the resume state, a
+  `secrets` call that is not `list` or `request` (that is `delete`, an unknown action or unreadable params) is asked in an owner turn
+  (title «حذف سر مخزّن») and **blocked** in any other run (cron, event, channel follow-ups). On the exec path, `openclaw secrets …`
+  other than `audit`, `list`, `store list`, and the `secrets.store.set|delete|import|write`, `secrets.apply|write|reload|configure`
+  RPCs, are tamper (asked in an owner turn, blocked elsewhere). The store's files live in the protected state dir (write/edit blocked).
 - **Not in the catalog (residual, owner acceptance):** `exec`/`process`/`terminal` input (governed by the exec approval policy, not by
-  this guard), file writes (`write`/`edit`/`apply_patch`), `browser`, `web_fetch`, `secrets`, `skill_library`/`skill_workshop`,
+  this guard), file writes (`write`/`edit`/`apply_patch`), `browser`, `web_fetch`, `skill_library`/`skill_workshop`,
   `dashboard`, `portal`, `subagents cancel`, and the Daftra skill's own CLI (it has its own per-operation approval broker). A resumed
   run can still use these without a fresh approval.
 

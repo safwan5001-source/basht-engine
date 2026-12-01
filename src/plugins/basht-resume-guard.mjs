@@ -158,7 +158,12 @@ export const SENSITIVE_CATALOG = Object.freeze({
   "plugins.write": Object.freeze({ matches: (n) => /(?:^|__)plugins$/.test(n), sensitive: actionNotIn(new Set(["list", "inspect", "search"])) }),
   // the `sessions` management tool: patch/stop/reset/delete/assign_owner/group_* change other conversations
   "sessions.write": Object.freeze({ matches: (n) => /(?:^|__)sessions$/.test(n), sensitive: actionNotIn(new Set(["cloud_profiles", "owner_profiles", "group_list"])) }),
+  // owner decision (W2 prep, D-B4-13 item 3): the secret store. `request` replaces an entry's value (the human types it), `delete`
+  // removes one; only `list` (metadata) is a read. Unknown actions are sensitive.
+  "secrets.write": Object.freeze({ matches: (n) => /(?:^|__)secrets$/.test(n), sensitive: actionNotIn(new Set(["list"])) }),
 });
+/** The `secrets` tool (OpenClaw 2026.11.10 secrets-tool: action request|list|delete). */
+export const SECRETS_TOOL_RE = /(?:^|__)secrets$/;
 // ------------------------------------------------------------------------------------------------------------------------------------
 // Owner review #3, item 3: TAMPER PROTECTION. Under the current policy the owner's sessions run exec with no approval (tools.exec.mode
 // "full", the 2026.11.10 default too) and write/edit outside the workspace (tools.fs.workspaceOnly unset), so the agent could switch the
@@ -278,8 +283,8 @@ export const EXEC_TOOL_RE = /^(?:exec|process|terminal)$/;
 // and are not matched as such; anything else on the line is still scanned (a plugin id like basht-resume-guard still matches).
 const RO_END = String.raw`(?![-\w.])`;
 export const TAMPER_RE = new RegExp([
-  String.raw`\bopenclaw(?:\.mjs)?["']?\s+(?:[-\w=]+\s+)*?(?:config|configure|plugin|gateway|doctor|update|uninstall|reset|onboard|setup|approvals|exec-policy|hooks|daemon|service|plugins\b(?!\s+(?:list|inspect|info)${RO_END})|skills\b(?!\s+(?:list|info)${RO_END}))\b`,
-  String.raw`\b(?:config\.(?:set|patch|apply|unset)|plugins\.(?:enable|disable|install|uninstall|reload))\b`,
+  String.raw`\bopenclaw(?:\.mjs)?["']?\s+(?:[-\w=]+\s+)*?(?:config|configure|plugin|gateway|doctor|update|uninstall|reset|onboard|setup|approvals|exec-policy|hooks|daemon|service|plugins\b(?!\s+(?:list|inspect|info)${RO_END})|skills\b(?!\s+(?:list|info)${RO_END})|secrets\b(?!\s+(?:audit|list|store\s+list)${RO_END}))\b`,
+  String.raw`\b(?:config\.(?:set|patch|apply|unset)|plugins\.(?:enable|disable|install|uninstall|reload)|secrets\.(?:store\.(?:set|delete|import|write)|apply|write|reload|configure))\b`,
   String.raw`openclaw\.json|\.openclaw[\/]|OPENCLAW_(?:STATE_DIR|CONFIG_PATH|GATEWAY_TOKEN)`,
   String.raw`basht-resume-guard|basht-thread-tools|basht-agent-admin-tools|agent-admin-tools|daftra-read-allowlist|tools\.deny|plugins\.entries|plugins\.load`,
 ].join("|"), "i");
@@ -454,6 +459,14 @@ export function tamperCheck(toolName, params, roots = protectedRoots()) {
     if (EXEC_TOOL_RE.test(n)) {
       return stringsOf(params).some((x) => TAMPER_RE.test(x)) ? { ask: "the command names the OpenClaw admin CLI, its config or the protection files" } : null;
     }
+    // owner decision (D-B4-13 item 3): deleting a stored secret breaks the integration that reads it, so it is asked in an owner turn
+    // and blocked in any other run, fresh or resumed. A malformed call is refused the same way. `request` (the human types the value)
+    // and `list` stay as they are here; `request` is a sensitive call in a resumed run (SENSITIVE_CATALOG "secrets.write").
+    if (SECRETS_TOOL_RE.test(n)) {
+      const a = ownAction(params);
+      if (a === "list" || a === "request") return null;
+      return { ask: a === "delete" ? "it deletes a stored secret" : "the guard could not read this secrets action", title: "حذف سر مخزّن" };
+    }
     return null;
   } catch { return { block: "the guard could not inspect this call" }; }
 }
@@ -567,9 +580,10 @@ export function createGuard(config, log = () => {}) {
           const why = tamper.block ?? tamper.ask;
           log(`protection tamper (${tamper.block ? "blocked" : "approval"}): ${String(toolName).slice(0, 40)}`);
           if (tamper.block || ctx?.trigger !== "user") {
-            return { block: true, blockReason: `Blocked: ${why}. Changing the engine's protections is for the owner, from the setup page or the server CLI.` };
+            return { block: true, blockReason: tamper.title ? `Blocked: ${why}. Only the owner, in their own turn, can delete a stored secret.`
+              : `Blocked: ${why}. Changing the engine's protections is for the owner, from the setup page or the server CLI.` };
           }
-          return { requireApproval: { title: "تغيير إعدادات الحماية", description: `This call may change the engine's protections (${why}). Allow ${String(toolName).slice(0, 80)}?`,
+          return { requireApproval: { title: tamper.title ?? "تغيير إعدادات الحماية", description: `${tamper.title ? "This call changes the secret store" : "This call may change the engine's protections"} (${why}). Allow ${String(toolName).slice(0, 80)}?`,
             severity: "critical", timeoutMs: 30 * 60_000, allowedDecisions: ["allow-once", "deny"] } };
         }
         // M-4: a Daftra execute_tools decision pins the exact params it judged (the guard runs last, GUARD_PRIORITY), so no other
