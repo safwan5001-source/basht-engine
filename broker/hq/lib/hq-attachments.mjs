@@ -144,7 +144,17 @@ async function sanitizePdf(buf) {
   if (rr.code !== 0 || !clean || clean.length === 0) throw refuse('PDF_INVALID', 'the PDF could not be re-rendered safely');
   const check = await tool('pdfinfo', ['$DIR/out.pdf'], { files: [{ name: 'out.pdf', bytes: clean }] });
   if (check.code !== 0 || Number(/^Pages:\s+(\d+)/m.exec(check.stdout)?.[1]) !== pages) throw refuse('PDF_INVALID', 're-rendered PDF failed verification');
+  verifyCleanPdf(clean);
   return { clean, pages };
+}
+
+const PDF_ACTIVE = /\/(JavaScript|JS|Launch|EmbeddedFile|RichMedia|XFA|SubmitForm|ImportData|GoToR|GoToE|OpenAction|AA|URI|Encrypt)\b/;
+/** Second review, finding 1: what comes BACK from the parse worker is checked by the broker itself (the worker is not trusted for the verdict). */
+export function verifyCleanPdf(clean) {
+  if (!Buffer.isBuffer(clean) || clean.length < 64 || clean.length > 100 * 1024 * 1024) throw refuse('PDF_INVALID', 'the re-rendered PDF has an implausible size');
+  if (!clean.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw refuse('PDF_INVALID', 'the re-rendered PDF has no PDF header');
+  if (!/%%EOF\s*$/.test(clean.subarray(Math.max(0, clean.length - 64)).toString('latin1'))) throw refuse('PDF_INVALID', 'the re-rendered PDF does not end at %%EOF');
+  if (PDF_ACTIVE.test(clean.toString('latin1'))) throw refuse('PDF_ACTIVE_CONTENT', 'the re-rendered PDF still carries actions, scripts or links');
 }
 
 async function checkZip(buf) {

@@ -81,10 +81,11 @@ refused convert @/etc/passwd png:- &&
 PROBE_EOF
 policy_probe() { printf %s "$POLICY_PROBE" | docker exec -i -u 10001 -e MAGICK_CONFIGURE_PATH=/app/hq/magick-policy "$NAME" sh -s; }
 check "policy in force in the image: every shipped risky coder (SVG, MVG, MSL, PDF, PS, EPS, XPS, VIPS, HTTP(S), FTP, INLINE, LABEL, TEXT, @file) is refused by the policy; ephemeral: leaves its file intact" 'policy_probe'
-check "the visual gate really decodes a PNG inside the image (node + convert under the policy)" 'docker exec -u 10001 "$NAME" node -e "
+check "the visual gate really decodes a PNG inside the image (node + convert under the policy; in-process runner, so the REQUIRED flag is lowered for this one probe)" 'docker exec -u 10001 -e BROKER_HQ_PARSE_REQUIRED=0 "$NAME" node -e "
   import(\"/app/hq/hq-visual-gate.mjs\").then(async (g) => { const cp = require(\"node:child_process\");
     const png = cp.execFileSync(\"convert\", [\"-size\", \"4x4\", \"xc:red\", \"png:-\"]);
     const d = await g.decode(png); process.exit(d.width === 4 && d.height === 4 && d.rgba.length === 64 ? 0 : 1); }).catch(() => process.exit(1))"'
+check "prlimit (per-tool resource ceilings) exists in the image" 'docker exec "$NAME" test -x /usr/bin/prlimit'
 # Optional decoders stay out, asserted at PACKAGE level (dpkg), not by module file names: Recommends of imagemagick-6.q16 are ghostscript, the -extra
 # coder package (which carries svg.so, the SVG renderer, DjVu, EXR, WMF...) and netpbm; --no-install-recommends must have kept all of them out.
 installed_packages() { docker run --rm --entrypoint dpkg-query "$IMAGE" -W -f '${Package}\n'; }

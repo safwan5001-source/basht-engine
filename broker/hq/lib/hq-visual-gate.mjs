@@ -16,6 +16,7 @@
 // The gate is deterministic and CANNOT judge semantics (brief compliance, Arabic text correctness, taste): that is miyar's independent
 // review (track V4). Its verdict is a precondition for miyar's review and the owner's approval, never a substitute for them.
 import { createHash } from 'node:crypto';
+import { crc32, inflateSync } from 'node:zlib';
 import { runTool, POLICY_DIR as TOOL_POLICY_DIR } from './hq-tools.mjs';
 import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync, lstatSync, renameSync, chmodSync, existsSync, readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -81,16 +82,82 @@ export async function decode(buf, label = 'image') {
  */
 export async function canonicalPng(rgba, width, height) {
   const out = await magick(['-size', `${width}x${height}`, '-depth', '8', 'rgba:-', '-strip', '-define', 'png:exclude-chunks=date,time,bKGD,gAMA,cHRM,iCCP,sRGB,tEXt,zTXt,iTXt,eXIf',
-    'png:-'], rgba);
+    '-define', 'png:color-type=6', '-interlace', 'none', 'png:-'], rgba);
+  // Second review, finding 1: the parse worker is not trusted for the VERDICT either. The broker itself parses the PNG it is about to seal
+  // (chunk allowlist, CRCs, no trailing data), inflates its pixels with zlib and compares them with the RGBA that was checked.
+  verifyCanonicalPng(out, rgba, width, height);
   const back = await decode(out, 'canonical');
   if (!back.rgba.equals(rgba) || back.width !== width || back.height !== height) throw new GateRefused('CANONICAL_MISMATCH', 'canonical re-encode does not reproduce the checked pixels');
   return out;
 }
 
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/** Pure-JS verification of a canonical RGBA PNG (8-bit, non-interlaced, only IHDR / IDAT / IEND): it decodes to exactly `rgba`. Throws GateRefused. */
+export function verifyCanonicalPng(png, rgba, width, height) {
+  const bad = (why) => new GateRefused('CANONICAL_MISMATCH', `canonical PNG failed the broker's own check: ${why}`);
+  if (!Buffer.isBuffer(png) || png.length < 8 + 25 + 12 || !png.subarray(0, 8).equals(PNG_SIG)) throw bad('signature');
+  let o = 8; const idat = []; let seenIhdr = false; let seenIend = false;
+  while (o < png.length) {
+    if (seenIend) throw bad('data after IEND');
+    if (o + 12 > png.length) throw bad('truncated chunk');
+    const len = png.readUInt32BE(o); const type = png.toString('latin1', o + 4, o + 8);
+    if (len > png.length - o - 12) throw bad('chunk length');
+    const body = png.subarray(o + 8, o + 8 + len);
+    if (crc32(png.subarray(o + 4, o + 8 + len)) !== png.readUInt32BE(o + 8 + len)) throw bad('crc');
+    if (!seenIhdr) {
+      if (type !== 'IHDR' || len !== 13) throw bad('IHDR first');
+      if (body.readUInt32BE(0) !== width || body.readUInt32BE(4) !== height || body[8] !== 8 || body[9] !== 6 || body[10] !== 0 || body[11] !== 0 || body[12] !== 0) throw bad('IHDR fields');
+      seenIhdr = true;
+    } else if (type === 'IDAT') idat.push(body);
+    else if (type === 'IEND') { if (len !== 0) throw bad('IEND length'); seenIend = true; }
+    else throw bad(`chunk ${type} is not allowed`);
+    o += 12 + len;
+  }
+  if (!seenIend || !idat.length) throw bad('missing IDAT / IEND');
+  const stride = width * 4; const expect = (stride + 1) * height;
+  let raw; try { raw = inflateSync(Buffer.concat(idat), { maxOutputLength: expect + 1 }); } catch { throw bad('IDAT does not inflate within its size'); }
+  if (raw.length !== expect) throw bad('IDAT size');
+  const px = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    const ft = raw[y * (stride + 1)]; const src = y * (stride + 1) + 1; const dst = y * stride; const prev = dst - stride;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= 4 ? px[dst + x - 4] : 0; const b = y > 0 ? px[prev + x] : 0; const c = x >= 4 && y > 0 ? px[prev + x - 4] : 0; const v = raw[src + x];
+      let r;
+      switch (ft) {
+        case 0: r = v; break; case 1: r = v + a; break; case 2: r = v + b; break; case 3: r = v + ((a + b) >> 1); break;
+        case 4: { const p = a + b - c; const pa = Math.abs(p - a); const pb = Math.abs(p - b); const pc = Math.abs(p - c); r = v + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c); break; }
+        default: throw bad('filter type');
+      }
+      px[dst + x] = r & 0xff;
+    }
+  }
+  if (!px.equals(rgba)) throw bad('pixels differ from the checked image');
+}
+
 /** Same for a lossy delivery: a baseline JPEG re-encoded from the checked pixels, without metadata or orientation tags. */
 export async function canonicalJpeg(rgba, width, height, quality = 92) {
-  return magick(['-size', `${width}x${height}`, '-depth', '8', 'rgba:-', '-background', 'white', '-alpha', 'remove', '-strip',
+  const out = await magick(['-size', `${width}x${height}`, '-depth', '8', 'rgba:-', '-background', 'white', '-alpha', 'remove', '-strip',
     '-quality', String(quality), '-sampling-factor', '4:2:0', 'jpeg:-'], rgba);
+  verifyCanonicalJpeg(out, width, height);
+  return out;
+}
+
+/** Pure-JS structure check of a delivered JPEG: SOI, only JFIF APP0 / DQT / DHT / SOF0 / SOS before the scan, EOI as the very last bytes; no APP1+ / COM. */
+export function verifyCanonicalJpeg(jpg, width, height) {
+  const bad = (why) => new GateRefused('CANONICAL_MISMATCH', `canonical JPEG failed the broker's own check: ${why}`);
+  if (!Buffer.isBuffer(jpg) || jpg.length < 4 || jpg[0] !== 0xff || jpg[1] !== 0xd8) throw bad('no SOI');
+  if (jpg[jpg.length - 2] !== 0xff || jpg[jpg.length - 1] !== 0xd9) throw bad('no EOI at the end');
+  let o = 2; let sof = false;
+  while (o + 4 <= jpg.length) {
+    if (jpg[o] !== 0xff) throw bad('marker expected');
+    const m = jpg[o + 1]; const len = jpg.readUInt16BE(o + 2);
+    if (len < 2 || o + 2 + len > jpg.length) throw bad('segment length');
+    if (m === 0xc0) { if (len < 8 || jpg.readUInt16BE(o + 5) !== height || jpg.readUInt16BE(o + 7) !== width) throw bad('dimensions'); sof = true; }
+    else if (m === 0xda) return void (sof || (() => { throw bad('scan before frame header'); })());
+    else if (!(m === 0xe0 || m === 0xdb || m === 0xc4)) throw bad(`marker 0x${m.toString(16)} is not allowed`);
+    o += 2 + len;
+  }
+  throw bad('no scan');
 }
 
 /** Fractional rect {x,y,w,h} (0..1) -> integer pixel box [x0,y0,x1,y1) (rounded outward, clamped). */

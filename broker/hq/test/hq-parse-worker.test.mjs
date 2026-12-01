@@ -10,14 +10,16 @@ import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { createConnection } from 'node:net';
+import { createConnection, createServer } from 'node:net';
+import { symlinkSync, rmSync, utimesSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { decode, GateRefused, sniff } from '../lib/hq-visual-gate.mjs';
-import { stageBytes } from '../lib/hq-attachments.mjs';
-import { runTool, setToolRunner, localRunTool, ToolRefused } from '../lib/hq-tools.mjs';
+import { decode, canonicalPng, canonicalJpeg, verifyCanonicalPng, verifyCanonicalJpeg, GateRefused, sniff } from '../lib/hq-visual-gate.mjs';
+import { stageBytes, verifyCleanPdf } from '../lib/hq-attachments.mjs';
+import { runTool, setToolRunner, localRunTool, ToolRefused, validateRequest, collectOutputs } from '../lib/hq-tools.mjs';
 import { createWorkerRunner } from '../lib/hq-parse-client.mjs';
 import { startWorker } from '../lib/hq-parse-worker.mjs';
-import { createDecoder, encodeFrame, responseSizes } from '../lib/hq-parse-wire.mjs';
+import { createDecoder, encodeFrame, requestSizes, responseSizes } from '../lib/hq-parse-wire.mjs';
+import { crc32 } from 'node:zlib';
 import { hqConfigFromEnv } from '../lib/hq-broker-router.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -132,4 +134,105 @@ test('configuration: with the isolated parser REQUIRED a missing socket is a rea
   assert.ok(hqConfigFromEnv({ ...base, BROKER_HQ_PARSE_SOCKET: 'relative.sock' }).issues.some((i) => /absolute/.test(i)));
   assert.ok(!hqConfigFromEnv({ ...base, BROKER_HQ_PARSE_REQUIRED: '1', BROKER_HQ_PARSE_SOCKET: '/run/hq-parse/parse.sock' }).issues.some((i) => /PARSE/.test(i)));
   assert.ok(!hqConfigFromEnv(base).issues.some((i) => /PARSE/.test(i)));
+});
+
+// ---- findings of the independent review of the worker itself (3c52c1b) ------------------------------------------------------------
+/** A fake worker that speaks the real wire protocol and answers with whatever `answer(header, blobs)` says: a COMPROMISED parser. */
+async function fakeWorker(path, answer) {
+  const srv = createServer((sock) => {
+    const dec = createDecoder(requestSizes); sock.on('error', () => {});
+    sock.on('data', (c) => { let m; try { m = dec.push(c); } catch { return sock.destroy(); } if (!m) return;
+      const r = answer(m.header, m.blobs); sock.end(encodeFrame({ ok: true, code: 0, over: false, bytes: r.stdout?.length ?? 0, stderr: '', stdoutSize: (r.stdout ?? Buffer.alloc(0)).length,
+        outputs: (r.outputs ?? []).map((o) => ({ name: o.name, size: o.bytes.length })) }, [r.stdout ?? Buffer.alloc(0), ...(r.outputs ?? []).map((o) => o.bytes)])); });
+  });
+  await new Promise((r) => srv.listen(path, r));
+  return { close: () => new Promise((r) => srv.close(r)) };
+}
+const chunk = (type, body) => { const t = Buffer.from(type, 'latin1'); const len = Buffer.alloc(4); len.writeUInt32BE(body.length); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, body]))); return Buffer.concat([len, t, body, crc]); };
+
+test('finding 1: a COMPROMISED worker cannot make the broker seal forged output (PDF with an OpenAction script, PNG with extra chunks / trailing data / other pixels, JPEG with EXIF)', async () => {
+  const evil = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n'.padEnd(80, ' '), 'latin1');
+  const fw = await fakeWorker(join(dir, 'liar.sock'), (h) => (h.cmd === 'pdfinfo' ? { stdout: Buffer.from('Pages:          1\nEncrypted:      no\n') } : h.cmd === 'pdftocairo' ? { outputs: [{ name: 'out.pdf', bytes: evil }] } : { stdout: Buffer.alloc(0) }));
+  try {
+    useWorker(join(dir, 'liar.sock'));
+    await assert.rejects(stageBytes({ buf: pdf, name: 'a.pdf', store, tmpDir: tmpd }), (e) => e.code === 'PDF_ACTIVE_CONTENT');
+  } finally { await fw.close(); useLocal(); }
+  assert.throws(() => verifyCleanPdf(evil), (e) => e.code === 'PDF_ACTIVE_CONTENT');
+  // PNG: take the genuine canonical bytes and doctor them
+  const d = await decode(png); const good = await canonicalPng(d.rgba, d.width, d.height);
+  verifyCanonicalPng(good, d.rgba, d.width, d.height);                                              // the genuine one passes
+  const iend = good.length - 12;
+  const withText = Buffer.concat([good.subarray(0, iend), chunk('tEXt', Buffer.from('k\0<script>')), good.subarray(iend)]);
+  assert.throws(() => verifyCanonicalPng(withText, d.rgba, d.width, d.height), /not allowed/);
+  assert.throws(() => verifyCanonicalPng(Buffer.concat([good, Buffer.from('<html>')]), d.rgba, d.width, d.height), /data after IEND|truncated/);
+  const other = Buffer.from(d.rgba); other[0] ^= 0xff;
+  assert.throws(() => verifyCanonicalPng(good, other, d.width, d.height), /pixels differ/);
+  assert.throws(() => verifyCanonicalPng(good, d.rgba, d.width + 1, d.height), /IHDR fields/);
+  // JPEG
+  const jpg = await canonicalJpeg(d.rgba, d.width, d.height); verifyCanonicalJpeg(jpg, d.width, d.height);
+  const app1 = Buffer.concat([jpg.subarray(0, 2), Buffer.from([0xff, 0xe1, 0x00, 0x08, 0x45, 0x78, 0x69, 0x66, 0, 0]), jpg.subarray(2)]);
+  assert.throws(() => verifyCanonicalJpeg(app1, d.width, d.height), /not allowed/);
+  assert.throws(() => verifyCanonicalJpeg(Buffer.concat([jpg, Buffer.from('x')]), d.width, d.height), /EOI/);
+});
+
+test('finding 2: the frame decoder is linear time (100 MiB in 16 KiB chunks) and a reply larger than the request allows is refused at its header', () => {
+  const total = 100 * 1024 * 1024; const head = Buffer.from(JSON.stringify({ ok: true, stdoutSize: total, outputs: [] }));
+  const lenb = Buffer.alloc(4); lenb.writeUInt32BE(head.length);
+  const dec = createDecoder(responseSizes); const t0 = Date.now(); let msg = null;
+  const first = Buffer.concat([lenb, head]); msg = dec.push(first);
+  const piece = Buffer.alloc(16 * 1024);
+  for (let sent = 0; sent < total && !msg; sent += piece.length) msg = dec.push(piece);
+  assert.ok(msg, 'frame completed'); assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+  const small = createDecoder(responseSizes, { maxTotal: 1024 });
+  assert.throws(() => small.push(Buffer.concat([lenb, head])), /bad blob sizes/);
+});
+
+test('finding 3: the worker decides BUSY from the header (before buffering blobs), caps connections and enforces an absolute deadline', async () => {
+  const s3 = join(dir, 'caps.sock'); const w3 = await startWorker({ socketPath: s3, concurrency: 1, maxConnections: 2, deadlineMs: 400 });
+  const hdr = (size) => encodeFrame({ cmd: 'unzip', args: ['-tqq', '$DIR/z.zip'], timeoutMs: 1000, stdinSize: 0, files: [{ name: 'z.zip', size }], outputs: [] }, []).subarray(0, undefined);
+  const open = (bytes) => new Promise((resolve) => { const sck = createConnection(s3); const dec = createDecoder(responseSizes); let reply = null;
+    sck.on('connect', () => sck.write(bytes)); sck.on('error', () => {}); sck.on('close', () => resolve({ reply, sck }));
+    sck.on('data', (c) => { try { const m = dec.push(c); if (m) reply = m.header; } catch { /* ignore */ } }); });
+  try {
+    const slow = createConnection(s3); slow.on('error', () => {});                                    // holds the only slot: header only, blobs never come
+    await new Promise((r) => slow.on('connect', r)); slow.write(hdr(5_000_000)); await new Promise((r) => setTimeout(r, 80));
+    const t0 = Date.now(); const second = await open(hdr(10));
+    assert.equal(second.reply?.error, 'BUSY'); assert.ok(Date.now() - t0 < 300, 'BUSY came from the header, not after a timeout');
+    await new Promise((r) => setTimeout(r, 100));                                                    // let the server finish closing the rejected connection (it still counts until then)
+    const third = createConnection(s3); third.on('error', () => {}); await new Promise((r) => third.on('connect', r)); await new Promise((r) => setTimeout(r, 60));
+    const fourth = await open(Buffer.alloc(0)); assert.equal(fourth.reply?.error, 'BUSY');          // 3rd connection beyond maxConnections=2
+    await new Promise((r) => setTimeout(r, 500));                                                    // absolute deadline destroys the slow-loris connection
+    assert.ok(slow.destroyed, 'the slow connection was cut at the deadline'); third.destroy();
+  } finally { await w3.close(); }
+});
+
+test('finding 4+5: outputs are a short unique list; symlinks are never read; only EXACT argument shapes run (the reviewer\'s bypasses are refused)', () => {
+  const ok = (r) => validateRequest(r);
+  ok({ cmd: 'unzip', args: ['-tqq', '$DIR/z.zip'], files: [{ name: 'z.zip', bytes: Buffer.from('x') }] });
+  ok({ cmd: 'pdftocairo', args: ['-pdf', '$DIR/in.pdf', '$DIR/out.pdf'], files: [{ name: 'in.pdf', bytes: Buffer.from('x') }], outputs: ['out.pdf'] });
+  ok({ cmd: 'convert', args: ['png:-', '-alpha', 'on', '-depth', '8', 'rgba:-'] });
+  const f = [{ name: 'z.zip', bytes: Buffer.from('x') }];
+  for (const r of [
+    { cmd: 'unzip', args: ['-o', '-d/tmp/pwn-out', '$DIR/z.zip'], files: f }, { cmd: 'unzip', args: ['$DIR/z.zip'], files: f }, { cmd: 'unzip', args: ['-tqq', '$DIR/z.zip', 'extra'], files: f },
+    { cmd: 'convert', args: ['-size', '4x4', 'rgba:-', 'PNG:/tmp/pwn.png'] }, { cmd: 'convert', args: ['@/etc/hostname', 'png:-'] }, { cmd: 'convert', args: ['text:/etc/passwd', 'png:-'] },
+    { cmd: 'convert', args: ['png:-', '-write', 'x.png', 'png:-'] }, { cmd: 'pdfinfo', args: ['-upw', 'x', '$DIR/in.pdf'], files: [{ name: 'in.pdf', bytes: Buffer.from('x') }] },
+    { cmd: 'pdfinfo', args: ['~/x'] }, { cmd: 'unzip', args: ['-tqq', '$DIR/z.zip'], files: f, outputs: 'z.zip' }, { cmd: 'unzip', args: ['-tqq', '$DIR/z.zip'], files: f, outputs: Array(200).fill('z.zip') },
+    { cmd: 'unzip', args: ['-tqq', '$DIR/z.zip'], files: f, outputs: ['a', 'a'] }, { cmd: 'unzip', args: ['-tqq', '$DIR/other.zip'], files: f }]) assert.throws(() => validateRequest(r), ToolRefused, JSON.stringify(r).slice(0, 80));
+  const d2 = mkdtempSync(join(tmpdir(), 'hq-sym-')); symlinkSync('/etc/hostname', join(d2, 'lnk')); writeFileSync(join(d2, 'real'), 'ok');
+  assert.deepEqual(Object.keys(collectOutputs(d2, ['lnk', 'real'])), ['real']);                       // the symlink is "absent", never followed
+  rmSync(d2, { recursive: true, force: true });
+});
+
+test('finding 6+7: the client ignores output names it did not ask for (even __proto__), and where the isolated parser is REQUIRED the in-process runner is never used', async () => {
+  const fw = await fakeWorker(join(dir, 'proto.sock'), () => ({ outputs: [{ name: '__proto__', bytes: Buffer.from('x') }, { name: 'out.pdf', bytes: Buffer.from('y') }] }));
+  try {
+    useWorker(join(dir, 'proto.sock'));
+    const r = await runTool({ cmd: 'pdftocairo', args: ['-pdf', '$DIR/in.pdf', '$DIR/out.pdf'], files: [{ name: 'in.pdf', bytes: Buffer.from('x') }], outputs: ['out.pdf'] });
+    assert.deepEqual(Object.keys(r.outputs), ['out.pdf']); assert.equal(Object.getPrototypeOf(r.outputs), null);
+  } finally { await fw.close(); useLocal(); }
+  process.env.BROKER_HQ_PARSE_REQUIRED = '1';
+  try {
+    await assert.rejects(runTool({ cmd: 'unzip', args: ['-tqq', '$DIR/z.zip'], files: [{ name: 'z.zip', bytes: zip }] }), (e) => e.code === 'PARSER_UNAVAILABLE');
+    await assert.rejects(decode(png), (e) => e.code === 'PARSER_UNAVAILABLE');
+  } finally { delete process.env.BROKER_HQ_PARSE_REQUIRED; }
 });

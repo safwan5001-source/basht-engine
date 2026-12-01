@@ -1,7 +1,7 @@
 // Client side of the parse worker (see hq-tools.mjs). Fails CLOSED: an unreachable worker is a refusal, never an in-process fallback.
 import { createConnection } from 'node:net';
 import { createDecoder, encodeFrame, responseSizes } from './hq-parse-wire.mjs';
-import { ToolRefused, ToolUnavailable, validateRequest } from './hq-tools.mjs';
+import { MAX_OUTPUT_BYTES, ToolRefused, ToolUnavailable, validateRequest } from './hq-tools.mjs';
 
 export function createWorkerRunner({ socketPath, connectTimeoutMs = 3000, slackMs = 10_000 } = {}) {
   if (typeof socketPath !== 'string' || !socketPath.startsWith('/')) throw new Error('parse worker socket path must be absolute');
@@ -14,7 +14,8 @@ export function createWorkerRunner({ socketPath, connectTimeoutMs = 3000, slackM
     const frame = encodeFrame(header, [stdin, ...files.map((f) => f.bytes)]);
     return new Promise((resolve, reject) => {
       const sock = createConnection(socketPath);
-      const dec = createDecoder(responseSizes);
+      // the reply may not be larger than this request allows (stdout cap + the declared output files): a compromised worker cannot stall the broker with 200 MiB
+      const dec = createDecoder(responseSizes, { maxTotal: Math.min((req.stdoutMode === 'count' ? 0 : (req.stdoutCap ?? (1 << 20))) + (req.outputs ?? []).length * MAX_OUTPUT_BYTES, 200 * 1024 * 1024) });
       let settled = false;
       const done = (fn, v) => { if (settled) return; settled = true; clearTimeout(ct); clearTimeout(rt); sock.destroy(); fn(v); };
       const ct = setTimeout(() => done(reject, new ToolUnavailable('parse worker connect timeout')), connectTimeoutMs);
@@ -28,8 +29,8 @@ export function createWorkerRunner({ socketPath, connectTimeoutMs = 3000, slackM
         if (!msg) return;
         const h = msg.header;
         if (!h.ok) return done(reject, h.error === 'TOOL_REFUSED' ? new ToolRefused('the parse worker refused the request') : new ToolUnavailable(`parse worker error: ${String(h.error).slice(0, 60)}`));
-        const outputs = {};
-        (h.outputs ?? []).forEach((o, i) => { outputs[o.name] = msg.blobs[1 + i]; });
+        const outputs = Object.create(null); const wanted = new Set(req.outputs ?? []);
+        (h.outputs ?? []).forEach((o, i) => { if (wanted.has(o.name)) outputs[o.name] = msg.blobs[1 + i]; });
         done(resolve, { code: h.code, over: !!h.over, bytes: h.bytes ?? 0, stderr: h.stderr ?? '', stdout: msg.blobs[0] ?? Buffer.alloc(0), outputs });
       });
     });
