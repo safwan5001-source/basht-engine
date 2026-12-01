@@ -12,9 +12,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { TAINT_DIR_NAME, TAINT_FILE_MAX, TAINT_KEY_MAX, TAINT_WINDOW_MS, readTaint, taintFileOf } from "./plugins/basht-resume-guard.mjs";
+import { TAINT_DIR_NAME, TAINT_FILE_MAX, TAINT_KEY_MAX, TAINT_WINDOW_MS, appTaintKey, readTaint, taintFileOf } from "./plugins/basht-resume-guard.mjs";
 
-export { TAINT_DIR_NAME, TAINT_WINDOW_MS, readTaint, taintFileOf };
+export { TAINT_DIR_NAME, TAINT_WINDOW_MS, appTaintKey, readTaint, taintFileOf };
 export const TAINT_REASON_RE = /^[a-z0-9_.-]{1,40}$/;
 /** an orphaned temp file of a writer that died is removed after this long */
 export const TAINT_TMP_MAX_AGE_MS = 60 * 60_000;
@@ -24,7 +24,11 @@ const TAINT_NAME_RE = /^[0-9a-f]{64}\.json$/;
 const TMP_NAME_RE = /^[0-9a-f]{64}\.json\.[0-9a-f]{16}\.tmp$/;
 const lastGc = new Map(); // dir -> ms
 
-/** <stateDir>/app-taint, created 0700 when absent; refused (throws) when it is a symlink or not a directory. */
+/**
+ * <stateDir>/app-taint, created 0700 when absent; refused (throws) when it is a symlink or not a directory. The wrapper calls it at
+ * start while BASHT_FILES=on (src/files-wiring.js, review F8): the guard then reads a missing dir as tainted for the app's sessions.
+ */
+export function ensureTaintDir(stateDir) { return ensureDir(stateDir); }
 function ensureDir(stateDir) {
   if (typeof stateDir !== "string" || !path.isAbsolute(stateDir)) throw new Error("taint: state dir must be an absolute path");
   const dir = path.join(stateDir, TAINT_DIR_NAME);
@@ -43,13 +47,17 @@ function ensureDir(stateDir) {
  * @param {{untilMs:number, reason?:string, now?:number}} opts
  * @returns {{until:number}}
  */
-export function markSessionTainted(stateDir, sessionKey, { untilMs, reason = "files", now = Date.now() } = {}) {
+export function markSessionTainted(stateDir, sessionKey, { untilMs, reason = "files", sticky = false, now = Date.now() } = {}) {
   if (typeof sessionKey !== "string" || !sessionKey || sessionKey.length > TAINT_KEY_MAX) throw new Error("taint: bad session key");
+  sessionKey = appTaintKey(sessionKey) ?? sessionKey; // an app key in its canonical form (what the guard reads)
   if (typeof untilMs !== "number" || !Number.isFinite(untilMs) || untilMs <= 0) throw new Error("taint: bad untilMs");
   if (typeof reason !== "string" || !TAINT_REASON_RE.test(reason)) throw new Error("taint: bad reason");
   const dir = ensureDir(stateDir);
   const name = taintFileOf(sessionKey);
-  const body = JSON.stringify({ v: 1, until: Math.floor(untilMs), reason, at: Math.floor(now) });
+  // review P1: sticky is never cleared by a later write (a refresh keeps it); an unreadable existing mark counts as sticky
+  const prev = readTaint(stateDir, sessionKey, now);
+  const keepSticky = sticky === true || (prev.why !== "no_file" && prev.sticky === true);
+  const body = JSON.stringify({ v: 1, until: Math.floor(untilMs), reason, at: Math.floor(now), ...(keepSticky ? { sticky: true } : {}) });
   if (Buffer.byteLength(body) > TAINT_FILE_MAX) throw new Error("taint: mark too large");
   const tmp = path.join(dir, `${name}.${crypto.randomBytes(8).toString("hex")}.tmp`);
   let fd;
@@ -75,7 +83,7 @@ export function markSessionTainted(stateDir, sessionKey, { untilMs, reason = "fi
  * closed) and counted. Returns counts only.
  */
 export function gcTaint(stateDir, now = Date.now()) {
-  const out = { removed: 0, kept: 0, garbled: 0, tmpRemoved: 0 };
+  const out = { removed: 0, kept: 0, garbled: 0, sticky: 0, tmpRemoved: 0 };
   const dir = path.join(stateDir, TAINT_DIR_NAME);
   let st;
   try { st = fs.lstatSync(dir); } catch { return out; }
@@ -92,6 +100,7 @@ export function gcTaint(stateDir, now = Date.now()) {
     if (!TAINT_NAME_RE.test(name)) continue;
     const r = readMarkFile(p, now);
     if (r === "garbled") { out.garbled += 1; continue; }
+    if (r === "sticky") { out.sticky += 1; continue; } // review P1: a sticky mark is never collected
     if (r === "expired") { try { fs.unlinkSync(p); out.removed += 1; } catch { /* raced */ } } else out.kept += 1;
   }
   return out;
@@ -104,6 +113,7 @@ function readMarkFile(p, now) {
       if (!st.isFile() || st.size > TAINT_FILE_MAX) return "garbled";
       const j = JSON.parse(fs.readFileSync(fd, "utf8"));
       if (typeof j?.until !== "number" || !Number.isFinite(j.until)) return "garbled";
+      if (j.sticky === true) return "sticky";
       return j.until > now ? "live" : "expired";
     } finally { fs.closeSync(fd); }
   } catch { return "garbled"; }
@@ -115,6 +125,7 @@ const cache = new Map(); // `${stateDir}\0${key}` -> at (a TAINTED answer only)
  * tainted answer is cached for at most 1 s; a clean one is never cached (a fresh mark counts at once).
  */
 export function isSessionTainted(stateDir, sessionKey, now = Date.now()) {
+  sessionKey = appTaintKey(sessionKey) ?? sessionKey;
   const k = `${stateDir}\0${sessionKey}`;
   const at = cache.get(k);
   if (at !== undefined && now - at >= 0 && now - at < 1000) return true;
@@ -123,7 +134,11 @@ export function isSessionTainted(stateDir, sessionKey, now = Date.now()) {
   return r.tainted;
 }
 
-/** The ENG-1 dependency: `filesDeps.markTainted(qualifiedKey, {reason, untilMs})` bound to one state dir (async, throws on failure). */
+/**
+ * The ENG-1 dependency: `filesDeps.markTainted(qualifiedKey, {reason, untilMs})` bound to one state dir (async, throws on failure).
+ * Review P1: a mark for reason "files" is STICKY (`sticky:true`): the window still ends at untilMs, but the session keeps the guard's
+ * after-window rule (non-owner runs blocked) for good; the mark is never garbage-collected.
+ */
 export function createTaintMarker(stateDir) {
-  return async (sessionKey, opts = {}) => markSessionTainted(stateDir, sessionKey, opts);
+  return async (sessionKey, opts = {}) => markSessionTainted(stateDir, sessionKey, { ...opts, sticky: opts?.sticky === true || (opts?.reason ?? "files") === "files" });
 }

@@ -25,7 +25,8 @@ taint marker is wired (`requireTaint`; else `files.reason: "taint_unavailable"`)
 tesseract with `ara` and `eng`.
 
 **Not behind the flag (by design, carried with this branch):** E0 (the guard's approval preview, the protection-plugins merge/idempotency,
-`runCmd` exit code for a killed child); the guard reading `<stateDir>/app-taint/` (empty without files = clean); thread-tools allowing
+`runCmd` exit code for a killed child); the guard reading `<stateDir>/app-taint/` (absent or empty with the flag off = clean; the free-list, extractor and exec-card changes of the
+security review apply only inside a tainted app session, except the `Shell: […]`/start+end exec preview, which every exec card shows); thread-tools allowing
 read-class tools in `<stateDir>/app-files/**` (absent without files). None of them changes a route, a capability or `/status`.
 
 ## 2. Ordering with PR #65
@@ -88,7 +89,8 @@ Record: engine commit, image digest, times of the DB snapshot and volume backup,
 
 - **Fast (no deploy of code):** engine `BASHT_FILES` unset + redeploy (and the API's flag off). Routes 404, nothing advertised, sends
   unchanged, the skill is no longer synced, the sweeper does not start. Stored files stay untouched in `<stateDir>/app-files` and
-  `app-staging` (never deleted automatically); taint marks expire within 2 h (or delete `<stateDir>/app-taint/`; a missing dir = clean).
+  `app-staging` (never deleted automatically); taint windows expire within 2 h; with the flag off a missing `<stateDir>/app-taint/` reads clean (with it ON a missing dir is tainted,
+  and sticky marks keep non-owner runs of those threads blocked until the dir is removed; docs/BASHT_FILES_SECURITY.md).
 - **Sweeper only:** `BASHT_STAGED_SWEEP=off` (deleted staged copies are not restorable; the originals in `<state>/media/inbound` stay).
 - **Skill:** restore `/data/workspace/.skill-backups/basht-office-documents.prev` (docs/BASHT_OFFICE.md).
 - **Code:** redeploy the previous image (`main` 1de8698). Turning the flag on again later picks the stored files up (counters rebuilt).

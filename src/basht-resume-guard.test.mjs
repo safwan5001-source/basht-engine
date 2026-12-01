@@ -1132,7 +1132,9 @@ test("review: redaction, the preview and tamperCheck stay fast (linear) on 200 K
 
 test("review: the linear tamper scan answers exactly like TAMPER_RE (differential, short inputs)", () => {
   const toks = ["openclaw", "openclaw.mjs", "\"", "'", " ", "  ", "\n", "config", "plugins", "list", "disable", "inspect", "skills", "info", "secrets", "store", "-a", "--profile", "x=1", "a.b", ";", "&&", "openclaw.json",
-    ".openclaw/", "tools.deny", "config.set", "plugins.enable", "secrets.store.set", "gateway", "basht-resume-guard", "update", "-", "="];
+    ".openclaw/", "tools.deny", "config.set", "plugins.enable", "secrets.store.set", "gateway", "basht-resume-guard", "update", "-", "=",
+    // B7 review F8: the documents' protection dirs are in the catalog (TAMPER_B) for both TAMPER_RE and the linear scan
+    "app-taint", "app-files", "app-staging", "app-quarantine", "rm", "-rf", "app", "files"];
   let seed = 12345; const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
   let agree = 0, hits = 0;
   for (let i = 0; i < 4000; i++) {
@@ -1160,7 +1162,8 @@ test("review: the owner always sees WHAT was flagged, however the command is dre
     const d = approvalDescription(HEAD, "exec", { command }, R5);
     assert.ok(d.length <= DESC_MAX, `${d.length}`);
     assert.ok(!d.includes("\n"));
-    const [flagged, preview] = d.slice(HEAD.length).split(" | Preview: ");
+    // B7 review F2: an exec card may start with "Shell: [<constructs>] " (see shellFlagsOf) before the flagged fragments
+    const [flagged, preview] = d.slice(HEAD.length).replace(/^Shell: \[[^\]]*\] /, "").split(" | Preview: ");
     assert.ok(flagged.startsWith("Flagged: ") && flagged.includes(frag), `${command}\n${d}`);
     assert.ok(preview?.startsWith("exec: "), d);
     // the preview itself shows the tamper part too (it is windowed around the first match), unless a redaction took it: then it says so
