@@ -16,7 +16,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ID_RE, KINDS, NATIVE_KINDS, OFFICE_KINDS, createFilesStore, publicMeta } from "./files-store.js";
+import { ID_RE, KINDS, NATIVE_KINDS, OFFICE_KINDS, createFilesStore, publicMeta, sendBytesOf } from "./files-store.js";
 import { PDF_PRECHECK_TIMEOUT_MS, WARNING_CODES, cleanExtract, findClawpdfUrl, precheckPdf, precheckPdfIsolated, precheckText, readAll, sniffKind, textForSend } from "./files-precheck.js";
 import { CURSOR_RE as EXTRACT_CURSOR_RE } from "./office-extract.js";
 
@@ -244,7 +244,10 @@ export function createFilesService({ stateDir, extractor, pdfLib, now = Date.now
       }
       if (NATIVE_KINDS.includes(kind)) {
         const r = precheckText(buf, kind);
-        return r.error ? r : { kind, extract: r.extract, cleanup: () => {} };
+        if (r.error) return r;
+        // the bytes that will really be sent: the UTF-8 copy of a transcoded text (sendBytes, the frame budget's measure)
+        const t = textForSend(buf);
+        return t.error ? t : { kind, extract: r.extract, sendBytes: t.buf.length, cleanup: () => {} };
       }
       if (!ex || !caps().office) return { error: "unsupported_type" }; // no extractor: Office is OFF (files.office.v1 not advertised)
       const o = await this.runExtractor(partPath, kind);
@@ -324,9 +327,9 @@ export function createFilesService({ stateDir, extractor, pdfLib, now = Date.now
         let data;
         try { data = fs.readFileSync(h.fd); } finally { fs.closeSync(h.fd); }
         if (!derived && data.length !== rec.size) return { status: 400, error: "bad_request", reason: FILE_SEND_REASON, filesReason: "file_not_found" };
-        // Review fix 5, THE message-total rule (the API counts the same): a native kind counts its ORIGINAL size (even when its OCR text
-        // is what is sent, and before any UTF-8 transcoding), an Office kind the derived text actually sent; images are added by the caller
-        bytes += k.native ? rec.size : data.length;
+        // THE message-total rule (B7 alignment; the API counts the same field): each file by its `sendBytes` (what goes into the frame:
+        // derived text for Office / OCR-read PDFs, the UTF-8 copy for a transcoded text, else the original); images are added by the caller
+        bytes += sendBytesOf(rec);
         if (bytes > FILE_LIMITS.maxTotalBytes) return { status: 413, error: "too_large", reason: "files_too_large" };
         // a native text document goes to the engine as UTF-8 (UTF-16 / Windows-1256 originals are transcoded; the stored bytes stay)
         if (!derived && rec.kind !== "pdf") {
@@ -435,7 +438,7 @@ export function registerFileRoutes(router, ctx) {
       if (inspected.error) { await w.abort(); w = null; return refuse(res, inspected.error, inspected.error === "busy" ? busyExtra() : {}); }
       let meta;
       try {
-        meta = st.commitStaged({ id: fin.id, kind: inspected.kind, size: fin.size, sha256: fin.sha256, extract: inspected.extract, idem,
+        meta = st.commitStaged({ id: fin.id, kind: inspected.kind, size: fin.size, sha256: fin.sha256, extract: inspected.extract, idem, sendBytes: inspected.sendBytes,
           derivativePath: inspected.derivativePath, csvPaths: inspected.csvPaths });
       } catch (e) {
         w = null; return refuse(res, e?.code === "corrupt" ? "corrupt" : "storage");
@@ -454,7 +457,7 @@ export function registerFileRoutes(router, ctx) {
       inFlight--;
     }
   });
-  const fileView = (meta) => { const v = publicMeta(meta, now()); return { id: v.id, kind: v.kind, mime: v.mime, size: v.size, sha256: v.sha256, state: v.state, expiresAt: v.expiresAt }; };
+  const fileView = (meta) => { const v = publicMeta(meta, now()); return { id: v.id, kind: v.kind, mime: v.mime, size: v.size, sha256: v.sha256, state: v.state, expiresAt: v.expiresAt, sendBytes: v.sendBytes }; };
 
   const idOf = (req, res) => {
     const id = req.params.id;
