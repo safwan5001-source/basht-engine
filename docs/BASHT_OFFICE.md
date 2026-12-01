@@ -36,7 +36,9 @@ const r = await extractFile({ path, kind, cursor, signal, outDir });
   to the contract fields, paths outside `outDir` are dropped.
 - `officeAvailable()` (sync): the venv python is executable and the extractor files exist → `files.office.v1`.
   `ocrAvailable()` (sync): that plus `/usr/bin/tesseract` with `ara` and `eng` data → `files.ocr.v1`.
-  `probeOffice()` (async, spawns once): `{python, imports, ocr, langs}` for diagnostics.
+  `probeOffice()` (async, spawns once, runs a real worker): `{python, imports, ocr, langs, sandbox}`.
+  `sandboxLevel()` (sync): the worker confinement last reported (`{level, seccomp, landlock, noNewPrivs, dlopenClosed,
+  unprivileged}`) or `null`. Every successful result also carries `sandbox`.
 - Environment: `OFFICE_PYTHON` (default `/opt/basht-office/bin/python`), `OPENCLAW_STATE_DIR` (quarantine at
   `<stateDir>/app-quarantine/<sha256>.json`).
 
@@ -50,7 +52,7 @@ const r = await extractFile({ path, kind, cursor, signal, outDir });
 | `macro_rejected` | macro-enabled content types, `vbaProject.bin`, `activeX/`, macrosheets, `.bin` parts, embedded OLE objects (in OOXML `embeddings/` or OLE storages `MBD…`/`ObjectPool`), VBA storages in `.xls` |
 | `encrypted` | Office password protection (OLE `EncryptionInfo`/`EncryptedPackage`), encrypted zip entries, `.xls` `FILEPASS`, password PDFs |
 | `corrupt` | broken zip/OLE/PDF, bad CRC, missing main part, parser failure |
-| `unsafe` | zip > 5,000 entries / > 300 MB inflated / entry > 150 MB / ratio > 200, `..`/absolute/duplicate names, data before or after the zip, any `<!DOCTYPE`/`<!ENTITY`, unsupported compression, PDF+ZIP polyglot, worker timeout/CPU/memory/file-size limit or crash |
+| `unsafe` | non-UTF-8 XML part (`xml_encoding`), unresolved entity node (`xml_entity`), zip > 5,000 entries / > 300 MB inflated / entry > 150 MB / ratio > 200, `..`/absolute/duplicate names, data before or after the zip, any `<!DOCTYPE`/`<!ENTITY`, unsupported compression, PDF+ZIP polyglot, worker timeout/CPU/memory/file-size limit or crash |
 | `busy` | another extraction holds the lock |
 | `bad_cursor` | malformed or out-of-range cursor / `--pages` / `--sheet` (caller error, not quarantined) |
 | `engine_unavailable` | venv or extractor missing, unparsable output |
@@ -69,9 +71,18 @@ rows, slides, nextCursor`) plus additive counters: `firstPage, lastPage, ocrPage
 instructions"), the coverage line, warnings and notes; then the content between `<<<BASHT-DOCUMENT-BEGIN <nonce>>>>`
 and `<<<BASHT-DOCUMENT-END <nonce>>>>` (a random 12-hex nonce per run, so a document cannot fake the end marker);
 then, when anything was not read, an explicit `⚠ TRUNCATED` line with the cursor to continue (or, for fixed limits,
-the statement that those parts cannot be reached). A chunk is at most 60,000 characters in total (banner included);
-`basht-extract` additionally bounds its output to 60,000 UTF-16 code units. A single unit longer than a chunk is cut
-and said to be cut (`text_truncated`), so every call makes progress.
+the statement that those parts cannot be reached). Lengths are counted in **UTF-16 code units** (what a JS string's
+`length`, the bridge and lab L10 count): a chunk is at most 60,000 units in total (banner included), `chars` and
+`charsRead` are in units, and a non-BMP character (emoji) counts 2. A single unit longer than a chunk is cut and said
+to be cut (`text_truncated`), so every call makes progress. If any later stage ever has to cut a chunk (the worker's
+final check, `basht-extract`, the bridge's `fitDerived`), the `nextCursor` is DROPPED and the cut is stated: a cursor
+always points exactly where the text stopped.
+
+Document text that imitates BASHT's own markers is visibly quoted (`⟦quoted⟧`, and `<<<` becomes `‹‹‹`): the fence
+text anywhere, `BASHT-UNTRUSTED-DOCUMENT`, and lines starting with `> ⚠`, `⚠ TRUNCATED`, `> Coverage:`/`Warnings:`/
+`Note:` or `<!--`. Bidi overrides/isolates (U+202A–202E, U+2066–2069), zero-width space, word joiner, invisible
+operators and BOMs are removed from all document text, sheet names and CSV cells; Arabic shaping characters (ZWNJ,
+ZWJ), LRM/RLM, harakat, tatweel and Arabic-Indic digits are kept.
 
 Per kind:
 - **XLSX** (openpyxl read-only, values and formulas): a workbook summary and column profiles (filled/numeric count,
@@ -88,7 +99,10 @@ Per kind:
   marked), text boxes (no `mc:Fallback` duplicates), then headers, footers, footnotes, endnotes, comments. Hidden
   text `⟨hidden text: …⟩`, tracked deletions `⟨deleted: …⟩`, moves → `hidden_content`; INCLUDETEXT/INCLUDEPICTURE/LINK
   fields → `external_links_ignored`; DDE/DDEAUTO fields → `dde_neutralised`. Cursor = block index.
-- **PPTX** (python-pptx): every slide with titles, text, tables, chart series, groups, speaker notes; hidden slides
+- **PPTX** (shape tree read from the XML, iteratively: groups at any depth; python-pptx for chart data): every slide
+  with titles, text, tables, chart series, speaker notes; hidden shapes (`cNvPr hidden="1"`, also inside a hidden
+  group) are included as `⟨hidden shape: …⟩` → `hidden_content`; a shape that cannot be read is marked
+  `⟨shape not readable⟩` and raises `text_truncated` (coverage is then never "complete"); hidden slides
   marked → `hidden_content`. Cursor = slide index.
 - **PDF** (pypdfium2): text layer surveyed on up to 2,000 pages (`chars`, `textLayer` full/partial/none); text in
   batches of 20 pages (`--pages A-B` narrows a batch). JavaScript, open actions, launch/remote actions, embedded
@@ -114,16 +128,47 @@ Per kind:
 
 ## Sandbox (worker)
 
-rlimits: CPU 90 s, address space 1.5 GB, files written ≤200 MB, 256 open files, no core; empty environment
-(HOME/TMPDIR = its private dir); wall clock (parent timeout + `SIGALRM` in the worker); `PR_SET_PDEATHSIG` (dies with
-the parent); stays in the parent's process group so the wrapper's group kill reaches it; `python -I -B`; an audit
-hook installed before any parser import blocks `socket.*`, `subprocess.*`, `os.exec*/spawn*/posix_spawn/fork/system/
-kill`, `pty`, `urllib/http.client/ftplib/smtplib…`, `ctypes.dlopen` of anything but PDFium (and the `dlopen(NULL)`
-ctypes itself does), and every write/rename/delete/chmod/link outside its temp and output dirs. The parent itself
-uses the standard library only (`-S`: not even the venv's site-packages). Limits: this is not a kernel sandbox
-(seccomp/namespaces are not assumed on Railway); a memory-safety bug in lxml/libxml2, Pillow, PDFium or tesseract is
-contained only by the rlimits, the process boundary and the empty environment. Embedded images are counted, not
-read; every continuation re-parses the file.
+Layers, in order (security review B7, items 3; every layer is REPORTED, none is assumed):
+
+1. **Process limits.** rlimits: CPU 90 s, address space 1.5 GB, files written ≤200 MB, 256 open files, no core; empty
+   environment (HOME/TMPDIR = its private dir); wall clock (parent timeout + `SIGALRM`); `PR_SET_PDEATHSIG`; in the
+   parent's process group (the wrapper's group kill reaches it); `python -I -B`, run from a private copy of
+   `worker.py`. The worker only writes inside its own temp dir; the parent moves the output into place.
+2. **Unprivileged uid.** In the image the engine (and so the parent) runs as `openclaw` via `gosu`: the worker runs as
+   `openclaw`. When the parent runs as **root** (a root shell, tests), the worker and tesseract drop to
+   `BASHT_OFFICE_WORKER_UID` (default 65534, `nobody`, no supplementary groups) and the private temp dir is handed to
+   that uid; the venv and `/app/tools/office` must be readable by it (they are, 0755, in the image).
+3. **Audit hook** (installed before anything else): no `socket.*`, `subprocess.*`, `os.exec*/spawn*/posix_spawn/fork/
+   system/kill`, `pty`, `urllib/http.client/ftplib/smtplib…`; no write/rename/delete/chmod/link outside its dirs.
+   `ctypes.dlopen`: only during the **import window** (PDFium by name, and `dlopen(NULL)` which ctypes' own import does
+   on 3.11); the window closes after the parsers for the kind are imported and BEFORE any document byte is parsed;
+   after that every `dlopen` is refused, including `CDLL(None)` (the review's PoC: `ctypes.CDLL(None).system(...)`).
+4. **Kernel layers** (installed with `prctl`/`syscall` through ctypes right after the window, when the host allows):
+   **landlock** (ABI ≥1: writes, creations, removals and `execve` allowed only beneath the worker's two dirs; reads
+   unrestricted), **`PR_SET_NO_NEW_PRIVS`**, and a **seccomp-bpf** filter (x86_64 and aarch64; wrong architecture and
+   the x32 ABI refused) returning EPERM for `socket/socketpair/connect/bind/listen/accept/accept4`, `execve/execveat`,
+   `fork/vfork` and `clone` without `CLONE_THREAD` (`clone3` → ENOSYS so libc falls back to the filtered `clone`),
+   `ptrace`, `process_vm_readv/writev`, `mount/umount2/pivot_root/chroot/setns/unshare`, module/kexec/bpf/perf/keyctl/
+   userfaultfd/io_uring/personality/open_by_handle_at. Threads still work (nothing legitimate uses the rest).
+
+What was installed is returned with every extraction (`sandbox: {auditHook, dlopenClosed, noNewPrivs, seccomp,
+landlock (ABI or 0), uid, level}`, `level` = `kernel` | `seccomp` | `audit-hook-only`), by `--probe` and by the
+self-test. The Node wrapper exposes it as `result.sandbox` and `sandboxLevel()` (last reported, or `null` before any
+run); `probeOffice()` returns it too. On a host that refuses the kernel layers the worker still runs and says
+`seccomp: false` / `level: "audit-hook-only"`: the owner decides whether to require `kernel` (owner decision 9).
+
+The self-test runs the review's PoC (`CDLL(None).system`) and, with the libc handle the worker kept from its window,
+native `socket()`, `execve()` (a missing program: a refused call fails with EPERM, an allowed one only with ENOENT),
+`clone()` (invalid flags: EINVAL unless refused) and `open(O_CREAT)` outside its dirs: a layer that reports itself
+installed must block them, otherwise the self-test (and the image build) fails.
+
+Measured: here (Linux 6.18, root) and in the image under Docker's default seccomp profile (CPython 3.11, as `openclaw`
+and as root): landlock ABI 7 + seccomp + no_new_privs → `level: kernel`; the full corpus passes. Railway's runtime has
+not been probed: run `safe_extract.py --probe` there (or read `sandboxLevel()`) before relying on `kernel`.
+Remaining limits: a memory-safety bug in lxml/libxml2, Pillow, PDFium or tesseract runs inside these layers (it can
+read what the uid can read and burn CPU/memory up to the rlimits; it cannot open sockets, start programs or write
+outside the worker's dirs when `level` is `kernel`). Tesseract itself gets the rlimits and the uid drop, not
+seccomp/landlock. Embedded images are counted, not read; every continuation re-parses the file.
 
 ## `basht-extract <id>` (the agent's only way to re-read an attachment)
 
@@ -148,7 +193,7 @@ Footer text requested from ENG-1 (no filesystem path in it): see `docs/B7-ENG2-C
 |---|---|
 | Input | 15,000,000 bytes |
 | ZIP | ≤5,000 entries; ≤300 MB inflated (measured while inflating); ≤150 MB per entry; ratio ≤200 once an entry passes 1 MiB; no `..`, `.`, absolute, backslash, drive or duplicate (case-insensitive) names; nothing before the first entry or after the end record; stored/deflate only; no encrypted entries |
-| XML | any `<!DOCTYPE`/`<!ENTITY` in any XML part → refused; lxml without entities/network/DTD/huge trees |
+| XML | every XML part must be UTF-8 (a UTF-16/32 BOM, a NUL byte or a declared encoding other than UTF-8/ASCII → refused, so the byte scans see real characters); any `<!DOCTYPE`/`<!ENTITY` → refused; lxml without entities/network/DTD/huge trees, and a document with an unresolved entity node is refused (it would hide its text and the text after it) |
 | Chunk | 60,000 characters (`--max-chars` may only lower it, minimum 2,000) |
 | Spreadsheets | 300,000 rows/sheet, 512 columns, 200 sheets (all reported) |
 | PDF | 20 pages per chunk; 2,000 pages surveyed; 20 OCR pages per call; 10 rendered pages per call |
@@ -215,3 +260,5 @@ network; downloads wheels for CPython 3.11 x86_64/aarch64 and 3.12/3.13 x86_64 a
 7. Delivery route for created files ([L7]): the marker line `[[file: outbox/<yyyy-mm>/<id>.<ext>]]` is a placeholder
    in one constant (`skills/basht-office-documents/scripts/office_common.py` `FILE_MARKER`) until v2 of the contract.
 8. Quarantine records are never pruned automatically (reason-only, tiny); a retention rule can be added later.
+9. Require `sandboxLevel().level === "kernel"` before enabling Office extraction (refuse to extract on a host without
+   seccomp/landlock), or accept `audit-hook-only` there. Today the extractor runs either way and reports the level.

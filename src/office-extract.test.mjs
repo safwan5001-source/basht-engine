@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createOfficeExtractor, sanitizeMeta, EXTRACT_ERRORS, EXTRACT_WARNINGS } from "./office-extract.js";
+import { createOfficeExtractor, sanitizeMeta, sanitizeSandbox, EXTRACT_ERRORS, EXTRACT_WARNINGS } from "./office-extract.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "office-extract-test-"));
@@ -47,6 +47,23 @@ test("a good result is passed through with the meta reduced to the contract fiel
   assert.deepEqual(r.csvPaths, [path.join(tmp, "in.derived", "csv", "a.csv")], "paths outside outDir are dropped");
   assert.deepEqual(r.meta, { kind: "docx", truncated: true, warnings: ["hidden_content"], blocks: 3, nextCursor: "b2" });
   assert.equal(r.stats.elapsedMs, 250);
+});
+
+test("the worker's confinement is exposed as reported, never assumed (sandboxLevel)", async () => {
+  const mk = (sb) => fakeScript("sb-" + JSON.stringify(sb).length + Math.random(), `
+    const fs = require("node:fs"); const out = arg("--out"); fs.mkdirSync(out, { recursive: true }); fs.writeFileSync(out + "/derivative.md", "x");
+    console.log(JSON.stringify({ ok: true, derivativePath: out + "/derivative.md", meta: {}, sandbox: ${JSON.stringify(sb)} }));`);
+  const x = createOfficeExtractor({ python: fakePython, script: mk({ level: "kernel", seccomp: true, landlock: 7, noNewPrivs: true, dlopenClosed: true, uid: 65534 }), stateDir: tmp });
+  assert.equal(x.sandboxLevel(), null, "unknown before anything ran");
+  const r = await x.extractFile({ path: input, kind: "docx" });
+  assert.deepEqual(r.sandbox, { level: "kernel", seccomp: true, landlock: 7, noNewPrivs: true, dlopenClosed: true, unprivileged: true });
+  assert.deepEqual(x.sandboxLevel(), r.sandbox);
+  const y = createOfficeExtractor({ python: fakePython, script: mk({ level: "kernel", seccomp: "yes", uid: 0 }), stateDir: tmp });
+  const r2 = await y.extractFile({ path: input, kind: "docx" });
+  assert.equal(r2.sandbox.seccomp, false, "only a literal true counts");
+  assert.equal(r2.sandbox.unprivileged, false);
+  assert.equal(sanitizeSandbox({ level: "root-kit" }).level, "audit-hook-only");
+  assert.equal(sanitizeSandbox(null), null);
 });
 
 test("a derivative path outside the output dir is refused", async () => {
@@ -162,6 +179,9 @@ test("real extractor: corpus cases through extractFile", { skip: real ? false : 
   assert.equal(x.officeAvailable(), true);
   const probe = await x.probeOffice();
   assert.equal(probe.imports, true);
+  assert.ok(probe.sandbox && probe.sandbox.dlopenClosed, "the probe runs a real worker and reports its confinement");
+  t.diagnostic(`sandbox on this host: ${JSON.stringify(probe.sandbox)}`);
+  assert.deepEqual(x.sandboxLevel(), probe.sandbox);
   const rows = [];
   for (const c of cases) {
     const t0 = Date.now();

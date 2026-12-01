@@ -30,7 +30,8 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 EXT = {"pdf": "pdf", "txt": "txt", "md": "md", "csv": "csv", "json": "json", "docx": "docx", "xlsx": "xlsx",
        "pptx": "pptx", "xls": "xls"}
 MAX_UTF16 = 60_000
-CLIP_LINE = "\n\n⚠ TRUNCATED by basht-extract at 60,000 characters: the rest of this chunk is NOT shown.\n"
+CLIP_LINE = ("\n\n⚠ TRUNCATED by basht-extract at 60,000 characters: the rest of this chunk is NOT shown and no cursor "
+             "continues from here.\n")
 META_MAX = 64 * 1024
 
 
@@ -134,15 +135,21 @@ def main(argv):
         tmp = tempfile.mkdtemp(prefix="basht-extract-")
         py = os.environ.get("OFFICE_PYTHON") or sys.executable
         ns = argparse.Namespace(input=path, kind=kind, out=os.path.join(tmp, "out"), cursor=cursor, quarantine="",
-                                python=os.path.abspath(py), max_chars=58_000, ocr="auto", render="",
+                                python=os.path.abspath(py), max_chars=60_000, ocr="auto", render="",
                                 lock="", wait_lock=60.0, pages=a.pages, sheet=a.sheet)
         r = safe_extract.extract(ns)
         if not r.get("ok"):
             raise Fail(r.get("error") or "engine_unavailable")
         with open(r["derivativePath"], encoding="utf-8") as fh:
-            text = fit(fh.read())
+            raw = fh.read()
+        text = fit(raw)
+        meta = r["meta"]
+        if text != raw:          # never expected (the extractor counts UTF-16 too); if it happens the cursor would lie
+            meta.pop("nextCursor", None)
+            meta["truncated"] = True
+            meta["warnings"] = sorted(set(meta.get("warnings", [])) | {"text_truncated"})
         sys.stdout.write(text.rstrip("\n") + "\n")
-        print(json.dumps({"ok": True, "id": a.id, "meta": r["meta"]}, ensure_ascii=False))
+        print(json.dumps({"ok": True, "id": a.id, "meta": meta}, ensure_ascii=False))
         return 0
     except Fail as e:
         print(json.dumps({"ok": False, "id": a.id if ID_RE.match(a.id or "") else None, "error": str(e)}))

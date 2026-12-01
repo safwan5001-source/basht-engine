@@ -100,7 +100,7 @@ CODE = {
     "zip_size_mismatch": "corrupt", "parse_error": "corrupt",
     "zip_too_many_entries": "unsafe", "zip_entry_too_large": "unsafe", "zip_total_too_large": "unsafe",
     "zip_ratio": "unsafe", "zip_path": "unsafe", "zip_duplicate": "unsafe", "zip_compression": "unsafe",
-    "xml_dtd": "unsafe", "polyglot": "unsafe", "timeout": "unsafe", "cpu_limit": "unsafe", "memory_limit": "unsafe",
+    "xml_dtd": "unsafe", "xml_encoding": "unsafe", "xml_entity": "unsafe", "polyglot": "unsafe", "timeout": "unsafe", "cpu_limit": "unsafe", "memory_limit": "unsafe",
     "file_size_limit": "unsafe", "crash": "unsafe", "child_failed": "unsafe",
     "busy": "busy", "bad_cursor": "bad_cursor", "engine_unavailable": "engine_unavailable",
 }
@@ -251,6 +251,20 @@ def eocd_check(path, size, infos):
         raise Reject("polyglot")
 
 
+XML_DECL = re.compile(rb'^\s*<\?xml[^>]*?encoding\s*=\s*["\']([A-Za-z0-9._-]+)["\']')
+
+
+def xml_utf8_only(head):
+    """OOXML producers write UTF-8. A part in UTF-16/UTF-32 (BOM) or declaring another encoding is refused: the DTD/entity
+    scan works on bytes and must see the real characters (review h01/h02: a UTF-16 DOCTYPE slipped past it)."""
+    if head.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00")):
+        raise Reject("xml_encoding")
+    body = head[3:] if head.startswith(b"\xef\xbb\xbf") else head
+    m = XML_DECL.match(body[:400])
+    if m and m.group(1).lower() not in (b"utf-8", b"utf8", b"us-ascii", b"ascii"):
+        raise Reject("xml_encoding")
+
+
 def scan_part(zf, info, budget, found):
     """Inflate one part in bounded chunks (header sizes are never trusted); enforce size/ratio; look for DTDs,
     DDE, formulas and hidden content markers in XML parts."""
@@ -271,6 +285,10 @@ def scan_part(zf, info, budget, found):
             if n > LIMITS["zip_ratio_floor"] and n > LIMITS["zip_max_ratio"] * max(info.compress_size, 1):
                 raise Reject("zip_ratio")
             if xml:
+                if n == len(chunk):                       # first chunk: the part must be UTF-8 (see xml_utf8_only)
+                    xml_utf8_only(chunk)
+                if b"\x00" in chunk:                       # UTF-16/32 without a BOM: the ASCII scans below would be blind
+                    raise Reject("xml_encoding")
                 w = tail + chunk
                 if b"<!DOCTYPE" in w or b"<!ENTITY" in w or b"<!doctype" in w:
                     raise Reject("xml_dtd")
@@ -403,26 +421,26 @@ def text_derivative(src, kind, cursor, out, max_chars, nonce):
         text = data.decode("utf-8", "replace")
         warnings.add("not_utf8_text")
     text = text.replace("\r\n", "\n")
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]", "", text)
+    text = neutralise(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]", "", text))
     start = 0
     if cursor:
         m = re.fullmatch(r"c(\d{1,9})", cursor)
         if not m or int(m.group(1)) >= len(text):
             raise Reject("bad_cursor")
         start = int(m.group(1))
-    body_budget = max(1000, max_chars - 1200)
-    end = min(len(text), start + body_budget)
+    body_budget = max(1000, max_chars - 1200)    # UTF-16 code units (banner, fences, TRUNCATED line: < 1,200)
+    end = start + len(cut16(text[start:start + body_budget], body_budget))
     if end < len(text):                           # cut at a line break when one is near
-        nl = text.rfind("\n", start + body_budget // 2, end)
+        nl = text.rfind("\n", start + (end - start) // 2, end)
         end = nl + 1 if nl > 0 else end
     chunk = text[start:end]
     truncated = end < len(text)
-    meta = {"kind": kind, "truncated": truncated, "warnings": [], "chars": len(text), "charsRead": len(chunk)}
+    meta = {"kind": kind, "truncated": truncated, "warnings": [], "chars": u16(text), "charsRead": u16(chunk)}
     if truncated:
         warnings.add("text_truncated")
         meta["nextCursor"] = "c%d" % end
     meta["warnings"] = sorted(warnings)
-    cov = "characters %d-%d of %d" % (start + 1, end, len(text))
+    cov = "characters %d-%d of %d" % (u16(text[:start]) + 1, u16(text[:end]), u16(text))
     md = banner(kind, nonce, cov, meta["warnings"], [])
     md += "\n" + fence_open(nonce) + "\n" + chunk.rstrip("\n") + "\n" + fence_close(nonce) + "\n"
     if truncated:
@@ -431,6 +449,42 @@ def text_derivative(src, kind, cursor, out, max_chars, nonce):
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(md)
     return meta, path
+
+
+# ---- shared with worker.py (kept textually identical): UTF-16 accounting and neutralising document text ----
+# Lengths are counted in UTF-16 code units, what the bridge and the model's tooling count (a JS string's length).
+INVISIBLE = re.compile("[\u202a-\u202e\u2066-\u2069\u200b\u2060-\u2064\ufeff\u180e]")   # bidi overrides/isolates,
+# zero-width space, word joiner, invisible operators, BOM. Kept: ZWNJ/ZWJ (U+200C/D, Arabic/Persian shaping), LRM/RLM.
+MARKER = re.compile(r"<<<\s*BASHT|BASHT-UNTRUSTED-DOCUMENT|BASHT-DOCUMENT-(?:BEGIN|END)", re.I)
+LINE_MARKER = re.compile(r"^([ \t]*)(>[ \t]*\u26a0|\u26a0[ \t]*TRUNCATED|>[ \t]*(?:Coverage|Warnings|Note)[ \t]*:|<!--)",
+                         re.M | re.I)
+QUOTED = "\u27e6quoted\u27e7"
+
+
+def u16(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def cut16(s, n):
+    """The longest prefix of s that is at most n UTF-16 code units (never splits a character)."""
+    if u16(s) <= n:
+        return s
+    lo, hi = 0, min(len(s), n)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if u16(s[:mid]) <= n:
+            lo = mid
+        else:
+            hi = mid - 1
+    return s[:lo]
+
+
+def neutralise(s):
+    """Document text that imitates BASHT's own markers (fences, banner, TRUNCATED/coverage lines) is visibly quoted;
+    invisible bidi/zero-width controls are removed."""
+    s = INVISIBLE.sub("", s)
+    s = MARKER.sub(lambda m: QUOTED + m.group(0).replace("<", "\u2039"), s)
+    return LINE_MARKER.sub(lambda m: m.group(1) + QUOTED + " " + m.group(2), s)
 
 
 # shared with worker.py (kept textually identical there): banner, fences, truncation line
@@ -471,14 +525,41 @@ def _pdeathsig():
         pass
 
 
+def worker_uid():
+    """The uid the worker and tesseract run as. In the image the engine (and so this parent) runs as `openclaw`: no
+    change. When this parent runs as root, children drop to BASHT_OFFICE_WORKER_UID (default 65534, nobody) so a
+    compromised parser does not hold root."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        uid = int(os.environ.get("BASHT_OFFICE_WORKER_UID", "65534"))
+    except ValueError:
+        uid = 65534
+    return uid if uid > 0 else 65534
+
+
+def hand_over(*paths):
+    uid = worker_uid()
+    if uid is None:
+        return
+    for p in paths:
+        os.chown(p, uid, uid)
+
+
 def _child_limits(cpu, as_bytes, fsize, nofile):
+    uid = worker_uid()
+
     def apply():
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 5))
         resource.setrlimit(resource.RLIMIT_AS, (as_bytes, as_bytes))
         resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
         resource.setrlimit(resource.RLIMIT_NOFILE, (nofile, nofile))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        _pdeathsig()
+        if uid is not None:
+            os.setgroups([])
+            os.setgid(uid)
+            os.setuid(uid)
+        _pdeathsig()                       # after setuid: a credential change clears the parent-death signal
     return apply
 
 
@@ -493,10 +574,22 @@ def child_env(tmp):
 
 def run_worker(python, spec, tmp, deadline):
     spec_path = os.path.join(tmp, "spec.json")
+    if os.environ.get("BASHT_OFFICE_NO_KERNEL_SANDBOX") == "1":    # tests only: simulate a host without seccomp/landlock
+        spec["no_kernel_sandbox"] = True
     with open(spec_path, "w", encoding="utf-8") as fh:
         json.dump(spec, fh)
+    hand_over(tmp, spec_path, spec["out"], *([spec["src"]] if spec.get("src") else []))
+    for d in (os.path.join(tmp, "ocr"),):
+        if os.path.isdir(d):
+            for f in os.listdir(d):
+                hand_over(os.path.join(d, f))
     wall = max(5.0, deadline - now())
-    cmd = [python, "-I", "-B", WORKER, spec_path]
+    worker = os.path.join(tmp, "worker.py")      # a private copy: readable by the (possibly dropped) worker uid
+    if not os.path.exists(worker):
+        shutil.copyfile(WORKER, worker)
+        os.chmod(worker, 0o400)
+        hand_over(worker)
+    cmd = [python, "-I", "-B", worker, spec_path]
     t = now()
     try:
         p = subprocess.Popen(cmd, cwd=tmp, env=child_env(tmp), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -639,6 +732,31 @@ def commit_out(out, stage):
     os.rename(stage, out)
 
 
+def adopt(wout, stage):
+    """Move the worker's output (written inside its temp dir) into the staged output dir, owned by us again."""
+    me = os.geteuid()
+    for name in os.listdir(wout):
+        dst = os.path.join(stage, name)
+        shutil.move(os.path.join(wout, name), dst)
+        if worker_uid() is not None:
+            for root, dirs, files in os.walk(dst):
+                for x in [root] + [os.path.join(root, f) for f in files]:
+                    os.lchown(x, me, me)
+            if not os.path.isdir(dst):
+                os.lchown(dst, me, me)
+
+
+SANDBOX_KEYS = ("auditHook", "dlopenClosed", "noNewPrivs", "seccomp", "landlock", "uid")
+
+
+def sandbox_summary(sb):
+    sb = sb if isinstance(sb, dict) else {}
+    out = {k: sb.get(k) for k in SANDBOX_KEYS}
+    out["level"] = ("kernel" if out["seccomp"] and out["landlock"] else "seccomp" if out["seccomp"]
+                    else "audit-hook-only")
+    return out
+
+
 def rebase(p, stage, out):
     return os.path.join(out, os.path.relpath(p, stage)) if isinstance(p, str) and p.startswith(stage + os.sep) else p
 
@@ -749,7 +867,9 @@ def extract(a):
         if ocr_on:
             exe, langs = tessdata_langs()
             ocr_on = bool(exe) and "ara" in langs and "eng" in langs
-        spec = {"kind": kind, "src": src, "out": stage, "tmp": tmp, "max_chars": a.max_chars, "cursor": a.cursor or "",
+        wout = os.path.join(tmp, "out")              # the worker writes only inside its own temp dir
+        os.mkdir(wout, 0o700)
+        spec = {"kind": kind, "src": src, "out": wout, "tmp": tmp, "max_chars": a.max_chars, "cursor": a.cursor or "",
                 "nonce": nonce, "pre_warnings": pre["warnings"], "pre_notes": pre["notes"],
                 "has_formulas": pre.get("formulas", True), "ocr_enabled": ocr_on, "ocr": None, "render": render,
                 "deadline_s": max(5.0, deadline - now() - 2.0), "sheet": getattr(a, "sheet", "") or "",
@@ -771,6 +891,7 @@ def extract(a):
                 tp = os.path.join(ocr_dir, "p%06d.txt" % pno)
                 with open(tp, "w", encoding="utf-8") as fh:
                     fh.write(txt)
+                hand_over(tp)
                 done[str(pno)] = tp
             failed += [p for p, _ in r["need_ocr"][LIMITS["ocr_max_pages"]:]]
             STATS["ocr_pages"] = len(done)
@@ -778,12 +899,14 @@ def extract(a):
             spec["ocr"] = {"done": done, "failed": failed}
             spec["deadline_s"] = max(5.0, deadline - now() - 1.0)
             r = run_worker(python, spec, tmp, deadline)
+        adopt(wout, stage)
         commit_out(out, stage)
-        stg, stage = stage, None
-        res.update(ok=True, meta=r["meta"], derivativePath=rebase(r.get("derivative"), stg, out),
-                   csvPaths=[rebase(p, stg, out) for p in r.get("csv", [])],
-                   profilePath=rebase(r.get("profile"), stg, out),
-                   rendered=[rebase(p, stg, out) for p in r.get("rendered", [])])
+        stage = None
+        res.update(ok=True, meta=r["meta"], derivativePath=rebase(r.get("derivative"), wout, out),
+                   csvPaths=[rebase(p, wout, out) for p in r.get("csv", [])],
+                   profilePath=rebase(r.get("profile"), wout, out),
+                   rendered=[rebase(p, wout, out) for p in r.get("rendered", [])])
+        res["sandbox"] = sandbox_summary(r.get("sandbox"))
         return res
     except Reject as e:
         code = CODE.get(e.reason, "unsafe")
@@ -822,6 +945,19 @@ def probe(python):
             pass
     exe, langs = tessdata_langs()
     info["langs"] = [x for x in langs if x in ("ara", "eng")]
+    info["sandbox"] = sandbox_summary(None)
+    if info["imports"]:
+        tmp = tempfile.mkdtemp(prefix="bx-probe-")
+        try:
+            os.chmod(tmp, 0o700)
+            wout = os.path.join(tmp, "out")
+            os.mkdir(wout, 0o700)
+            r = run_worker(python, {"kind": "probe", "src": "", "out": wout, "tmp": tmp, "deadline_s": 30}, tmp, now() + 40)
+            info["sandbox"] = sandbox_summary(r.get("sandbox"))
+        except Reject:
+            pass
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
     info["ocr"] = bool(exe) and "ara" in langs and "eng" in langs
     return info
 
@@ -836,6 +972,7 @@ def selftest(python):
         os.chmod(tmp, 0o700)
         out = os.path.join(tmp, "fixtures")
         os.mkdir(out)
+        hand_over(tmp, out)
         spec = {"kind": "selftest", "src": "", "out": out, "tmp": tmp, "max_chars": 1000, "cursor": "", "nonce": "x",
                 "pre_warnings": [], "pre_notes": [], "ocr_enabled": False, "ocr": None, "render": None,
                 "deadline_s": 60}
@@ -844,9 +981,20 @@ def selftest(python):
         except Reject as e:
             r = {"sandbox": {"error": e.reason}, "fixtures": {}}
         report["sandbox"] = r.get("sandbox", {})
+        report["level"] = sandbox_summary(r.get("level"))
         want = {"socket": "blocked", "subprocess": "blocked", "os_system": "blocked", "write_outside": "blocked",
-                "dlopen": "blocked", "write_inside": "allowed", "fork": "blocked"}
+                "dlopen": "blocked", "dlopen_null": "blocked", "write_inside": "allowed", "fork": "blocked"}
+        if report["level"]["seccomp"]:            # a layer that says it is installed must actually block
+            want.update(native_socket="blocked", native_exec="blocked", native_fork="blocked")
+        if report["level"]["landlock"]:
+            want["native_write_outside"] = "blocked"
         ok = ok and all(report["sandbox"].get(k) == v for k, v in want.items())
+        for f in os.listdir("/tmp"):
+            if f.startswith("basht-office-native-"):
+                try:
+                    os.unlink(os.path.join("/tmp", f))
+                except OSError:
+                    pass
         report["extract"] = {}
         for kind, (path, needle) in sorted(r.get("fixtures", {}).items()):
             ns = argparse.Namespace(input=path, kind=kind, out=os.path.join(tmp, "o-" + kind), cursor="",

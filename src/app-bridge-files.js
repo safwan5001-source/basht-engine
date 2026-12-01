@@ -295,7 +295,7 @@ export function createFilesService({ stateDir, extractor, pdfLib, now = Date.now
         if (f.cut) {
           d = path.join(root, "basht-derived-fitted.md");
           fs.writeFileSync(d, f.text, { mode: 0o600, flag: "wx" });
-          meta = { ...(meta ?? {}), truncated: true, warnings: [...(Array.isArray(meta?.warnings) ? meta.warnings : []), "text_truncated"] };
+          meta = { ...(meta ?? {}), truncated: true, nextCursor: undefined, warnings: [...(Array.isArray(meta?.warnings) ? meta.warnings : []), "text_truncated"] };
         }
       }
       return { meta, derivativePath: d, csvPaths, cleanup };

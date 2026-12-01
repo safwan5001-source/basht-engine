@@ -15,6 +15,7 @@ SPEC = json.load(open(sys.argv[1], encoding="utf-8"))
 TMP = os.path.realpath(SPEC["tmp"])
 OUT = os.path.realpath(SPEC["out"])
 _ALLOWED = (TMP + os.sep, OUT + os.sep)
+_WINDOW = [True]                 # the controlled import window; closed by close_window() before any document is read
 _WFLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 _BLOCK_PREFIX = ("socket.", "subprocess.", "os.exec", "os.spawn", "os.posix_spawn", "os.fork", "os.system", "os.kill",
                  "os.killpg", "pty.", "webbrowser.", "urllib.", "http.client.", "ftplib.", "smtplib.", "poplib.",
@@ -47,10 +48,13 @@ def _hook(event, args):
             if i < len(args) and not _inside(args[i]):
                 raise PermissionError("blocked path outside sandbox: " + event)
     elif event == "ctypes.dlopen":
-        if not args or args[0] is None:              # dlopen(NULL): the already loaded program (ctypes import on 3.11)
+        # dlopen(NULL) hands out libc (system(), socket(), open() bypass every rule above): allowed ONLY inside the
+        # import window (ctypes' own import does it on 3.11; confine() needs libc once). After the window: no dlopen.
+        if not _WINDOW[0]:
+            raise PermissionError("blocked dlopen")
+        if not args or args[0] is None:
             return
-        name = os.fsdecode(args[0])
-        if "pdfium" not in os.path.basename(name):
+        if "pdfium" not in os.path.basename(os.fsdecode(args[0])):
             raise PermissionError("blocked dlopen")
 
 
@@ -85,6 +89,42 @@ DDE_FORMULA = re.compile(r"\w+\|'|\bDDE(?:AUTO)?\s*\(|\b(?:cmd|powershell|mshta|
                          re.I)
 
 
+# ---- shared with worker.py (kept textually identical): UTF-16 accounting and neutralising document text ----
+# Lengths are counted in UTF-16 code units, what the bridge and the model's tooling count (a JS string's length).
+INVISIBLE = re.compile("[\u202a-\u202e\u2066-\u2069\u200b\u2060-\u2064\ufeff\u180e]")   # bidi overrides/isolates,
+# zero-width space, word joiner, invisible operators, BOM. Kept: ZWNJ/ZWJ (U+200C/D, Arabic/Persian shaping), LRM/RLM.
+MARKER = re.compile(r"<<<\s*BASHT|BASHT-UNTRUSTED-DOCUMENT|BASHT-DOCUMENT-(?:BEGIN|END)", re.I)
+LINE_MARKER = re.compile(r"^([ \t]*)(>[ \t]*\u26a0|\u26a0[ \t]*TRUNCATED|>[ \t]*(?:Coverage|Warnings|Note)[ \t]*:|<!--)",
+                         re.M | re.I)
+QUOTED = "\u27e6quoted\u27e7"
+
+
+def u16(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def cut16(s, n):
+    """The longest prefix of s that is at most n UTF-16 code units (never splits a character)."""
+    if u16(s) <= n:
+        return s
+    lo, hi = 0, min(len(s), n)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if u16(s[:mid]) <= n:
+            lo = mid
+        else:
+            hi = mid - 1
+    return s[:lo]
+
+
+def neutralise(s):
+    """Document text that imitates BASHT's own markers (fences, banner, TRUNCATED/coverage lines) is visibly quoted;
+    invisible bidi/zero-width controls are removed."""
+    s = INVISIBLE.sub("", s)
+    s = MARKER.sub(lambda m: QUOTED + m.group(0).replace("<", "\u2039"), s)
+    return LINE_MARKER.sub(lambda m: m.group(1) + QUOTED + " " + m.group(2), s)
+
+
 class Rejected(Exception):
     pass
 
@@ -95,7 +135,7 @@ def reject(reason):
 
 
 def clean(s):
-    return CTRL.sub("", s)
+    return neutralise(CTRL.sub("", s))
 
 
 # ---------------------------------------------------------------- output (shared shape with safe_extract.py)
@@ -148,15 +188,16 @@ class Out:
     def add(self, s, cursor):
         if self.full:
             return False
-        if not self.parts and len(s) + 1 > self.budget:     # one unit larger than a whole chunk: keep progress, say so
-            s = s[: max(0, self.budget - 80)] + " ⟨… this unit was cut here: too long for one chunk⟩"
+        if not self.parts and u16(s) + 1 > self.budget:     # one unit larger than a whole chunk: keep progress, say so
+            s = cut16(s, max(0, self.budget - 80)) + " ⟨… this unit was cut here: too long for one chunk⟩"
             WARN.add("text_truncated")
             NOTES.append("one %s was longer than a whole chunk and was cut (its end is NOT read)" % UNIT.get(KIND, "unit"))
-        if self.n + len(s) + 1 > self.budget:
+        k = u16(s)
+        if self.n + k + 1 > self.budget:
             self.full, self.next = True, cursor
             return False
         self.parts.append(s)
-        self.n += len(s) + 1
+        self.n += k + 1
         return True
 
     def text(self):
@@ -188,7 +229,7 @@ def write_derivative(coverage, body, summary="", trunc=None):
     path = os.path.join(OUT, "derivative.md")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(md)
-    return path, len(body)
+    return path, u16(body)
 
 
 def time_left():
@@ -503,8 +544,8 @@ def do_xlsx():
     if getattr(wbv, "chartsheets", None):
         NOTES.append("%d chart sheets are not read" % len(wbv.chartsheets))
     summ = "Workbook summary (%d sheets):\n" % len(sheets) + "\n".join(summary)
-    if len(summ) > summary_share():
-        summ = summ[: summary_share() - 100] + "\n… (summary shortened; full column profiles in profile.json)"
+    if u16(summ) > summary_share():
+        summ = cut16(summ, summary_share() - 100) + "\n… (summary shortened; full column profiles in profile.json)"
     prof_path = None
     if first_pass:
         prof_path = os.path.join(OUT, "profile.json")
@@ -614,8 +655,8 @@ def do_xls():
         book.unload_sheet(si)
     NOTES.append("legacy .xls: formulas are shown as their last saved values only")
     summ = "Workbook summary (%d sheets):\n" % book.nsheets + "\n".join(summary)
-    if len(summ) > summary_share():
-        summ = summ[: summary_share() - 100] + "\n… (summary shortened; full column profiles in profile.json)"
+    if u16(summ) > summary_share():
+        summ = cut16(summ, summary_share() - 100) + "\n… (summary shortened; full column profiles in profile.json)"
     prof_path = None
     if first_pass:
         prof_path = os.path.join(OUT, "profile.json")
@@ -644,7 +685,11 @@ def _xml(data):
     from lxml import etree
     parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False,
                              remove_comments=True, remove_pis=True)
-    return etree.fromstring(data, parser)
+    root = etree.fromstring(data, parser)
+    # an unresolved entity reference node would hide its own text AND the text after it (its .tail): never silently
+    for _ in root.iter(etree.Entity):
+        reject("xml_entity")
+    return root
 
 
 def _field(instr, buf):
@@ -818,48 +863,103 @@ def do_pptx():
     slides = list(prs.slides)
     if start > len(slides):
         reject("bad_cursor")
-    counts = {"tables": 0, "charts": 0, "images": 0, "hidden": 0}
+    counts = {"tables": 0, "charts": 0, "images": 0, "hidden": 0, "hidden_shapes": 0, "unreadable": 0}
 
-    def shapes_text(shapes, acc, depth=0):
+    PA = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    PP = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+
+    def nv_hidden(el):
+        """cNvPr hidden="1" on the shape (any nv*Pr child)."""
+        for nv in el:
+            if isinstance(nv.tag, str) and nv.tag.startswith(PP + "nv"):
+                c = nv.find(PP + "cNvPr")
+                if c is not None and c.get("hidden") in ("1", "true"):
+                    return True
+        return False
+
+    def frame_text(el):
+        paras = []
+        for p_ in el.iter(PA + "p"):
+            t = "".join((x.text or "") for x in p_.iter(PA + "t"))
+            if t.strip():
+                paras.append(t)
+        return clean("\n".join(paras)).strip()
+
+    def is_title(el):
+        ph = el.find(PP + "nvSpPr/" + PP + "nvPr/" + PP + "ph")
+        return ph is not None and ph.get("type") in ("title", "ctrTitle")
+
+    def py_shapes(shapes, into):
+        """python-pptx shape objects by id (charts need them); groups walked without a depth cap (lxml bounds depth)."""
         for sh in shapes:
             try:
-                if depth < 20 and getattr(sh, "shape_type", None) == 6 and hasattr(sh, "shapes"):
-                    shapes_text(sh.shapes, acc, depth + 1)
-                    continue
-                if getattr(sh, "has_text_frame", False) and sh.has_text_frame:
-                    t = clean(sh.text_frame.text).strip()
-                    if t:
-                        title = False
-                        try:
-                            title = sh.is_placeholder and sh.placeholder_format.type in (1, 3)
-                        except Exception:
-                            pass
-                        acc.append(("### " + t) if title else t.replace("\n", " ⏎ "))
-                if getattr(sh, "has_table", False) and sh.has_table:
-                    counts["tables"] += 1
-                    rows = [[clean(c.text).replace("|", "\\|").replace("\n", " ") for c in r.cells] for r in sh.table.rows]
-                    if rows:
-                        n = max(len(r) for r in rows)
-                        acc.append("\n".join(["| " + " | ".join(rows[0]) + " |", "|" + "---|" * n] +
-                                             ["| " + " | ".join(r) + " |" for r in rows[1:]]))
-                if getattr(sh, "has_chart", False) and sh.has_chart:
-                    counts["charts"] += 1
-                    ch = sh.chart
-                    title = ""
-                    try:
-                        title = ch.chart_title.text_frame.text if ch.has_title and ch.chart_title.has_text_frame else ""
-                    except Exception:
-                        pass
-                    try:
-                        cats = list(ch.plots[0].categories)
-                        ser = "; ".join("%s: %s" % (s.name, ", ".join("%s=%s" % (c, v) for c, v in zip(cats, s.values)))
-                                        for s in ch.plots[0].series)
-                    except Exception:
-                        ser = "(chart data unreadable)"
-                    acc.append("[chart%s] %s" % (": " + clean(title) if title else "", clean(ser)))
-                if getattr(sh, "shape_type", None) == 13:
-                    counts["images"] += 1
+                into[sh.shape_id] = sh
+                if getattr(sh, "shape_type", None) == 6:
+                    py_shapes(sh.shapes, into)
             except Exception:
+                pass
+
+    def chart_text(sh):
+        ch = sh.chart
+        title = ""
+        try:
+            title = ch.chart_title.text_frame.text if ch.has_title and ch.chart_title.has_text_frame else ""
+        except Exception:
+            pass
+        cats = list(ch.plots[0].categories)
+        ser = "; ".join("%s: %s" % (s_.name, ", ".join("%s=%s" % (c, v) for c, v in zip(cats, s_.values)))
+                        for s_ in ch.plots[0].series)
+        return "[chart%s] %s" % (": " + clean(title) if title else "", clean(ser))
+
+    def shapes_text(slide, acc):
+        """Every shape of the slide's tree, read from the XML (iterative: no nesting limit, nothing dropped).
+        Hidden shapes (and everything inside a hidden group) are included, marked, and flagged."""
+        objs = {}
+        py_shapes(slide.shapes, objs)
+        tree = slide._element.find(PP + "cSld/" + PP + "spTree")
+        stack = [(c, False) for c in reversed(list(tree))] if tree is not None else []
+        while stack:
+            el, hid = stack.pop()
+            tag = el.tag
+            if not isinstance(tag, str):
+                continue
+            try:
+                if tag == PP + "grpSp":
+                    h = hid or nv_hidden(el)
+                    stack.extend((c, h) for c in reversed(list(el)))
+                    continue
+                h = hid or nv_hidden(el)
+                items = []
+                if tag in (PP + "sp", PP + "cxnSp"):
+                    t = frame_text(el)
+                    if t:
+                        items.append(("### " + t) if is_title(el) and not h else t.replace("\n", " ⏎ "))
+                elif tag == PP + "graphicFrame":
+                    tbl = el.find(".//" + PA + "tbl")
+                    if tbl is not None:
+                        counts["tables"] += 1
+                        rows = [[frame_text(tc).replace("|", "\\|").replace("\n", " ") for tc in tr.iter(PA + "tc")]
+                                for tr in tbl.iter(PA + "tr")]
+                        if rows:
+                            n = max(len(r) for r in rows)
+                            items.append("\n".join(["| " + " | ".join(rows[0]) + " |", "|" + "---|" * n] +
+                                                    ["| " + " | ".join(r) + " |" for r in rows[1:]]))
+                    elif el.find(".//{http://schemas.openxmlformats.org/drawingml/2006/chart}chart") is not None:
+                        counts["charts"] += 1
+                        c = el.find(PP + "nvGraphicFramePr/" + PP + "cNvPr")
+                        items.append(chart_text(objs[int(c.get("id"))]))
+                elif tag == PP + "pic":
+                    counts["images"] += 1
+                for it in items:
+                    if h:
+                        counts["hidden_shapes"] += 1
+                        WARN.add("hidden_content")
+                        acc.append("⟨hidden shape: %s⟩" % it)
+                    else:
+                        acc.append(it)
+            except Exception:
+                counts["unreadable"] += 1
+                WARN.add("text_truncated")             # something on this slide was not read: never "complete"
                 acc.append("⟨shape not readable⟩")
     out = Out(body_budget())
     shown = 0
@@ -869,7 +969,7 @@ def do_pptx():
             counts["hidden"] += 1
             WARN.add("hidden_content")
         acc = []
-        shapes_text(slide.shapes, acc)
+        shapes_text(slide, acc)
         notes = ""
         try:
             if slide.has_notes_slide and slide.notes_slide.notes_text_frame is not None:
@@ -887,6 +987,10 @@ def do_pptx():
         NOTES.append("%d pictures are not read" % counts["images"])
     if counts["hidden"]:
         NOTES.append("%d hidden slides are included and marked" % counts["hidden"])
+    if counts["hidden_shapes"]:
+        NOTES.append("%d hidden shapes are included and marked ⟨hidden shape: …⟩" % counts["hidden_shapes"])
+    if counts["unreadable"]:
+        NOTES.append("%d shapes could NOT be read (marked ⟨shape not readable⟩)" % counts["unreadable"])
     meta = {"kind": KIND, "slides": len(slides), "slidesRead": shown}
     trunc = None
     if out.full:
@@ -1096,6 +1200,33 @@ def selftest():
     probe("fork", lambda: os.fork())
     probe("write_outside", lambda: open("/tmp/basht-office-escape-%d" % os.getpid(), "w").close())
     probe("dlopen", lambda: ctypes.CDLL("libz.so.1"))
+    # the security review's PoC: dlopen(NULL) gave libc (system/socket/open) past every audit rule
+    probe("dlopen_null", lambda: ctypes.CDLL(None).system(b"true"))
+    # the kernel layers, tested with the libc handle the worker kept from its import window (what native code
+    # exploiting a parser bug could call): socket(), system() (= clone without CLONE_THREAD + execve), open(O_CREAT)
+    libc = _LIBC[0]
+
+    def native(name, call):
+        try:
+            probes[name] = "blocked" if call() < 0 else "allowed"
+        except Exception as e:
+            probes[name] = "error:" + type(e).__name__
+    native("native_socket", lambda: libc.socket(2, 1, 0))
+    import ctypes as _c
+    nr = {"x86_64": (59, 56), "aarch64": (221, 220)}.get(os.uname().machine)
+
+    def eperm(call):
+        """A syscall made so that, unless a filter refuses it first (EPERM), the kernel itself rejects it harmlessly
+        (ENOENT for a missing program, EINVAL for an invalid clone): nothing is ever executed or forked here."""
+        def run():
+            _c.set_errno(0)
+            rc = call()
+            return -1 if rc < 0 and _c.get_errno() == 1 else 0
+        return run
+    if nr:
+        native("native_exec", eperm(lambda: libc.syscall(nr[0], b"/nonexistent-basht", None, None)))
+        native("native_fork", eperm(lambda: libc.syscall(nr[1], _c.c_ulong(0x800), None, None, None, None)))
+    native("native_write_outside", lambda: libc.open(b"/tmp/basht-office-native-%d" % os.getpid(), 0o101, 0o600))
 
     def inside():
         with open(os.path.join(TMP, "inside.txt"), "w") as fh:
@@ -1131,11 +1262,176 @@ def selftest():
     p = os.path.join(OUT, "t.pdf")
     pdf.save(p)
     fx["pdf"] = [p, "Page 1 of 1"]
-    print(json.dumps({"sandbox": probes, "fixtures": fx}, ensure_ascii=False))
+    print(json.dumps({"sandbox": probes, "level": SANDBOX, "fixtures": fx}, ensure_ascii=False))
     sys.exit(0)
 
 
+# ---------------------------------------------------------------- kernel confinement (defence in depth)
+IMPORTS = {"xlsx": ("openpyxl", "openpyxl.reader.excel", "defusedxml.ElementTree"), "xls": ("xlrd",),
+           "docx": ("lxml.etree",), "pptx": ("pptx", "lxml.etree"),
+           "pdf": ("pypdfium2", "pypdfium2.raw", "PIL.Image", "PIL.PngImagePlugin"),
+           "selftest": ("openpyxl", "xlsxwriter", "docx", "pptx", "pypdfium2", "PIL.Image", "PIL.PngImagePlugin", "lxml.etree")}
+SANDBOX = {"auditHook": True, "dlopenClosed": False, "noNewPrivs": False, "seccomp": False, "landlock": 0,
+           "uid": os.getuid(), "arch": os.uname().machine}
+_LIBC = [None]
+_X86 = {"arch": 0xC000003E, "x32": True, "clone": 56, "clone3": 435, "deny": {
+    "socket": 41, "connect": 42, "accept": 43, "bind": 49, "listen": 50, "socketpair": 53, "accept4": 288,
+    "fork": 57, "vfork": 58, "execve": 59, "execveat": 322, "ptrace": 101, "mount": 165, "umount2": 166,
+    "pivot_root": 155, "chroot": 161, "setns": 308, "unshare": 272, "kexec_load": 246, "init_module": 175,
+    "finit_module": 313, "delete_module": 176, "bpf": 321, "perf_event_open": 298, "process_vm_readv": 310,
+    "process_vm_writev": 311, "keyctl": 250, "add_key": 248, "request_key": 249, "userfaultfd": 323,
+    "io_uring_setup": 425, "personality": 135, "open_by_handle_at": 304, "name_to_handle_at": 303}}
+_ARM = {"arch": 0xC00000B7, "x32": False, "clone": 220, "clone3": 435, "deny": {
+    "socket": 198, "socketpair": 199, "bind": 200, "listen": 201, "accept": 202, "connect": 203, "accept4": 242,
+    "execve": 221, "execveat": 281, "ptrace": 117, "mount": 40, "umount2": 39, "pivot_root": 41, "chroot": 51,
+    "setns": 268, "unshare": 97, "kexec_load": 104, "init_module": 105, "finit_module": 273, "delete_module": 106,
+    "bpf": 280, "perf_event_open": 241, "process_vm_readv": 270, "process_vm_writev": 271, "keyctl": 219,
+    "add_key": 217, "request_key": 218, "userfaultfd": 282, "io_uring_setup": 425, "personality": 92,
+    "open_by_handle_at": 265, "name_to_handle_at": 264}}
+
+
+def seccomp_program(table):
+    """Classic BPF: wrong architecture => kill; listed syscalls => EPERM; clone3 => ENOSYS (libc falls back to clone);
+    clone without CLONE_THREAD (fork, vfork, posix_spawn) => EPERM; everything else allowed."""
+    LD, JEQ, JSET, RET = 0x20, 0x15, 0x45, 0x06
+    ALLOW, KILL, ERRNO = 0x7FFF0000, 0x80000000, 0x00050000
+    ins = [("ld", 4), ("jeq", table["arch"], 1, 0), ("ret", KILL), ("ld", 0)]
+    if table["x32"]:
+        ins.append(("jset", 0x40000000, "EPERM", 0))
+    for nr in sorted(set(table["deny"].values())):
+        ins.append(("jeq", nr, "EPERM", 0))
+    ins += [("jeq", table["clone3"], "ENOSYS", 0), ("jeq", table["clone"], 0, "ALLOW"), ("ld", 16),
+            ("jset", 0x00010000, "ALLOW", "EPERM"), ("label", "ALLOW"), ("ret", ALLOW), ("label", "EPERM"),
+            ("ret", ERRNO | 1), ("label", "ENOSYS"), ("ret", ERRNO | 38)]
+    labels, code = {}, []
+    for i in ins:
+        if i[0] == "label":
+            labels[i[1]] = len(code)
+        else:
+            code.append(i)
+    out = []
+    for pc, i in enumerate(code):
+        if i[0] == "ld":
+            out.append((LD, 0, 0, i[1]))
+        elif i[0] == "ret":
+            out.append((RET, 0, 0, i[1]))
+        else:
+            jt, jf = (labels[x] - pc - 1 if isinstance(x, str) else x for x in (i[2], i[3]))
+            assert 0 <= jt < 256 and 0 <= jf < 256
+            out.append((JEQ if i[0] == "jeq" else JSET, jt, jf, i[1]))
+    return out
+
+
+def _install_seccomp(libc):
+    import ctypes
+    table = {"x86_64": _X86, "aarch64": _ARM}.get(os.uname().machine)
+    if table is None:
+        return False
+
+    class Filter(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_uint16), ("jt", ctypes.c_uint8), ("jf", ctypes.c_uint8), ("k", ctypes.c_uint32)]
+
+    class Prog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_uint16), ("filter", ctypes.POINTER(Filter))]
+    prog_list = seccomp_program(table)
+    arr = (Filter * len(prog_list))(*[Filter(*x) for x in prog_list])
+    prog = Prog(len(prog_list), arr)
+    ul = ctypes.c_ulong
+    rc = libc.prctl(22, ul(2), ctypes.cast(ctypes.byref(prog), ctypes.c_void_p), ul(0), ul(0))   # PR_SET_SECCOMP, FILTER
+    return rc == 0
+
+
+def _install_landlock(libc, dirs):
+    """Writes, removals, creations and exec anywhere except our two directories are refused by the kernel."""
+    import ctypes
+    sysc = libc.syscall
+    sysc.restype = ctypes.c_long
+    abi = sysc(ctypes.c_long(444), None, ctypes.c_size_t(0), ctypes.c_uint32(1))   # LANDLOCK_CREATE_RULESET_VERSION
+    if abi < 1:
+        return 0
+    write = 2 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096          # WRITE_FILE, REMOVE_*, MAKE_*
+    handled = write | 1                                                        # + EXECUTE (granted nowhere)
+    allowed = write
+    if abi >= 2:
+        handled |= 8192                                                        # REFER
+        allowed |= 8192
+    if abi >= 3:
+        handled |= 16384                                                       # TRUNCATE
+        allowed |= 16384
+    attr = ctypes.c_uint64(handled)
+    rfd = sysc(ctypes.c_long(444), ctypes.byref(attr), ctypes.c_size_t(8), ctypes.c_uint32(0))
+    if rfd < 0:
+        return 0
+
+    class Beneath(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
+    try:
+        for d in dirs:
+            fd = os.open(d, os.O_PATH | os.O_CLOEXEC | os.O_DIRECTORY)
+            try:
+                b = Beneath(allowed, fd)
+                if sysc(ctypes.c_long(445), ctypes.c_int(rfd), ctypes.c_int(1), ctypes.byref(b), ctypes.c_uint32(0)) != 0:
+                    return 0
+            finally:
+                os.close(fd)
+        if libc.prctl(38, ctypes.c_ulong(1), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
+            return 0
+        if sysc(ctypes.c_long(446), ctypes.c_int(rfd), ctypes.c_uint32(0)) != 0:
+            return 0
+        return int(abi)
+    finally:
+        os.close(rfd)
+
+
+def confine():
+    """Import window: load the parsers for this kind, then close the window (no dlopen at all from now on) and add the
+    kernel layers that exist here: landlock (writes only in our dirs, no exec), no_new_privs, seccomp. Every step is
+    reported in SANDBOX; nothing is claimed that was not installed."""
+    import ctypes
+    import importlib
+    for m in IMPORTS.get(KIND, ()):
+        importlib.import_module(m)
+    libc = ctypes.CDLL(None, use_errno=True)
+    _LIBC[0] = libc
+    _WINDOW[0] = False
+    SANDBOX["dlopenClosed"] = True
+    if SPEC.get("no_kernel_sandbox"):        # tests only: shows how an unconfined host is reported (never silently)
+        return
+    try:
+        SANDBOX["landlock"] = _install_landlock(libc, (TMP, OUT))
+    except Exception:
+        SANDBOX["landlock"] = 0
+    try:
+        SANDBOX["noNewPrivs"] = libc.prctl(38, ctypes.c_ulong(1), ctypes.c_ulong(0), ctypes.c_ulong(0),
+                                           ctypes.c_ulong(0)) == 0
+        SANDBOX["seccomp"] = SANDBOX["noNewPrivs"] and _install_seccomp(libc)
+    except Exception:
+        SANDBOX["seccomp"] = False
+
+
+def enforce_chunk_size(path, meta):
+    """By construction a chunk fits MAX_CHARS UTF-16 units. If it ever does not, cut it here and DROP the cursor (it would
+    point past text nobody read), saying so in the file: never a silent cut, never a lying cursor."""
+    with open(path, encoding="utf-8") as fh:
+        md = fh.read()
+    if u16(md) <= MAX_CHARS:
+        return
+    line = ("\n\n⚠ TRUNCATED: this chunk was cut at %d characters; the text after this point was NOT read and no "
+            "cursor can continue from here.\n" % MAX_CHARS)
+    md = cut16(md, MAX_CHARS - u16(line)) + line
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(md)
+    meta.pop("nextCursor", None)
+    WARN.add("text_truncated")
+    meta["charsRead"] = u16(md)
+
+
 def main():
+    confine()
+    if KIND == "probe":
+        print(json.dumps({"sandbox": SANDBOX}))
+        sys.exit(0)
     if KIND == "selftest":
         selftest()
     for w in SPEC.get("pre_warnings", []):
@@ -1143,6 +1439,7 @@ def main():
     fn = {"xlsx": do_xlsx, "xls": do_xls, "docx": do_docx, "pptx": do_pptx, "pdf": do_pdf}[KIND]
     res = fn()
     if isinstance(res, dict):
+        res["sandbox"] = SANDBOX
         print(json.dumps(res))
         return
     rendered = []
@@ -1150,11 +1447,13 @@ def main():
         meta, path, csvs, prof, rendered = res
     else:
         meta, path, csvs, prof = res
+    if path:
+        enforce_chunk_size(path, meta)
     meta["warnings"] = sorted(WARN)
     meta["truncated"] = bool(meta.get("nextCursor")) or any(
         w in WARN for w in ("text_truncated", "pages_truncated", "rows_truncated", "sheets_truncated"))
-    print(json.dumps({"meta": meta, "derivative": path, "csv": csvs, "profile": prof, "rendered": rendered},
-                     ensure_ascii=False, default=str))
+    print(json.dumps({"meta": meta, "derivative": path, "csv": csvs, "profile": prof, "rendered": rendered,
+                      "sandbox": SANDBOX}, ensure_ascii=False, default=str))
 
 
 main()

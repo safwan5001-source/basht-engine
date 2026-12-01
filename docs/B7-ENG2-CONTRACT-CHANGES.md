@@ -68,3 +68,16 @@ once in `<workspace>/.skill-backups/basht-office-documents.prev` ("the old skill
 
 `tesseract --psm 3` (automatic page segmentation) instead of the study's `--psm 6`: on the generated Arabic invoice
 scan it produced clean lines where `--psm 6` mixed in noise; amounts were read correctly by both.
+
+## 9. Security review fixes (B7 review items 3–7)
+
+- Every extraction result carries `sandbox` (what was actually installed); the wrapper adds `sandboxLevel()` and
+  `probeOffice().sandbox`. Additive.
+- `chars` / `charsRead` and the 60,000 chunk limit are UTF-16 code units (equal to the bridge's JS length), not code
+  points. A cut downstream drops `nextCursor` (bridge: one-line change in `src/app-bridge-files.js` `runExtractor`,
+  `nextCursor: undefined` when `fitDerived` cuts).
+- New internal reasons `xml_encoding` and `xml_entity` map to the existing code `unsafe`. Non-UTF-8 XML parts are
+  refused (OOXML producers write UTF-8; decoding UTF-16 parts was the alternative and was not taken).
+- PPTX: an unreadable shape raises `text_truncated` (the closed list has no "unreadable" code).
+- Document text imitating BASHT markers is changed visibly (`⟦quoted⟧`, `‹‹‹`); invisible bidi/zero-width controls
+  are removed from document text (so a derivative is no longer byte-for-byte the document's text in those places).

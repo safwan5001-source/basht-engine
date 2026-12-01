@@ -538,6 +538,17 @@ test("outbox (injected): thread history strips [[file: …]] markers and lists t
   } finally { await off.close(); }
 });
 
+test("a derivative the bridge has to cut loses its cursor (it would point past text nobody read: security review item 5)", async () => {
+  const x = fakeExtractor({ result: ({ outDir }) => { const d = path.join(outDir, "d.md"); fs.writeFileSync(d, "😀ب".repeat(30_000)); return { ok: true, derivativePath: d, meta: { warnings: [], truncated: true, nextCursor: "b5" } }; } });
+  const b = await bridge({ extractor: x });
+  try {
+    const r = await b.upload(docx());
+    assert.equal(r.json.extract.nextCursor, undefined);
+    assert.equal(r.json.extract.truncated, true);
+    assert.ok(r.json.extract.warnings.includes("text_truncated"));
+  } finally { await b.close(); }
+});
+
 test("derived text bound (lab L10): <= 60,000 UTF-16 units incl. the BASHT line, never a split surrogate; an over-long derivative is cut + text_truncated", async () => {
   assert.deepEqual(fitDerived("short"), { text: "short", cut: false });
   assert.equal(fitDerived("x".repeat(DERIVED_MAX_CHARS)).cut, false);
