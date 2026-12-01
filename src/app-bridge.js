@@ -426,14 +426,17 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   async function allSessions({ expired } = {}) {
     const rows = [];
     let offset = 0;
+    let more = false; // the last page said "more sessions remain" and the loop did not read them (page cap)
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
       if (page > 0 && expired?.()) { rows.partial = true; break; } // B6 search deadline: the rows read so far, flagged
       const d = await invoke("sessions_list", { limit: 100, offset, excludeSubagents: true });
       const batch = Array.isArray(d.sessions) ? d.sessions : [];
       rows.push(...batch);
-      if (d.hasMore !== true || !batch.length) break;
+      more = d.hasMore === true && batch.length > 0;
+      if (!more) break;
       offset = Number.isInteger(d.nextOffset) && d.nextOffset > offset ? d.nextOffset : offset + batch.length;
     }
+    if (more) rows.partial = true; // Codex P2: hitting MAX_LIST_PAGES with sessions left is a partial list, never a complete one
     return rows;
   }
 

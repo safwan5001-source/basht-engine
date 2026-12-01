@@ -505,6 +505,23 @@ test("deadline: nothing readable in time and no app keys is truncated:true, neve
   } finally { await full.close(); }
 });
 
+test("page cap: more sessions than MAX_LIST_PAGES pages and no key found is truncated:true, never a definitive empty answer (Codex P2)", async () => {
+  const many = [...Array.from({ length: 2100 }, (_, i) => rowOf(`agent:main:cron:job${i}`)), rowOf(OWNER_DM)]; // the WhatsApp row lies beyond 20 pages of 100
+  const b = await bridge({ rows: many, pages: 100 });
+  try {
+    const r = await b.search({ q: "hello", tids: [], include: ["whatsapp_owner"] });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(r.json.results, []);
+    assert.equal(r.json.truncated, true, "an unread tail of the session list is never a complete 'no matches'");
+    assert.equal(b.searches.length, 0, "no search call without a key");
+  } finally { await b.close(); }
+  const small = await bridge({ rows: [...Array.from({ length: 1500 }, (_, i) => rowOf(`agent:main:cron:job${i}`)), rowOf(OWNER_DM)], pages: 100 });
+  try {
+    const r = await small.search({ q: "hello", tids: [], include: ["whatsapp_owner"] });
+    assert.equal(r.json.truncated, false); assert.deepEqual(small.searches[0].sessionKeys, [OWNER_DM]);
+  } finally { await small.close(); }
+});
+
 // ---------------------------------------------------------------- redaction cost ---------------------------------------------------
 
 test("redaction cost: 200 KB adversarial strings are handled in under 50 ms each (input capped at 4096 characters, patterns linear)", () => {
