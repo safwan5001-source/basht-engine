@@ -3,7 +3,7 @@
 // or BASHT_TEST_CLAWPDF_DIR); fixtures are built at run time.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ENGINE_MAX_CHARS, TEXT_WARN_CHARS, WARNING_CODES, cleanExtract, defaultClawpdfDirs, loadClawpdf, precheckPdf, precheckText, sniffKind, zipNames } from "./files-precheck.js";
+import { ENGINE_MAX_CHARS, TEXT_WARN_CHARS, WARNING_CODES, cleanExtract, defaultClawpdfDirs, findClawpdfUrl, loadClawpdf, precheckPdf, precheckPdfIsolated, precheckText, sniffKind, zipNames } from "./files-precheck.js";
 import { docx, makeOle, makePdf, makeZip, pptx, xlsx } from "./fixtures/files-fixtures.mjs";
 
 const B = (s) => Buffer.from(s);
@@ -48,14 +48,14 @@ test("sniff: the bytes decide; a hint only picks among text kinds and must agree
   assert.equal(zipNames(Buffer.from("nothing")), null);
 });
 
-test("text pre-check: chars, the 55,000 warning, not_utf8_text accepted with a warning, malformed json refused", () => {
+test("text pre-check: chars, the 55,000 warning, Windows-1256 Arabic transcoded (warning), malformed json refused", () => {
   assert.deepEqual(precheckText(B("hello"), "txt").extract, { kind: "txt", truncated: false, warnings: [], chars: 5, charsRead: 5 });
   const long = precheckText(B("ا".repeat(TEXT_WARN_CHARS)), "md").extract;
   assert.deepEqual([long.truncated, long.warnings, long.chars, long.charsRead], [true, ["text_truncated"], TEXT_WARN_CHARS, TEXT_WARN_CHARS]);
   assert.equal(precheckText(B("x".repeat(70_000)), "txt").extract.charsRead, ENGINE_MAX_CHARS);
   assert.deepEqual(precheckText(B("x".repeat(TEXT_WARN_CHARS - 1)), "txt").extract.warnings, []);
   const cp1256 = Buffer.from([0xc7, 0xe1, 0xd3, 0xe1, 0xc7, 0xe3]); // Arabic in Windows-1256: not UTF-8
-  assert.deepEqual(precheckText(cp1256, "csv").extract.warnings, ["not_utf8_text"]);
+  assert.deepEqual(precheckText(cp1256, "csv").extract.warnings, ["transcoded"]);
   assert.deepEqual(precheckText(B('{"a":'), "json"), { error: "corrupt" });
   assert.ok(precheckText(B('﻿{"a":1}'), "json").extract);
 });
@@ -65,7 +65,7 @@ test("cleanExtract keeps the closed Extract shape only (unknown codes and fields
   assert.deepEqual(e, { kind: "xlsx", truncated: true, warnings: ["rows_truncated", "formulas_uncached"], sheets: 3, rows: 300000, nextCursor: "c:1" });
   assert.deepEqual(cleanExtract(null, "docx"), { kind: "docx", truncated: false, warnings: [] });
   assert.equal(cleanExtract({ nextCursor: "../../etc" }, "docx").nextCursor, undefined);
-  assert.equal(WARNING_CODES.length, 12);
+  assert.equal(WARNING_CODES.length, 13); assert.ok(WARNING_CODES.includes("transcoded"));
 });
 
 /** A fake clawpdf: pages of text ("" = no text layer). */
@@ -104,4 +104,10 @@ test("PDF pre-check with the REAL clawpdf (the engine's own library): run-time f
   const scan = (await precheckPdf(makePdf(["", "", ""]), realLib)).extract;
   assert.deepEqual([scan.textLayer, scan.warnings], ["none", ["scanned_images_only"]]);
   assert.deepEqual(await precheckPdf(Buffer.from("%PDF-1.4\ngarbage"), realLib), { error: "corrupt" });
+  // the production path: the same library in a worker thread (review fix 9), a 2,000-page PDF built at run time
+  const url = findClawpdfUrl(clawDirs);
+  assert.ok(url);
+  const huge = (await precheckPdfIsolated(makePdf(Array.from({ length: 2000 }, (_, i) => `p${i}`)), url)).extract;
+  assert.deepEqual([huge.pages, huge.pagesRead, huge.warnings], [2000, 20, ["pages_truncated"]]);
+  assert.deepEqual(await precheckPdfIsolated(Buffer.from("%PDF-1.4\ngarbage"), url), { error: "corrupt" });
 });
