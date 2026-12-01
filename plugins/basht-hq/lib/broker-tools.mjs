@@ -20,19 +20,29 @@ const FILE_CAP = 25 * 1024 * 1024;
 /** P4: read a file the AGENT named, but only inside the host-supplied workspace of THIS agent (realpath containment, no symlink at
  *  the last component, regular file, size cap). The bytes travel inside the attested body (the attestation covers their hash). */
 export async function readWorkspaceFile(workspaceDir, rel) {
-  const { realpath, open } = await import('node:fs/promises');
+  const { realpath, open, lstat } = await import('node:fs/promises');
   const { resolve, sep } = await import('node:path');
   const { constants } = await import('node:fs');
-  if (typeof workspaceDir !== 'string' || !workspaceDir) throw Object.assign(new Error('the host did not supply this agent\'s workspace'), { code: 'NO_WORKSPACE' });
+  const err = (code, m) => Object.assign(new Error(m), { code });
+  if (typeof workspaceDir !== 'string' || !workspaceDir) throw err('NO_WORKSPACE', 'the host did not supply this agent\'s workspace');
   const root = await realpath(workspaceDir); const want = resolve(root, String(rel ?? ''));
-  let real; try { real = await realpath(want); } catch { throw Object.assign(new Error('file not found in your workspace'), { code: 'NOT_FOUND' }); }
-  if (!(real === root || real.startsWith(root + sep))) throw Object.assign(new Error('the file is outside your workspace'), { code: 'PATH_NOT_ALLOWED' });
-  let fh; try { fh = await open(want, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)); } catch { throw Object.assign(new Error('symlinks are not followed'), { code: 'PATH_NOT_ALLOWED' }); }
+  const inside = (p) => p === root || p.startsWith(root + sep);
+  let real; try { real = await realpath(want); } catch { throw err('NOT_FOUND', 'file not found in your workspace'); }
+  if (!inside(real)) throw err('PATH_NOT_ALLOWED', 'the file is outside your workspace');
+  // review M1: lstat BEFORE open (a FIFO / device never blocks the gateway); review M2: open the resolved path, then verify the
+  // OPENED file through /proc/self/fd (a parent directory swapped for a symlink in between is caught), and read at most cap + 1
+  let st0; try { st0 = await lstat(want); } catch { throw err('NOT_FOUND', 'file not found in your workspace'); }
+  if (st0.isSymbolicLink()) throw err('PATH_NOT_ALLOWED', 'symlinks are not followed');
+  if (!st0.isFile()) throw err('NOT_A_FILE', 'not a regular file');
+  let fh; try { fh = await open(real, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)); } catch { throw err('PATH_NOT_ALLOWED', 'the file could not be opened safely'); }
   try {
     const st = await fh.stat();
-    if (!st.isFile()) throw Object.assign(new Error('not a regular file'), { code: 'NOT_A_FILE' });
-    if (st.size > FILE_CAP) throw Object.assign(new Error('file over 25 MiB'), { code: 'TOO_LARGE' });
-    return await fh.readFile();
+    if (!st.isFile()) throw err('NOT_A_FILE', 'not a regular file');
+    let viaFd = null; try { viaFd = await realpath(`/proc/self/fd/${fh.fd}`); } catch { /* not Linux */ }
+    if (viaFd !== null && !inside(viaFd)) throw err('PATH_NOT_ALLOWED', 'the opened file is outside your workspace');
+    const buf = Buffer.alloc(FILE_CAP + 1); let off = 0;
+    for (;;) { const { bytesRead } = await fh.read(buf, off, buf.length - off, off); if (bytesRead <= 0) break; off += bytesRead; if (off > FILE_CAP) throw err('TOO_LARGE', 'file over 25 MiB'); }
+    return buf.subarray(0, off);
   } finally { await fh.close(); }
 }
 

@@ -434,8 +434,8 @@ export function createHqRouter(options = {}) {
     try { report = await visualGate({ original: b64(body.original_b64, 'original', cap), candidate: b64(body.candidate_b64, 'candidate', cap), masks: body.masks, asset,
       minChangedPixels: Number.isInteger(body.min_changed_pixels) && body.min_changed_pixels > 0 ? body.min_changed_pixels : 1 }); }
     catch (e) { if (e instanceof GateRefused) throw new HqRefused(422, e.code, e.message); throw e; }
-    let sealed = null;
-    if (report.pass) { const ext = { png: '.png', 'webp-lossless': '.webp', webp: '.webp', jpeg: '.jpg', gif: '.gif' }[report.format] ?? ''; sealed = seal(sealedDir, b64(body.candidate_b64, 'candidate', cap), ext); }
+    // review H1: the sealed (= delivered) bytes are the canonical PNG of exactly the checked pixels, never the producer's file
+    const sealed = report.pass ? seal(sealedDir, report.canonical, '.png') : null;
     audit('hq_visual_gate', { agent: claims.agent, task: scope.task ?? null, asset: name, asset_version: asset.version, pass: report.pass,
       failed: report.checks.filter((c) => !c.ok).map((c) => c.id), candidate: report.candidate_sha256 });
     return { ...report, asset: { name, version: asset.version }, sealed: sealed ? { sha256: sealed.sha256, bytes: sealed.bytes } : null,
@@ -453,6 +453,13 @@ export function createHqRouter(options = {}) {
     catch (e) { if (e instanceof GateRefused) throw new HqRefused(422, e.code, e.message); throw e; }
     audit('hq_attachment_staged', { agent: claims.agent, task: scope.task ?? null, sha256: m.sha256, kind: m.kind, bytes: m.bytes });
     return m;
+  }
+
+  // review M5: at most two file jobs at a time per broker (decoding / re-rendering is CPU- and memory-heavy); the rest get 429
+  let fileJobs = 0; const MAX_FILE_JOBS = 2;
+  async function fileJob(fn) {
+    if (fileJobs >= MAX_FILE_JOBS) throw new HqRefused(429, 'HQ_BUSY', 'the broker is processing other files; retry shortly');
+    fileJobs++; try { return await fn(); } finally { fileJobs--; }
   }
 
   const ROUTES = new Set(['/v1/hq/web_fetch', '/v1/hq/web_search', '/v1/hq/visual/check', '/v1/hq/attachments/stage']);
@@ -480,11 +487,11 @@ export function createHqRouter(options = {}) {
       try {
         if (path === '/v1/hq/visual/check') {
           const claims = await verifyIdentity(req, path, rawBody, VISUAL_TOOLS);
-          return { status: 200, body: { ok: true, result: await visualCheck(claims, body) } };
+          return { status: 200, body: { ok: true, result: await fileJob(() => visualCheck(claims, body)) } };
         }
         if (path === '/v1/hq/attachments/stage') {
           const claims = await verifyIdentity(req, path, rawBody, STAGE_TOOLS);
-          return { status: 200, body: { ok: true, result: await attachmentStage(claims, body) } };
+          return { status: 200, body: { ok: true, result: await fileJob(() => attachmentStage(claims, body)) } };
         }
         if (path === '/v1/hq/web_search') {
           const claims = await verifyIdentity(req, path, rawBody, SEARCH_TOOLS);

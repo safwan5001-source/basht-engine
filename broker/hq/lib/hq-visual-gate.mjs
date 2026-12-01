@@ -66,10 +66,30 @@ export async function decode(buf, label = 'image') {
   if (!(w > 0 && h > 0) || !Number.isInteger(w) || !Number.isInteger(h)) throw new GateRefused('DECODE_FAILED', `${label}: no dimensions`);
   if (n !== 1 || info.length !== 1) throw new GateRefused('MULTI_FRAME', `${label} has ${info.length} frames (animations are not gated here)`);
   if (w * h > MAX_PIXELS) throw new GateRefused('TOO_MANY_PIXELS', `${label} has ${w * h} pixels (cap ${MAX_PIXELS})`);
-  const lossless = format === 'png' || (format === 'webp' && buf.includes(Buffer.from('VP8L')));
+  // WebP: lossless only when the FIRST chunk after the RIFF header is VP8L (not a substring anywhere: review L)
+  const lossless = format === 'png' || (format === 'webp' && buf.toString('latin1', 12, 16) === 'VP8L');
   const rgba = await magick([coder, '-alpha', 'on', '-depth', '8', 'rgba:-'], buf);
   if (rgba.length !== w * h * 4) throw new GateRefused('DECODE_FAILED', `${label}: truncated pixel data`);
   return { format: lossless && format === 'webp' ? 'webp-lossless' : format, width: w, height: h, lossless, rgba };
+}
+
+/**
+ * Review H1: the bytes that leave the broker are a CANONICAL re-encode of exactly the RGBA pixels that were checked — a single-frame
+ * PNG with no ancillary chunks (no APNG frames, gAMA / iCCP / cICP colour changes, EXIF orientation, text / GPS metadata, or data after
+ * IEND). Never the producer's original bytes. Verified by decoding the result again and comparing pixels.
+ */
+export async function canonicalPng(rgba, width, height) {
+  const out = await magick(['-size', `${width}x${height}`, '-depth', '8', 'rgba:-', '-strip', '-define', 'png:exclude-chunks=date,time,bKGD,gAMA,cHRM,iCCP,sRGB,tEXt,zTXt,iTXt,eXIf',
+    'png:-'], rgba);
+  const back = await decode(out, 'canonical');
+  if (!back.rgba.equals(rgba) || back.width !== width || back.height !== height) throw new GateRefused('CANONICAL_MISMATCH', 'canonical re-encode does not reproduce the checked pixels');
+  return out;
+}
+
+/** Same for a lossy delivery: a baseline JPEG re-encoded from the checked pixels, without metadata or orientation tags. */
+export async function canonicalJpeg(rgba, width, height, quality = 92) {
+  return magick(['-size', `${width}x${height}`, '-depth', '8', 'rgba:-', '-background', 'white', '-alpha', 'remove', '-strip',
+    '-quality', String(quality), '-sampling-factor', '4:2:0', 'jpeg:-'], rgba);
 }
 
 /** Fractional rect {x,y,w,h} (0..1) -> integer pixel box [x0,y0,x1,y1) (rounded outward, clamped). */
@@ -123,8 +143,15 @@ export async function gate({ original, candidate, masks, asset, minChangedPixels
   add('protected_regions_untouched', inProtected === 0, { changed_pixels: inProtected });
   add('visible_change_inside_mask', inMask >= minChangedPixels, { changed_pixels: inMask, required: minChangedPixels });
   const pass = checks.every((k) => k.ok);
-  return { gate: GATE_VERSION, pass, original_sha256: origSha, candidate_sha256: candSha, width: W, height: H, format: c.format, checks,
-           note: 'deterministic checks only; brief compliance and text correctness are for the independent review (miyar)' };
+  const report = { gate: GATE_VERSION, pass, original_sha256: origSha, candidate_sha256: candSha, width: W, height: H, format: c.format, checks,
+    note: 'deterministic checks only; brief compliance and text correctness are for the independent review (miyar)' };
+  if (pass) {
+    // H1: what gets sealed / delivered is the canonical PNG of the checked pixels (non-enumerable: never serialised into a reply)
+    const canonical = await canonicalPng(c.rgba, W, H);
+    report.canonical_sha256 = sha256(canonical);
+    Object.defineProperty(report, 'canonical', { value: canonical, enumerable: false });
+  }
+  return report;
 }
 
 /**

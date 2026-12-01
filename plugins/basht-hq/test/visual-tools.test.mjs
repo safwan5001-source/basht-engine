@@ -34,3 +34,11 @@ test('the staging tool attests a body that carries the file bytes; the risk tabl
   assert.equal(bad.details.ok, false); assert.equal(sent.length, 1);                  // nothing sent for a refused path
   for (const n of ['broker__visual_check', 'broker__attachment_stage']) assert.deepEqual(RISK_TABLE[n].deny, ['main']);
 });
+
+test('review M1: a FIFO in the workspace is refused at once (never opened, never blocks the gateway)', async () => {
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('mkfifo', [join(ws, 'pipe.png')]);
+  const t0 = Date.now();
+  await assert.rejects(readWorkspaceFile(ws, 'pipe.png'), (e) => e.code === 'NOT_A_FILE');
+  assert.ok(Date.now() - t0 < 1000);
+});

@@ -108,8 +108,9 @@ const st = (name, extra = {}) => stage({ path: f(name), name, roots, store, tmpD
 
 test('V3: images and a valid PDF / ZIP / CSV stage into the sealed store with content-derived MIME', async () => {
   const p = await st('good.png');
-  assert.equal(p.mime, 'image/png'); assert.equal(p.width, 200);
-  assert.deepEqual(readSealed(store, p.sha256, '.png'), buf('good.png'));
+  assert.equal(p.mime, 'image/png'); assert.equal(p.width, 200); assert.equal(p.reencoded, true);
+  const sealedPng = readSealed(store, p.sha256, '.png');                                   // the canonical re-encode, same pixels
+  assert.deepEqual((await decode(sealedPng)).rgba, (await decode(buf('good.png'))).rgba);
   writeFileSync(f('ok.pdf'), minimalPdf());
   const d = await st('ok.pdf'); assert.equal(d.mime, 'application/pdf'); assert.equal(d.pages, 1);
   execFileSync('zip', ['-qj', f('ok.zip'), f('good.png'), f('orig.png')]);
@@ -137,7 +138,9 @@ test('V3 / V-12: zip bombs, traversal names and nested archives are refused from
   const i = z.lastIndexOf(Buffer.from('good.png')); z.write('../x.png', i, 'latin1');          // same length, rewritten in the CD
   assert.throws(() => inspectZip(z), (e) => e.code === 'ZIP_BAD_NAME');
   execFileSync('zip', ['-qj', f('nested.zip'), f('ok.zip')]);
-  await assert.rejects(st('nested.zip'), (e) => e.code === 'ZIP_NESTED');
+  await assert.rejects(st('nested.zip'), (e) => e.code === 'ZIP_ENTRY_TYPE');
+  writeFileSync(f('page.html'), '<script>x</script>'); execFileSync('zip', ['-qj', f('html.zip'), f('page.html')]);
+  await assert.rejects(st('html.zip'), (e) => e.code === 'ZIP_ENTRY_TYPE');
 });
 
 test('V3 issue 6: a corrupt / truncated / scripted PDF is refused', async () => {
@@ -166,3 +169,57 @@ test('V3 V-11 / V-12: SVG is not deliverable; the extension must match the conte
 });
 
 test('the gate error type is stable', () => { assert.ok(new GateRefused('X', 'y') instanceof Error); });
+
+// ---- P4 independent review: regression tests ---------------------------------------------------------------------------------
+import { crc32 } from 'node:zlib';
+const chunk = (type, data = Buffer.alloc(0)) => { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+  const c = Buffer.alloc(4); c.writeUInt32BE(crc32(td) >>> 0); return Buffer.concat([len, td, c]); };
+/** insert a chunk right after IHDR (8-byte signature + 25-byte IHDR chunk) */
+const withChunk = (png, type, data) => Buffer.concat([png.subarray(0, 33), chunk(type, data), png.subarray(33)]);
+
+test('review H1: APNG / gAMA / iCCP / trailing-data candidates are never delivered as sent: the sealed copy is canonical', async () => {
+  const g = Buffer.alloc(4); g.writeUInt32BE(10000);                                    // gamma 0.1: recolours the whole image in browsers
+  const ac = Buffer.alloc(8); ac.writeUInt32BE(2, 0);                                   // acTL: 2 frames (APNG)
+  const evil = Buffer.concat([withChunk(withChunk(buf('good.png'), 'gAMA', g), 'acTL', ac), Buffer.from('<html><script>x</script></html>')]);
+  const r = await gate({ original: buf('orig.png'), candidate: evil, masks: MASK, asset });
+  assert.equal(r.pass, true);                                                           // same checked pixels as good.png ...
+  assert.notEqual(r.canonical_sha256, r.candidate_sha256);                              // ... but what is sealed is NOT the sent file
+  for (const bad of ['gAMA', 'acTL', 'iCCP', 'tEXt', 'eXIf', '<html']) assert.equal(r.canonical.includes(Buffer.from(bad, 'latin1')), false, bad);
+  assert.deepEqual((await decode(r.canonical)).rgba, (await decode(buf('good.png'))).rgba);
+  assert.equal(JSON.stringify(r).includes('canonical"'), false);                         // the bytes never travel in a JSON reply
+  const s1 = await st('good.png'); writeFileSync(f('evil.png'), evil); const s2 = await st('evil.png');
+  assert.equal(s1.sha256, s2.sha256);                                                   // staging an image also re-encodes it
+});
+
+test('review H3: a ZIP that lies about its sizes, or carries data after its end record, is refused', async () => {
+  writeFileSync(f('zeros2.bin'), Buffer.alloc(3 * 1024 * 1024)); execFileSync('zip', ['-qj', f('lie.zip'), f('zeros2.bin')]);
+  const z = Buffer.from(readFileSync(f('lie.zip')));
+  const cd = z.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])); z.writeUInt32LE(1000, cd + 24); z.writeUInt32LE(1000, 22);   // central + local "size"
+  writeFileSync(f('lie2.zip'), z);
+  await assert.rejects(st('lie2.zip'), (e) => e.code === 'ZIP_INCONSISTENT' || e.code === 'ZIP_BOMB' || e.code === 'ZIP_CORRUPT');
+  writeFileSync(f('tail.zip'), Buffer.concat([readFileSync(f('ok.zip')), Buffer.from('<html>polyglot</html>')]));
+  await assert.rejects(st('tail.zip'), (e) => e.code === 'ZIP_INVALID');
+});
+
+test('review H2: a PDF is delivered as a re-rendered copy (no script survives); document JavaScript is refused', async () => {
+  writeFileSync(f('plain.pdf'), minimalPdf());
+  const m = await st('plain.pdf'); assert.equal(m.rerendered, true); assert.notEqual(m.sha256, m.source_sha256);
+  assert.match(readSealed(store, m.sha256, '.pdf').subarray(0, 5).toString('latin1'), /^%PDF-/);
+  // escaped names (/J#53) slip past a keyword scan: the re-render is the control
+  writeFileSync(f('esc.pdf'), minimalPdf('/OpenAction << /S /Java#53cript /J#53 (app.alert(1)) >>'));
+  const e = await st('esc.pdf').catch((x) => x);
+  if (!(e instanceof Error)) assert.equal(readSealed(store, e.sha256, '.pdf').includes(Buffer.from('alert')), false);
+  else assert.match(e.code, /^PDF_/);
+});
+
+test('review M1 / L: a FIFO never blocks staging; CSV formula cells and RTL-override names are handled', async () => {
+  execFileSync('mkfifo', [f('pipe.png')]);
+  const t0 = Date.now();
+  await assert.rejects(stage({ path: f('pipe.png'), name: 'pipe.png', roots, store, tmpDir: tmpd }), (e) => e.code === 'NOT_A_FILE');
+  assert.ok(Date.now() - t0 < 2000);
+  writeFileSync(f('inj.csv'), 'item,price\n=HYPERLINK("http://x"),1\n');
+  await assert.rejects(st('inj.csv'), (e) => e.code === 'CSV_FORMULA');
+  writeFileSync(f('neg.csv'), 'item,delta\nديزل,-0.25\n'); assert.equal((await st('neg.csv')).kind, 'csv');   // negative numbers are fine
+  writeFileSync(f('rtl.csv'), 'a\n1\n'); const m = await stage({ path: f('rtl.csv'), name: 'invoice‮txt.csv', roots, store, tmpDir: tmpd });
+  assert.equal(/[‪-‮]/.test(m.name), false);
+});
