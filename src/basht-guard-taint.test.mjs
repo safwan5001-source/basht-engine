@@ -168,6 +168,56 @@ test("the message_received signal alone taints (BASHT_FILES=on only; audio does 
   assert.equal(hooks.message_received({ media: [] }, { sessionKey: KEY }), undefined, "a void hook");
 });
 
+test("message_received taints ONLY app sessions (owner decision): WhatsApp, owner DM, main and other sessions stay untouched with BASHT_FILES=on", () => {
+  const { g } = setup();
+  const media = { media: [{ contentType: "application/pdf", kind: "document" }], metadata: { mediaPaths: ["/x"], mediaTypes: ["application/pdf"] } };
+  const image = { media: [{ contentType: "image/jpeg", kind: "image" }] };
+  const untouched = ["agent:main:main", "agent:main:whatsapp:direct:+15550000000", "agent:main:whatsapp:group:123@g.us", "agent:main:telegram:direct:1",
+    "agent:main:app:owner:XYZ", `agent:main:app:owner:${TID.toUpperCase()}`, `agent:main:app:owner:${TID}:x`, "app:owner", `app:owner:${TID}`,
+    `agent:other:app:owner:${TID}`, " agent:main:app:owner", "agent:main:app:ownerx", "agent:main:cron:job-1"];
+  for (const key of untouched) {
+    for (const ev of [media, image]) g.message_received(ev, { sessionKey: key });
+    const r = ownerTurn(g, key);
+    for (const [t, p] of [["exec", { command: "ls" }], ["write", { path: "MEMORY.md", content: "x" }], ["message", { action: "send", target: "x", message: "y" }]]) {
+      const d = call(g, r, t, p, { key });
+      assert.ok(!(d?.requireApproval?.title === TAINT_TITLE) && !d?.block, `${key}: ${t} exactly as today`);
+    }
+  }
+  assert.equal(g.hookTaint.size, 0, "nothing recorded for non-app sessions");
+  // the bridge mark and a broken taint dir do not reach them either (only app sessions are judged at all)
+  const s2 = setup();
+  fs.symlinkSync(os.tmpdir(), path.join(s2.stateDir, TAINT_DIR_NAME)); // reads as "tainted" for app sessions (fail closed)
+  for (const key of ["agent:main:main", "agent:main:whatsapp:direct:+15550000000"]) {
+    assert.ok(!call(s2.g, ownerTurn(s2.g, key), "exec", { command: "ls" }, { key }), `${key}: untouched by a broken taint dir`);
+  }
+  assert.ok(asked(call(s2.g, ownerTurn(s2.g, KEY), "exec", { command: "ls" })), "an app thread: fail closed");
+  const s3 = setup();
+  markSessionTainted(s3.stateDir, "agent:main:whatsapp:direct:+15550000000", { untilMs: Date.now() + 60_000 });
+  assert.ok(!call(s3.g, ownerTurn(s3.g, "agent:main:whatsapp:direct:+15550000000"), "exec", { command: "ls" }, { key: "agent:main:whatsapp:direct:+15550000000" }), "even a mark for a WhatsApp key is ignored");
+  for (const key of ["agent:main:app:owner", KEY]) {
+    g.message_received(media, { sessionKey: key });
+    assert.ok(asked(call(g, ownerTurn(g, key), "exec", { command: "ls" }, { key })), `${key} tainted`);
+  }
+});
+
+test("the extractor wrapper `basht-extract <id>` is an ordinary gated exec: the taint card (not the tamper card) when tainted, nothing when clean", () => {
+  const { stateDir, g } = setup();
+  const id = crypto.randomBytes(16).toString("hex");
+  for (const command of [`basht-extract ${id}`, `basht-extract ${id} --cursor 3`]) {
+    assert.ok(free(call(g, ownerTurn(g), "exec", { command })), "untainted: exec full, no card (as any exec)");
+  }
+  markSessionTainted(stateDir, KEY, { untilMs: Date.now() + 60_000 });
+  const r = ownerTurn(g);
+  for (const command of [`basht-extract ${id}`, `basht-extract ${id} --cursor 3`]) {
+    const d = call(g, r, "exec", { command });
+    assert.ok(asked(d)); assert.equal(d.requireApproval.title, TAINT_TITLE);
+    assert.ok(!d.requireApproval.description.includes("Flagged:"), "no tamper fragment");
+    // the E0 redaction treats a 32-hex run as a possible secret: the card shows the command, the opaque id as [redacted]
+    assert.ok(d.requireApproval.description.includes("Preview: exec: basht-extract "));
+  }
+  assert.ok(blocked(call(g, ownerTurn(g, KEY, "cron"), "exec", { command: `basht-extract ${id}` }, { trigger: "cron" })));
+});
+
 test("window semantics: the mark counts until untilMs; a run that saw the taint stays tainted to its end; expired = clean", () => {
   const stateDir = tmpState();
   let clock = Date.now();

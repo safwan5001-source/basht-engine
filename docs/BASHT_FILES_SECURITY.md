@@ -30,9 +30,10 @@ A session is **tainted** when either source says so (independent; either is enou
    0600 in a 0700 dir, written atomically by `markSessionTainted` (O_EXCL|O_NOFOLLOW temp file, fsync, rename). The key is the
    QUALIFIED key (`agent:main:app:owner[:<tid>]`, what `before_tool_call` sees as `ctx.sessionKey`). No key, name or content on disk.
 2. **The engine hook** `message_received`: `event.media[]` (or `metadata.mediaPaths`) is set for a turn that carries files; noted in
-   memory for 15 min. **Only while `BASHT_FILES=on`** (read from the gateway's environment, which the wrapper passes through). Audio
-   items (voice notes: the owner speaking) do not count. With the flag on this also covers WhatsApp/other channels: an owner's
-   forwarded document or image there taints that session for 15 min (see §7, open question 2).
+   memory for 15 min. **Only while `BASHT_FILES=on`** (read from the gateway's environment, which the wrapper passes through) **and only
+   for the app's sessions**, keys matching `^agent:main:app:owner(?::[0-9a-f]{32})?$` (`APP_TAINT_KEY_RE`; owner decision 2026-12-01):
+   WhatsApp, the owner's DMs, `agent:main:main`, cron and every other channel or session behave exactly as today, flag on or off (tests
+   pin it). Audio items (voice notes) do not count.
 
 **Window (agreed with ENG-1, `src/app-bridge-threads.js`):** the bridge awaits `markTainted(key, {reason:"files", untilMs: now + 2 h})`
 **before** `chat.send` of a message with files (a failed mark refuses the send: 503 `not_written`, reason `taint_failed`), then
@@ -42,13 +43,17 @@ wins), so the refresh deliberately **shortens** the 2 h mark. On top of that the
 or is shortened by a racing refresh, never opens the gate in the middle of a run. Confirmed: the 2 h initial window is right (it covers
 a run that waits on approvals, up to 30 min each), and nothing in the guard depends on it being 2 h.
 
-**Reading the mark: fail closed.** `readTaint(stateDir, key, now)` (the one reader; `src/app-taint.js` re-exports it):
+**Scope: app sessions only.** The whole rule (both sources) applies only to `agent:main:app:owner` and `agent:main:app:owner:<32 hex>`.
+For any other key (WhatsApp, owner DMs, `agent:main:main`, cron, …) or a run with no readable key the guard does not read the taint dir
+at all and decides exactly as before, even if the dir is broken or holds a mark for that key.
+
+**Reading the mark (app sessions): fail closed.** `readTaint(stateDir, key, now)` (the one reader; `src/app-taint.js` re-exports it):
 
 | Situation | Verdict |
 |---|---|
 | `<stateDir>/app-taint` does not exist (ENOENT) | clean (no message with files was ever sent on this state dir) |
 | the dir is a symlink, not a directory, or lstat fails otherwise | **tainted** (every session) |
-| `ctx.sessionKey` missing or malformed while the dir exists | **tainted** |
+| `ctx.sessionKey` missing or malformed while the dir exists | **tainted** (readTaint; the guard never asks for a non-app key, see Scope) |
 | the mark file does not exist (ENOENT) | clean |
 | open fails otherwise (a symlink: O_NOFOLLOW → ELOOP; EACCES; EIO; EMFILE), not a regular file, > 4096 bytes, unreadable, not JSON, `until` not a finite number | **tainted** |
 | `until > now` | **tainted**; `until <= now`: clean (expired) |
@@ -75,16 +80,18 @@ tainted run: `trigger:"user"` (an owner turn) → `requireApproval` **critical**
 **«الطلب جاء ومعه مرفق (محتوى غير موثوق)»**, description `الطلب جاء ومعه مرفق (محتوى غير موثوق). Allow <tool>? [Flagged: …] | Preview: …`
 (E0 approval text, ≤ 480 characters, redacted). New previews: `message <action> via <channel> to <target> — "<first 60 chars>"`,
 `<server>__execute_tools <inner names>`, `web_fetch|browser <url>`, `automations <action> <schedule>`. Any other trigger (cron, event,
-memory, overflow, manual) → **block** with a reason that carries no preview. Log lines: `attachment taint (asked|blocked): <tool>` and
+memory, overflow, manual) → **block** with a reason that carries no preview. The Office extractor is called through the wrapper
+command `basht-extract <id> [--cursor N]` (id only; it resolves app-files itself), an ordinary exec: no tamper match, so a tainted turn
+shows the taint card (the 32-hex id is shown as `[redacted]` by the E0 redaction of long random-looking runs); untainted, it runs as any
+exec does today. Log lines: `attachment taint (asked|blocked): <tool>` and
 `attachment taint: turn with files` (tool name only; never a command, path, key or preview). Daftra decisions keep their pinned params.
 
 ## 3. Approval-count expectations
 
 Lab L9 (`l9-flow.jsonl`, approving each card): "analyse this xlsx, then create a report xlsx" = `exec, read, exec, write` → **3 cards**
 (read is free). A follow-up turn in the same thread inside the window: +1 card per acting call. The same work in a thread without a file:
-0. Real claude-cli runs make more exec calls: expect **2–5 cards per file task**. The Office extractor run (ENG-2) is an exec and is
-gated on purpose. If the extractor exec names a path under `/data/.openclaw/…` the TAMPER pattern (`\.openclaw/`) matches first and the
-owner sees the tamper card ("may change the engine's protections") instead of the taint card (§8, open question 3).
+0. Real claude-cli runs make more exec calls: expect **2–5 cards per file task**. The Office extractor run (ENG-2, `basht-extract <id>`) is
+an exec and is gated on purpose (one card per extractor call).
 
 ## 4. The outbox write exemption: NOT done
 
@@ -162,9 +169,11 @@ meta). Output: one JSON line with ids only. Exit 0 match, 1 differences, 2 bad u
 ## 9. Residual risks
 
 1. **The document stays in the thread's model history after the window.** A later turn (> 15 min after the run) can still be steered by
-   it, without cards. Options: keep a thread tainted while its history holds a file block (the `before_agent_run` prompt/messages carry
-   `[media attached:` / `<file name=` on later turns, L9), or a longer window for threads. Not done: it would make every later exec in that
-   thread an approval. Owner decision.
+   it, without cards. **Owner decision (2026-12-01): v1 keeps the window semantics**; whether a thread with a document in its history
+   stays tainted is decided later. Trade-off: tainting by history (the `before_agent_run` prompt/messages carry `[media attached:` /
+   `<file name=` on later turns, L9) closes this gap but makes every later acting call in that thread a card for as long as the document
+   is in context (every exec/write/send of the conversation, typically until compaction): roughly the 2–5 cards of a file task on
+   EVERY later task in that thread, versus none after 15 min today.
 2. **Legacy `/app/v1/send` path (pre-existing, not changed here):** the legacy session can `read` the state dir and config (the gateway
    token reached the model in L4) and create cron jobs. Files are refused on that path (ENG-1), so no document reaches it from the app;
    any other untrusted text there still can. Flagged.
@@ -186,11 +195,10 @@ meta). Output: one JSON line with ids only. Exit 0 match, 1 differences, 2 bad u
 - Sweeper: unset `BASHT_STAGED_SWEEP` (deleted staged copies are not restorable; the originals in `<state>/media/inbound` are untouched).
 - Persona: the B7 section is create-if-absent in new workspaces; an existing workspace's AGENTS.md is never rewritten (edit by hand).
 
-## 11. Open questions
+## 11. Decisions (coordinator / owner, 2026-12-01)
 
-1. Residual 1 (history after the window): taint by history markers, longer thread window, or accept?
-2. Hook signal scope with the flag on: WhatsApp images/documents from the owner taint the WhatsApp session for 15 min (cards on exec
-   there). Keep, restrict to app sessions (`agent:main:app:owner*`), or exclude images?
-3. The extractor exec on `/data/.openclaw/app-files/…` shows the tamper card, not the taint card. ENG-2 could run it on a path that does
-   not name `.openclaw/` (e.g. a wrapper command) so the owner sees the right wording.
-4. Should the readiness gate also require the guard's `message_received` hook? (Not added: the bridge mark is the primary signal.)
+1. History after the window: v1 keeps the window (residual 1; owner decides later).
+2. Hook signal: app sessions only (`APP_TAINT_KEY_RE`); WhatsApp and all other sessions unchanged even with `BASHT_FILES=on`.
+3. Extractor: invoked as `basht-extract <id> [--cursor N]` (no `.openclaw/` path in the exec text): taint card, not tamper card.
+4. Readiness gate: does not require the `message_received` hook (the bridge mark is the primary signal).
+5. Staged sweeper: wired in `src/server.js` by the coordinator, default `dry-run`.

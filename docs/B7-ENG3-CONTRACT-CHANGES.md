@@ -6,8 +6,8 @@
    `docs/BASHT_THREADS_RELEASE.md`. Not carried: E1/E2 and `docs/BASHT_B6_ENGINE_CONTRACT_CHANGES.md` (E1/E2 text only).
 2. **Gated set is a closed FREE list, not a list of acting tools.** In a tainted session everything is gated except named read-only tools
    (exact names). Stricter than §7's list: `web_fetch`, media generation, unknown plugin/MCP tools are gated too.
-3. **`message_received` signal only while `BASHT_FILES=on`, audio excluded** (voice notes are the owner speaking). With the flag on it
-   also applies to WhatsApp sessions (open question in BASHT_FILES_SECURITY.md §11).
+3. **`message_received` signal only while `BASHT_FILES=on`, only for app sessions** (`agent:main:app:owner[:<tid>]`, owner decision
+   2026-12-01: WhatsApp and every other session unchanged), audio excluded.
 4. **Window:** ENG-1's 2 h initial mark + end+15 min refresh confirmed; the mark is last-writer-wins (the refresh shortens it); the guard
    adds per-run stickiness so no run loses its taint mid-way.
 5. **No outbox write exemption** (§4 of the security doc): links planted earlier make it unprovable.

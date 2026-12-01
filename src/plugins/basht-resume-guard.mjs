@@ -770,8 +770,8 @@ function actionPreview(n, p, limit) {
 //      written atomically (src/app-taint.js markSessionTainted) BEFORE chat.send of a message with files, refreshed at the run's
 //      terminal event. Read by readTaint() below (the ONE reader; src/app-taint.js re-exports it);
 //   2. OpenClaw's own `message_received` hook: `event.media[]` (or metadata.mediaPaths) is set for a turn that carries files; noted in
-//      memory for TAINT_WINDOW_MS. Only while BASHT_FILES=on (with the flag off nothing here changes today's behaviour); audio
-//      (voice notes: the owner speaking) does not count.
+//      memory for TAINT_WINDOW_MS. Only while BASHT_FILES=on, and only for the app's sessions (APP_TAINT_KEY_RE: WhatsApp and
+//      every other channel/session are never tainted by it, flag on or off); audio (voice notes) does not count.
 // A run that saw its session tainted (at its start, or at any tool call) stays tainted to its end, so a window that expires during a
 // long run does not open the gate half-way.
 export const TAINT_TITLE = "الطلب جاء ومعه مرفق (محتوى غير موثوق)";
@@ -779,6 +779,8 @@ export const TAINT_WINDOW_MS = 15 * 60_000;
 export const TAINT_DIR_NAME = "app-taint";
 export const TAINT_FILE_MAX = 4096;
 export const TAINT_KEY_MAX = 512;
+/** The sessions the message_received signal may taint: the app's legacy and thread sessions, nothing else (owner decision 2026-12-01). */
+export const APP_TAINT_KEY_RE = /^agent:main:app:owner(?::[0-9a-f]{32})?$/;
 /** The taint file name of one QUALIFIED session key ("agent:main:app:owner:<tid>"): sha256 hex + ".json" (no key on disk). */
 export const taintFileOf = (sessionKey) => `${crypto.createHash("sha256").update(String(sessionKey)).digest("hex")}.json`;
 const validKey = (k) => typeof k === "string" && k.length > 0 && k.length <= TAINT_KEY_MAX;
@@ -921,7 +923,10 @@ export function createGuard(config, log = () => {}) {
   const clock = typeof config.now === "function" ? config.now : Date.now; // tests only
   const stateDirOf = () => (config.roots ?? ROOTS).stateDir;
   const sessionTainted = (sessionKey, now = clock()) => {
-    if (validKey(sessionKey) && (hookTaint.get(sessionKey) ?? 0) > now) return true;
+    // owner decision (2026-12-01): the taint rule exists for the app's sessions only; WhatsApp, cron, main and every other session (and
+    // a run without a readable key) are judged exactly as before, whatever the taint dir holds
+    if (typeof sessionKey !== "string" || !APP_TAINT_KEY_RE.test(sessionKey)) return false;
+    if ((hookTaint.get(sessionKey) ?? 0) > now) return true;
     const c = validKey(sessionKey) ? taintCache.get(sessionKey) : undefined;
     if (c && now - c.at >= 0 && now - c.at < 1000) return true;
     const r = readTaint(stateDirOf(), sessionKey, now);
@@ -977,7 +982,8 @@ export function createGuard(config, log = () => {}) {
       try {
         if (config.taint === false || (config.hookTaint ?? env?.BASHT_FILES === "on") !== true) return undefined;
         const k = ctx?.sessionKey ?? event?.sessionKey;
-        if (!validKey(k) || taintingMedia(event) < 1) return undefined;
+        // owner decision (2026-12-01): app sessions ONLY; WhatsApp and every other channel/session stay exactly as today
+        if (!validKey(k) || !APP_TAINT_KEY_RE.test(k) || taintingMedia(event) < 1) return undefined;
         put(hookTaint, k, Math.max(hookTaint.get(k) ?? 0, now + TAINT_WINDOW_MS));
         log("attachment taint: turn with files");
       } catch { /* never breaks delivery */ }
