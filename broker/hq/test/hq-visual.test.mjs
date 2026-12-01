@@ -4,10 +4,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { chmodSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync, statSync, mkdirSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync, statSync, mkdirSync, utimesSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { gate, seal, readSealed, sha256, decode, GateRefused } from '../lib/hq-visual-gate.mjs';
+import { gate, seal, readSealed, sha256, decode, GateRefused, sweepStore } from '../lib/hq-visual-gate.mjs';
 import { stage, inspectZip } from '../lib/hq-attachments.mjs';
 
 const require_ = createRequire(import.meta.url);
@@ -245,4 +245,45 @@ test('review (CI): the restrictive ImageMagick policy is in force on this runner
     assert.notEqual(r.status, 0, `${name}: the policy must refuse this coder`);
     assert.equal(r.stdout.length === 0 || !r.stdout.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])), true, `${name}: no image may come out`);
   }
+});
+
+// ---- second independent review: ZIP layout and names ------------------------------------------------------------------------
+test('second review: Windows-equivalent names, macro types and duplicates under NFC are refused; the zip tool\'s own archives still pass', async () => {
+  writeFileSync(f('one.txt'), 'a');
+  for (const [nm, code] of [['a.exe   ', 'ZIP_ENTRY_TYPE'], ['m.docm  ', 'ZIP_ENTRY_TYPE'], ['x.pif   ', 'ZIP_ENTRY_TYPE'], ['run.exe.', 'ZIP_ENTRY_TYPE']]) {
+    const z = Buffer.from(readFileSync(f('ok.zip'))); // rename the first entry in place (same length) in both headers
+    const first = Buffer.from('good.png'); const repl = Buffer.from(nm);
+    assert.equal(repl.length, first.length);
+    let i = -1; while ((i = z.indexOf(first, i + 1)) >= 0) repl.copy(z, i);
+    assert.throws(() => inspectZip(z), (e) => e.code === code || e.code === 'ZIP_BAD_NAME', nm);
+  }
+  assert.equal(inspectZip(readFileSync(f('ok.zip'))).entries, 2);                       // the legitimate archive is unaffected
+});
+
+test('second review: hidden bytes between the entries and the central directory, and stored entries with a data descriptor, are refused', () => {
+  const z = readFileSync(f('ok.zip')); const eocd = z.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06])); const cdOff = z.readUInt32LE(eocd + 16);
+  const junk = Buffer.from('<hidden>');
+  const padded = Buffer.concat([z.subarray(0, cdOff), junk, z.subarray(cdOff)]); padded.writeUInt32LE(cdOff + junk.length, eocd + junk.length + 16);
+  // central entries' local offsets are unchanged (they all precede the junk), so only the tiling check can see it
+  assert.throws(() => inspectZip(padded), (e) => e.code === 'ZIP_INCONSISTENT');
+  // a STORED entry flagged with a data descriptor (the "two archives in one" trick)
+  const name = Buffer.from('a.txt'); const data = Buffer.from('hello'); const crc = require_('node:zlib').crc32?.(data) ?? 0;
+  const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x8, 6); lh.writeUInt16LE(0, 8); lh.writeUInt16LE(name.length, 26);
+  const dd = Buffer.alloc(16); dd.writeUInt32LE(0x08074b50, 0); dd.writeUInt32LE(crc, 4); dd.writeUInt32LE(data.length, 8); dd.writeUInt32LE(data.length, 12);
+  const local = Buffer.concat([lh, name, data, dd]);
+  const ch = Buffer.alloc(46); ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0x8, 8); ch.writeUInt16LE(0, 10);
+  ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(data.length, 20); ch.writeUInt32LE(data.length, 24); ch.writeUInt16LE(name.length, 28); ch.writeUInt32LE(0, 42);
+  const cd = Buffer.concat([ch, name]); const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(local.length, 16);
+  assert.throws(() => inspectZip(Buffer.concat([local, cd, end])), (e) => e.code === 'ZIP_INCONSISTENT' && /stored entries/.test(e.message));
+});
+
+test('second review: the sealed store enforces its byte quota and sweeps only stale temp files, never sealed content', () => {
+  const d = mkdtempSync(join(tmpdir(), 'hq-quota-')); const s1 = join(d, 'store');
+  const a = seal(s1, Buffer.from('first-attachment'), '.png', { quotaBytes: 40 });
+  assert.throws(() => seal(s1, Buffer.from('second-attachment-that-is-longer'), '.png', { quotaBytes: 40 }), (e) => e.code === 'STORE_FULL');
+  assert.equal(seal(s1, Buffer.from('first-attachment'), '.png', { quotaBytes: 40 }).sha256, a.sha256);       // an existing file is still served
+  writeFileSync(join(s1, '.tmp-old'), 'x'); utimesSync(join(s1, '.tmp-old'), new Date(0), new Date(0));
+  writeFileSync(join(s1, '.tmp-new'), 'x');
+  const r = sweepStore(s1);
+  assert.equal(r.removed, 1); assert.equal(existsSync(join(s1, '.tmp-old')), false); assert.equal(existsSync(join(s1, '.tmp-new')), true); assert.equal(existsSync(a.path), true);
 });

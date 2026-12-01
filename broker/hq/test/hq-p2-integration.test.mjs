@@ -381,3 +381,21 @@ test('P4 V3: broker__attachment_stage seals valid files and refuses corrupt / SV
     assert.equal(big.status, 413);
   } finally { await c.stop(); }
 });
+
+test('P4 second review (finding 2): the file-job slot is taken BEFORE the large body is read, per token; an abandoned upload releases it', async () => {
+  const c = await start();
+  try {
+    const { connect } = await import('node:net');
+    const sock = connect(c.addr.private.port, '127.0.0.1');
+    await new Promise((r) => sock.once('connect', r));
+    // a valid, authenticated request that announces 5 MB but only ever sends a few bytes
+    sock.write(`POST /v1/hq/attachments/stage HTTP/1.1\r\nHost: ${PRIVATE_HOST}\r\nAuthorization: Bearer ${AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 5000000\r\n\r\n{"name":"a.txt",`);
+    await new Promise((r) => setTimeout(r, 150));
+    const busy = await c.as('mizan', 'broker__attachment_stage', '/v1/hq/attachments/stage', { name: 'x.csv', content_b64: Buffer.from('a,b\n').toString('base64') }, { task: T1 });
+    assert.equal(busy.status, 429, busy.text); assert.equal(busy.json.refused, 'HQ_BUSY');       // same token: its one slot is held by the upload in flight
+    sock.destroy();
+    await new Promise((r) => setTimeout(r, 150));
+    const ok = await c.as('mizan', 'broker__attachment_stage', '/v1/hq/attachments/stage', { name: 'y.csv', content_b64: Buffer.from('a,b\n').toString('base64') }, { task: T1 });
+    assert.equal(ok.status, 200, ok.text);                                                         // released when the connection closed
+  } finally { await c.stop(); }
+});

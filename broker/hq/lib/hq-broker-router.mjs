@@ -410,6 +410,8 @@ export function createHqRouter(options = {}) {
   }
 
   // ---- P4 V1 / V3: deterministic visual gate + attachment staging (sealed store under the broker's own state dir) -------------
+  // second review (finding 1): a byte quota on the sealed store (default 1 GiB) so a looping agent cannot fill the volume; stale temp files are swept
+  const SEALED_QUOTA = Math.max(64, Number(cfg.sealedQuotaMb ?? process.env.HQ_SEALED_QUOTA_MB ?? 1024) || 1024) * 1024 * 1024;
   const sealedDir = hqDir ? join(hqDir, 'sealed') : null; const stageTmp = hqDir ? join(hqDir, 'stage-tmp') : null;
   const b64 = (v, what, cap) => {
     if (typeof v !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(v)) throw new HqRefused(400, 'BAD_CONTENT', `${what} must be base64`);
@@ -435,7 +437,11 @@ export function createHqRouter(options = {}) {
       minChangedPixels: Number.isInteger(body.min_changed_pixels) && body.min_changed_pixels > 0 ? body.min_changed_pixels : 1 }); }
     catch (e) { if (e instanceof GateRefused) throw new HqRefused(422, e.code, e.message); throw e; }
     // review H1: the sealed (= delivered) bytes are the canonical PNG of exactly the checked pixels, never the producer's file
-    const sealed = report.pass ? seal(sealedDir, report.canonical, '.png') : null;
+    let sealed = null;
+    if (report.pass) {
+      try { sealed = seal(sealedDir, report.canonical, '.png', { quotaBytes: SEALED_QUOTA }); }
+      catch (e) { if (e instanceof GateRefused) throw new HqRefused(507, e.code, e.message); throw e; }
+    }
     audit('hq_visual_gate', { agent: claims.agent, task: scope.task ?? null, asset: name, asset_version: asset.version, pass: report.pass,
       failed: report.checks.filter((c) => !c.ok).map((c) => c.id), candidate: report.candidate_sha256 });
     return { ...report, asset: { name, version: asset.version }, sealed: sealed ? { sha256: sealed.sha256, bytes: sealed.bytes } : null,
@@ -449,17 +455,27 @@ export function createHqRouter(options = {}) {
     // store is part of the task (the external SEND stays an effect with its own approval, DEC-42)
     await checkControls({ agentId: claims.agent, scope, effectful: true });
     let m;
-    try { m = await stageBytes({ buf: b64(body?.content_b64, 'content', 25 * 1024 * 1024), name: String(body?.name ?? ''), store: sealedDir, tmpDir: stageTmp }); }
+    try { m = await stageBytes({ buf: b64(body?.content_b64, 'content', 25 * 1024 * 1024), name: String(body?.name ?? ''), store: sealedDir, tmpDir: stageTmp, quotaBytes: SEALED_QUOTA }); }
     catch (e) { if (e instanceof GateRefused) throw new HqRefused(422, e.code, e.message); throw e; }
     audit('hq_attachment_staged', { agent: claims.agent, task: scope.task ?? null, sha256: m.sha256, kind: m.kind, bytes: m.bytes });
     return m;
   }
 
-  // review M5: at most two file jobs at a time per broker (decoding / re-rendering is CPU- and memory-heavy); the rest get 429
-  let fileJobs = 0; const MAX_FILE_JOBS = 2;
-  async function fileJob(fn) {
-    if (fileJobs >= MAX_FILE_JOBS) throw new HqRefused(429, 'HQ_BUSY', 'the broker is processing other files; retry shortly');
-    fileJobs++; try { return await fn(); } finally { fileJobs--; }
+  // review M5 + second review (finding 2): at most two file jobs at a time per broker, and at most one per service token, and the
+  // slot is taken BEFORE the up-to-70 MiB request body is read (admit()), so an over-limit upload costs no memory. fileJob() keeps
+  // the same limit for direct callers (tests) that do not go through the service's admit().
+  let fileJobs = 0; const MAX_FILE_JOBS = 2; const perKey = new Map();
+  function admit(key) {
+    const k = String(key ?? '');
+    if (fileJobs >= MAX_FILE_JOBS || (perKey.get(k) ?? 0) >= 1) throw new HqRefused(429, 'HQ_BUSY', 'the broker is processing other files; retry shortly');
+    fileJobs++; perKey.set(k, (perKey.get(k) ?? 0) + 1);
+    let done = false;
+    return () => { if (done) return; done = true; fileJobs--; const n = (perKey.get(k) ?? 1) - 1; if (n <= 0) perKey.delete(k); else perKey.set(k, n); };
+  }
+  async function fileJob(fn, admitted) {
+    if (admitted) return fn();                       // the slot is already held by admit() and released by the service
+    const release = admit('direct');
+    try { return await fn(); } finally { release(); }
   }
 
   const ROUTES = new Set(['/v1/hq/web_fetch', '/v1/hq/web_search', '/v1/hq/visual/check', '/v1/hq/attachments/stage']);
@@ -468,6 +484,8 @@ export function createHqRouter(options = {}) {
     enabled: cfg.enabled, ready, issues, warnings: [...cfg.warnings, ...egress.configWarnings], egress, cfg, preflight, bindings, contexts, role: cfg.role,
     start: () => {}, stop: () => {},
     ownsPath: (p) => cfg.enabled && ROUTES.has(p),
+    /** Second review, finding 2: called by the service BEFORE it reads the body of a BIG_BODY route; returns a release() or throws HqRefused 429. */
+    admit: (p, key) => (cfg.enabled && BIG_BODY.has(p) ? admit(key) : null),
     /** P4: the visual / attachment routes carry base64 files (two 25 MiB images at most); every other route keeps the service cap. */
     maxBodyFor: (p) => (cfg.enabled && BIG_BODY.has(p) ? 70 * 1024 * 1024 : null),
     gate, checkProposal, search, grantFor,
@@ -483,15 +501,15 @@ export function createHqRouter(options = {}) {
     async contextOf(id) { try { return contexts ? await contexts.read(id) : null; } catch { return null; } },
     wrapFetch: (f) => egress.wrapFetch(f, 'daftra'),
     /** Returns { status, body } for an HQ route; the service writes the JSON reply. */
-    async handle({ req, path, rawBody, body }) {
+    async handle({ req, path, rawBody, body, admitted }) {
       try {
         if (path === '/v1/hq/visual/check') {
           const claims = await verifyIdentity(req, path, rawBody, VISUAL_TOOLS);
-          return { status: 200, body: { ok: true, result: await fileJob(() => visualCheck(claims, body)) } };
+          return { status: 200, body: { ok: true, result: await fileJob(() => visualCheck(claims, body), admitted) } };
         }
         if (path === '/v1/hq/attachments/stage') {
           const claims = await verifyIdentity(req, path, rawBody, STAGE_TOOLS);
-          return { status: 200, body: { ok: true, result: await fileJob(() => attachmentStage(claims, body)) } };
+          return { status: 200, body: { ok: true, result: await fileJob(() => attachmentStage(claims, body), admitted) } };
         }
         if (path === '/v1/hq/web_search') {
           const claims = await verifyIdentity(req, path, rawBody, SEARCH_TOOLS);

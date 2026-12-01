@@ -400,6 +400,13 @@ export function createBrokerService(options = {}) {
     if (!/^application\/json(\s*;\s*charset=utf-8)?$/i.test(String(req.headers['content-type'] ?? ''))) return jsonReply(res, 415, { ok: false, error: 'Content-Type must be application/json' });
     // (4) body
     let body; let rawText = '';
+    // P4 (second review): the file routes take their concurrency slot BEFORE the big body is read, and release it when the reply is written.
+    let releaseSlot = null;
+    if (hqRoute && hq.admit) {
+      try { releaseSlot = hq.admit(url.pathname, matchedIndex); }
+      catch (e) { if (e instanceof HqRefused) return jsonReply(res, e.status, { ok: false, error: e.message, refused: e.code }); throw e; }
+    }
+    if (releaseSlot) { res.once('close', releaseSlot); res.once('finish', releaseSlot); }
     try {
       const raw = await readBody(req, (hqRoute && hq.maxBodyFor?.(url.pathname)) || MAX_API_BODY);   // P4: only the HQ file routes are larger
       rawText = raw.toString('utf8');
@@ -408,7 +415,7 @@ export function createBrokerService(options = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body) || Object.hasOwn(body, 'cmd')) return jsonReply(res, 400, { ok: false, error: 'Body must be a JSON object without cmd', refused: 'BAD_REQUEST' });
     if (!configured) return jsonReply(res, 503, { ok: false, error: 'Broker service is not configured', refused: 'NOT_CONFIGURED' });
     // HQ (flag-gated): its own routes, then attested identity / per-agent policy / kill switch / holds for the Daftra routes.
-    if (hqRoute) { const r = await hq.handle({ req, path: url.pathname, rawBody: rawText, body }); return jsonReply(res, r.status, r.body); }
+    if (hqRoute) { const r = await hq.handle({ req, path: url.pathname, rawBody: rawText, body, admitted: !!releaseSlot }); return jsonReply(res, r.status, r.body); }
     let hqGate = null;
     if (hq) {
       try { hqGate = await hq.gate({ req, cmd, path: url.pathname, rawBody: rawText }); }

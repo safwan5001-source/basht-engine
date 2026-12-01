@@ -21,12 +21,12 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { basename, extname, join, resolve, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
-import { canonicalJpeg, canonicalPng, decode, GateRefused, seal, sha256, sniff } from './hq-visual-gate.mjs';
+import { canonicalJpeg, canonicalPng, decode, GateRefused, seal, sha256, sniff, sweepStore } from './hq-visual-gate.mjs';
 
 export const STAGE_VERSION = 'hq-attachments/2';
 const MAX_BYTES = 25 * 1024 * 1024;
 const ZIP = { maxEntries: 500, maxTotal: 100 * 1024 * 1024, maxRatio: 100, maxNameLen: 255 };
-const ZIP_DENY = /\.(zip|jar|7z|rar|tar|gz|tgz|xz|bz2|exe|dll|scr|msi|bat|cmd|com|ps1|vbs|js|mjs|jse|wsf|hta|sh|apk|app|dmg|html?|xhtml|svg|lnk|iso)$/i;
+const ZIP_DENY = /\.(zip|jar|7z|rar|tar|gz|tgz|xz|bz2|exe|dll|scr|msi|bat|cmd|com|ps1|vbs|vbe|js|mjs|jse|wsf|hta|sh|apk|app|dmg|html?|xhtml|svg|lnk|iso|pif|cpl|reg|url|scf|chm|msc|inf|docm|xlsm|pptm|dotm|xltm|potm|ppam|xlam|jnlp|msp|mst|gadget|ws[fhc]?|appx|msix)$/i;
 const PDF_MAX_PAGES = 500;
 const TYPES = {
   png: { mime: 'image/png', exts: ['.png'] }, jpeg: { mime: 'image/jpeg', exts: ['.jpg', '.jpeg'] },
@@ -95,7 +95,7 @@ export function inspectZip(buf) {
   if (entries === 0) throw refuse('ZIP_INVALID', 'empty archive');
   if (entries > ZIP.maxEntries) throw refuse('ZIP_TOO_MANY_ENTRIES', `more than ${ZIP.maxEntries} entries`);
   if (cdOff + cdSize !== eocd) throw refuse('ZIP_INVALID', 'central directory does not end at the end record');
-  let p = cdOff; let declared = 0; const names = new Set();
+  let p = cdOff; let declared = 0; const names = new Set(); const layout = [];
   for (let n = 0; n < entries; n++) {
     if (p + 46 > eocd || u32(p) !== 0x02014b50) throw refuse('ZIP_INVALID', 'corrupt central directory');
     const flags = u16(p + 8); const method = u16(p + 10); const crc = u32(p + 16); const comp = u32(p + 20); const size = u32(p + 24);
@@ -106,18 +106,33 @@ export function inspectZip(buf) {
     if (!name || nl > ZIP.maxNameLen || name.startsWith('/') || name.includes('\\') || /^[A-Za-z]:/.test(name) || name.split('/').includes('..') || /[\u0000-\u001f‪-‮⁦-⁩]/.test(name)) {
       throw refuse('ZIP_BAD_NAME', 'absolute, traversal, control or bidi-override entry name');
     }
-    if (names.has(name.toLowerCase())) throw refuse('ZIP_BAD_NAME', 'duplicate entry name');
-    names.add(name.toLowerCase());
+    // second review (finding 6): Windows drops trailing dots and spaces, and NFC / NFD spellings are the same file on macOS
+    const canon = name.normalize('NFC').toLowerCase().replace(/[. ]+$/, '').replace(/[. ]+\//g, '/');
+    if (names.has(canon)) throw refuse('ZIP_BAD_NAME', 'duplicate entry name');
+    names.add(canon);
     if (((extAttr >>> 16) & 0o170000) === 0o120000) throw refuse('ZIP_SYMLINK', 'symlink entries are not accepted');
-    if (ZIP_DENY.test(name)) throw refuse('ZIP_ENTRY_TYPE', 'archives, executables, scripts, HTML and SVG are not accepted inside a ZIP');
+    if (ZIP_DENY.test(name.replace(/[. ]+$/, ''))) throw refuse('ZIP_ENTRY_TYPE', 'archives, executables, scripts, HTML and SVG are not accepted inside a ZIP');
     // local header must agree with the central entry (no "different extractor, different content")
     if (lho + 30 > cdOff || u32(lho) !== 0x04034b50) throw refuse('ZIP_INVALID', 'local header missing');
     const lnl = u16(lho + 26); const lflags = u16(lho + 6);
     if (u16(lho + 8) !== method || !buf.subarray(lho + 30, lho + 30 + lnl).equals(nameBuf)) throw refuse('ZIP_INCONSISTENT', 'local header does not match the central directory');
+    if (method === 0 && ((lflags | flags) & 0x8)) throw refuse('ZIP_INCONSISTENT', 'stored entries must not use a data descriptor (the extractor could read a different archive)');
     if (!(lflags & 0x8) && (u32(lho + 14) !== crc || u32(lho + 18) !== comp || u32(lho + 22) !== size)) throw refuse('ZIP_INCONSISTENT', 'local sizes / CRC do not match the central directory');
     declared += size;
+    layout.push({ lho, start: lho + 30 + lnl + u16(lho + 28), comp, desc: !!(lflags & 0x8) });
     p += 46 + nl + xl + cl;
   }
+  // second review: the central directory must be exactly the bytes up to the end record, and the entries' local records must tile the
+  // file from offset 0 to the central directory with nothing hidden between them (a descriptor adds 12 or 16 bytes)
+  if (p !== eocd) throw refuse('ZIP_INVALID', 'bytes between the central directory and the end record');
+  layout.sort((a, b) => a.lho - b.lho);
+  let expect = 0;
+  for (const e of layout) {
+    if (e.lho !== expect) throw refuse('ZIP_INCONSISTENT', 'gap, overlap or hidden data between archive entries');
+    const end = e.start + e.comp;
+    expect = e.desc ? (u32(end) === 0x08074b50 ? end + 16 : end + 12) : end;
+  }
+  if (expect !== cdOff) throw refuse('ZIP_INCONSISTENT', 'hidden data before the central directory');
   return { entries, declared, names: [...names] };
 }
 
@@ -176,7 +191,7 @@ export async function stage({ path, name, roots, store, tmpDir }) {
  * Stage bytes the broker received in an ATTESTED request (the attestation covers the body hash). Returns the manifest of the SANITISED
  * copy that was sealed (its sha256 is what gets delivered), plus `source_sha256` of the bytes received.
  */
-export async function stageBytes({ buf, name, store, tmpDir }) {
+export async function stageBytes({ buf, name, store, tmpDir, quotaBytes = null }) {
   if (!Buffer.isBuffer(buf) || buf.length === 0) throw refuse('EMPTY', 'no content');
   if (buf.length > MAX_BYTES) throw refuse('TOO_LARGE', `content exceeds ${MAX_BYTES} bytes`);
   let display = basename(String(name ?? 'attachment')).replace(/[\u0000-\u001f‪-‮⁦-⁩]/g, '').replace(/[^\p{L}\p{N} ._()-]/gu, '_').slice(0, 120);
@@ -191,6 +206,7 @@ export async function stageBytes({ buf, name, store, tmpDir }) {
   if (!kind) throw refuse('UNSUPPORTED_TYPE', 'type not recognised from content');
   if (!TYPES[kind].exts.includes(ext)) throw refuse('EXTENSION_MISMATCH', `content is ${kind} but the name ends with ${ext || '(none)'}`);
   mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+  sweepStore(tmpDir);                                                                   // temp copies a killed run left behind
   const extra = {}; let out = buf; let mimeKind = kind;
   if (['png', 'jpeg', 'webp', 'gif'].includes(kind)) {
     const d = await decode(buf, 'attachment');
@@ -209,7 +225,7 @@ export async function stageBytes({ buf, name, store, tmpDir }) {
     }
   }
   if (ext === '.jpeg') { display = display.slice(0, -5) + '.jpg'; ext = '.jpg'; }
-  const sealed = seal(store, out, ext);
+  const sealed = seal(store, out, ext, { quotaBytes });
   return { stage: STAGE_VERSION, sha256: sealed.sha256, source_sha256: sha256(buf), mime: TYPES[mimeKind].mime, kind: mimeKind, bytes: out.length, name: display, ext, ...extra };
 }
 

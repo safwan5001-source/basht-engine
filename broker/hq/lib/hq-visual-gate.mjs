@@ -17,7 +17,7 @@
 // review (track V4). Its verdict is a precondition for miyar's review and the owner's approval, never a substitute for them.
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync, lstatSync, renameSync, chmodSync, existsSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync, lstatSync, renameSync, chmodSync, existsSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -158,7 +158,23 @@ export async function gate({ original, candidate, masks, asset, minChangedPixels
  * Sealed store (V-7): write `buf` as <dir>/<sha256><ext>, mode 0444, via a temp file + fsync + rename, inside a broker-owned 0700
  * directory. Idempotent for the same bytes. Returns { sha256, path, bytes }.
  */
-export function seal(dir, buf, ext = '') {
+/**
+ * Second review (finding 1): remove temp files a crashed or killed run left behind (older than `staleMs`) and report the bytes the
+ * store holds. Sealed files themselves are NEVER deleted here: they are deliverables waiting for the owner's approval.
+ */
+export function sweepStore(dir, { staleMs = 10 * 60_000, now = Date.now() } = {}) {
+  let bytes = 0; let removed = 0;
+  let names; try { names = readdirSync(resolve(dir)); } catch { return { bytes: 0, removed: 0 }; }
+  for (const n of names) {
+    const p = join(resolve(dir), n); let st; try { st = lstatSync(p); } catch { continue; }
+    if (!st.isFile()) continue;
+    if ((n.startsWith('.tmp-') || n.startsWith('in-') || n.startsWith('out-') || n.startsWith('z-')) && now - st.mtimeMs > staleMs) { try { rmSync(p, { force: true }); removed++; } catch { /* ignore */ } continue; }
+    bytes += st.size;
+  }
+  return { bytes, removed };
+}
+
+export function seal(dir, buf, ext = '', { quotaBytes = null } = {}) {
   if (!/^(\.[a-z0-9]{1,8})?$/.test(ext)) throw new GateRefused('BAD_EXTENSION', 'extension must be .[a-z0-9]{1,8}');
   const root = resolve(dir);
   mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -169,6 +185,7 @@ export function seal(dir, buf, ext = '') {
     if (sha256(readFileSync(final)) !== sum) throw new GateRefused('SEALED_TAMPERED', 'an existing sealed file does not match its name');
     return { sha256: sum, path: final, bytes: buf.length };
   }
+  if (quotaBytes != null && sweepStore(root).bytes + buf.length > quotaBytes) throw new GateRefused('STORE_FULL', 'the sealed store is full: the owner must retire old attachments before more can be staged');
   const tmp = join(root, '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2));
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
   try { writeSync(fd, buf); fsyncSync(fd); } finally { closeSync(fd); }

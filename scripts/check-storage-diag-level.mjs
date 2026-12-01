@@ -10,9 +10,12 @@ for await (const line of createInterface({ input: process.stdin })) {
   const i = line.indexOf('[storage-diag] {'); if (i < 0) continue;
   let j; try { j = JSON.parse(line.slice(i + '[storage-diag] '.length)); } catch { continue; }
   if (typeof j.level !== 'string' || typeof j.fs?.usedPct !== 'number') continue;
-  const want = nextAlertState(undefined, j.fs.usedPct, 0).state.level;     // first scan: previous state is "ok"
+  // The log rounds usedPct to one decimal, so the true value is within +-0.05: a level is acceptable when it is what EITHER end of that
+  // interval dictates (a real 84.96 % logs as 85.0 and is correctly "ok"). Anything farther from the threshold is still a mismatch.
+  const wants = new Set([-0.05, 0, 0.05].map((d) => nextAlertState(undefined, j.fs.usedPct + d, 0).state.level));   // first scan: previous state is "ok"
+  const want = nextAlertState(undefined, j.fs.usedPct, 0).state.level;
   n++;
-  if (j.level !== want) { bad++; console.log(`MISMATCH: reported ${j.level}, thresholds (${DEFAULTS.warnPct}/${DEFAULTS.critPct}%) dictate ${want} at usedPct=${j.fs.usedPct}`); }
+  if (!wants.has(j.level)) { bad++; console.log(`MISMATCH: reported ${j.level}, thresholds (${DEFAULTS.warnPct}/${DEFAULTS.critPct}%) dictate ${want} at usedPct=${j.fs.usedPct}`); }
   else console.log(`ok: level=${j.level} at usedPct=${j.fs.usedPct} (thresholds ${DEFAULTS.warnPct}/${DEFAULTS.critPct}%)`);
 }
 if (n === 0) { console.log('no storage-diag summary line to check'); process.exit(1); }
