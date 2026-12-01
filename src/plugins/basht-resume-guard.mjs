@@ -376,12 +376,23 @@ function strayHeader(input) {
   return lines.some((l, i) => !understood.has(i) && l.trim().startsWith("***"));
 }
 /**
+ * Codex (D-B4-13): the codex app-server harness relays a NATIVE apply_patch to before_tool_call as `{command: <patch text>}` (dist
+ * native-hook-relay: tool_input.command; "Only `command` can change for Bash and apply_patch"), where OpenClaw's own apply_patch tool
+ * takes `{input}`. That shape is read as the same patch; anything else is left as it is (and fails closed below).
+ */
+export function codexPatchParams(n, params) {
+  if (n !== "apply_patch" || !isPlain(params) || "input" in params || typeof params.command !== "string") return params;
+  const { command, ...rest } = params;
+  return { ...rest, input: command };
+}
+/**
  * The tamper decision for one call: null (not a tamper attempt), {block: reason} or {ask: reason}. Never throws (a failure = block).
  */
 export function tamperCheck(toolName, params, roots = protectedRoots()) {
   try {
     if (typeof toolName !== "string") return null;
     const n = baseToolName(toolName);
+    params = codexPatchParams(n, params);
     if (FILE_TOOL_RE.test(n)) {
       const targets = fileTargets(n, params);
       if (!targets) {
@@ -487,6 +498,11 @@ export function createGuard(config, log = () => {}) {
       }
       return undefined;
     },
+    // Codex (D-B4-13): the codex app-server harness (@openclaw/codex 2026.11.10) never runs before_agent_run (only the embedded and
+    // CLI runners call runBeforeAgentRunGate); it runs before_prompt_build, awaited, before every turn, with the same ctx (runId,
+    // trigger, sessionKey) and event.prompt carrying the resume notes. Recorded the same way; the record is sticky (record above), so
+    // where both hooks fire a run marked resumed or unknown by either stays so.
+    before_prompt_build(event, ctx) { return guard.before_agent_run(event, ctx); },
     before_tool_call(event, ctx) {
       try {
         const toolName = event?.toolName;
@@ -551,6 +567,7 @@ export default {
     if (ALLOWLIST_ERROR) api?.logger?.warn?.(`[${PLUGIN_ID}] Daftra read allowlist unavailable (${ALLOWLIST_ERROR}): every Daftra call is sensitive`);
     const g = createGuard(config, log);
     api.on("before_agent_run", (event, ctx) => g.before_agent_run(event, ctx), { priority: GUARD_PRIORITY });
+    api.on("before_prompt_build", (event, ctx) => g.before_prompt_build(event, ctx), { priority: GUARD_PRIORITY });
     api.on("before_tool_call", (event, ctx) => g.before_tool_call(event, ctx), { priority: GUARD_PRIORITY });
   },
 };

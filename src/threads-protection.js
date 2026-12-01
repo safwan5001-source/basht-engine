@@ -11,7 +11,8 @@
 //   resume_guard      basht-resume-guard (D-B4-9): the gateway's `plugins.inspect` RPC says installed + enabled (config enablement); the
 //                     CLI runtime inspection (`openclaw plugins inspect <id> --runtime --json`, a SEPARATE CLI process that loads the
 //                     plugin from the configured path: `inspectionScope: "cli"`) says loaded + activated from the wrapper's own file, with
-//                     before_agent_run and before_tool_call at GUARD_PRIORITY and the committed allowlist's stamp; and that same output's
+//                     before_agent_run, before_prompt_build (the codex harness, D-B4-13) and before_tool_call at GUARD_PRIORITY and the
+//                     committed allowlist's stamp; and that same output's
 //                     `gatewayRuntime` (the CLI's `plugins.list` RPC to the RUNNING gateway: its own plugin registry) says `active`.
 //                     Plus the plugin file and the allowlist still hash as they did when the wrapper started.
 //   thread_tools      basht-thread-tools (D-B4-11): the same, with its before_tool_call hook.
@@ -168,7 +169,7 @@ export async function verifyProtection({ env, gatewayCall, runCli, expected = ex
     tools_deny: cfg.threw ? fail("config_read_failed") : fileDeny.threw ? fail("config_file_read_failed") : checkToolsDeny(cfg.v, fileDeny.v),
     resume_guard: gLive.threw ? fail("guard_live_read_failed") : gRun.threw ? fail("guard_runtime_read_failed")
       : firstFail(checkPlugin("guard", gLive.v, gRun.v, { source: expected.guardSource,
-        hooks: [["before_agent_run", GUARD_PRIORITY], ["before_tool_call", GUARD_PRIORITY]], stamp: expected.stamp }),
+        hooks: [["before_agent_run", GUARD_PRIORITY], ["before_prompt_build", GUARD_PRIORITY], ["before_tool_call", GUARD_PRIORITY]], stamp: expected.stamp }),
       filesUnchanged("guard", [[expected.guardSource, expected.sha?.guard], [expected.allowlistFile, expected.sha?.allowlist]])),
     thread_tools: tLive.threw ? fail("thread_tools_live_read_failed") : tRun.threw ? fail("thread_tools_runtime_read_failed")
       : firstFail(checkPlugin("thread_tools", tLive.v, tRun.v, { source: expected.threadToolsSource, hooks: [["before_tool_call"]] }),

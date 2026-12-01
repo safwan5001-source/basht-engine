@@ -221,7 +221,8 @@ function fileToolEngineState(n, p, { bodies = true } = {}) {
   }
   const strs = cwds.filter((c) => typeof c === "string");
   if (paths.some((v) => pathTouchesEngineState(v, strs)) || strs.some((c) => pathTouchesEngineState(c))) return "state";
-  for (const k of bodies ? ["patch", "input"] : []) {
+  // Codex (D-B4-13): a native codex apply_patch reaches before_tool_call as {command: <patch text>}
+  for (const k of bodies ? ["patch", "input", ...(n === "apply_patch" ? ["command"] : [])] : []) {
     const body = own(p, k);
     if (body === undefined || body === null) continue;
     if (typeof body !== "string") return "unreadable";

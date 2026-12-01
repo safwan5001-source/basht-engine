@@ -18,7 +18,7 @@ function world() {
     runtime: {
       [GUARD_ID]: { plugin: { id: GUARD_ID, enabled: true, status: "loaded", activated: true, source: EXP.guardSource,
         description: `Fresh owner approval … (D-B4-9). allowlist=${EXP.stamp}` },
-      typedHooks: [{ name: "before_agent_run", priority: GUARD_PRIORITY }, { name: "before_tool_call", priority: GUARD_PRIORITY }],
+      typedHooks: [{ name: "before_agent_run", priority: GUARD_PRIORITY }, { name: "before_prompt_build", priority: GUARD_PRIORITY }, { name: "before_tool_call", priority: GUARD_PRIORITY }],
       inspectionScope: "cli", gatewayRuntime: { state: "active" } },
       [THREAD_TOOLS_ID]: { plugin: { id: THREAD_TOOLS_ID, enabled: true, status: "loaded", activated: true, source: EXP.threadToolsSource, description: "Narrows…" },
         typedHooks: [{ name: "before_tool_call" }], inspectionScope: "cli", gatewayRuntime: { state: "active" } },
@@ -94,6 +94,9 @@ const BREAKS = [
   ["resume_guard", "guard_source_mismatch", (w) => { w.runtime[GUARD_ID].plugin.source = EXP.threadToolsSource; }],
   ["resume_guard", "guard_hook_missing", (w) => { w.runtime[GUARD_ID].typedHooks = w.runtime[GUARD_ID].typedHooks.filter((h) => h.name !== "before_agent_run"); }],
   ["resume_guard", "guard_hook_missing", (w) => { w.runtime[GUARD_ID].typedHooks = [{ name: "before_agent_run", priority: GUARD_PRIORITY }]; }],
+  // D-B4-13: the codex harness only runs before_prompt_build; a guard without it would treat every codex run as unknown
+  ["resume_guard", "guard_hook_missing", (w) => { w.runtime[GUARD_ID].typedHooks = w.runtime[GUARD_ID].typedHooks.filter((h) => h.name !== "before_prompt_build"); }],
+  ["resume_guard", "guard_hook_priority", (w) => { w.runtime[GUARD_ID].typedHooks.find((h) => h.name === "before_prompt_build").priority = 0; }],
   ["resume_guard", "guard_hook_priority", (w) => { w.runtime[GUARD_ID].typedHooks[1].priority = 0; }],
   ["resume_guard", "guard_stamp_missing", (w) => { w.runtime[GUARD_ID].plugin.description = "Fresh owner approval (D-B4-9)."; }],
   ["resume_guard", "guard_stamp_mismatch", (w) => { w.runtime[GUARD_ID].plugin.description = "x allowlist=463#000000000000"; }],

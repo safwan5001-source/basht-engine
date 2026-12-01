@@ -7,6 +7,7 @@ import fs from "node:fs";
 import { test } from "node:test";
 import plugin, { DAFTRA_READ_ALLOWLIST, ALLOWLIST_ERROR, DEFAULT_CONFIG, GUARD_PRIORITY, KNOWN_TRIGGERS, PLUGIN_ID, SENSITIVE_CATALOG, STATE, createGuard,
   daftraCallsAreReadOnly, idempotencyKeyFor, isSensitive, loadReadAllowlist, resumeStateOf } from "./plugins/basht-resume-guard.mjs";
+import * as MOD from "./plugins/basht-resume-guard.mjs";
 import { checkFile, deriveAllowlist, notReadBecause } from "../scripts/daftra-read-allowlist.mjs";
 
 const NOTE = "Note: The previous agent run was interrupted. Review the transcript and current state, then continue the unfinished work in light of the latest user message. The Gateway restarted while you were working. Resume your work: …";
@@ -367,10 +368,10 @@ test("the run marks are bounded (a long-lived gateway does not grow them without
   assert.ok(g.resumed.has("r1999") && !g.resumed.has("r0"));
 });
 
-test("shipped disabled: nothing in the wrapper loads it; it registers only the two hooks; its id is fixed", () => {
+test("shipped disabled: nothing in the wrapper loads it; it registers only its three hooks; its id is fixed", () => {
   assert.equal(plugin.id, PLUGIN_ID);
   const names = Object.keys(harness(undefined)).sort();
-  assert.deepEqual(names, ["before_agent_run", "before_tool_call"]);
+  assert.deepEqual(names, ["before_agent_run", "before_prompt_build", "before_tool_call"]);
   // no auto-load: no wrapper file writes plugins.load.paths or names the plugin
   for (const f of ["src/server.js", "entrypoint.sh", "Dockerfile", "src/app-bridge.js", "src/gateway-link.js", "src/gateway-write-link.js"]) {
     const s = fs.readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
@@ -447,7 +448,7 @@ test("review M-3: only the Daftra server's execute_tools is judged by the Daftra
 test("review M-4: the guard registers last (lowest priority) and pins the exact params of every Daftra decision", () => {
   const regs = [];
   plugin.register({ on: (n, fn, o) => regs.push({ n, priority: o?.priority }), logger: { info() {}, warn() {} } });
-  assert.deepEqual(regs, [{ n: "before_agent_run", priority: GUARD_PRIORITY }, { n: "before_tool_call", priority: GUARD_PRIORITY }]);
+  assert.deepEqual(regs, [{ n: "before_agent_run", priority: GUARD_PRIORITY }, { n: "before_prompt_build", priority: GUARD_PRIORITY }, { n: "before_tool_call", priority: GUARD_PRIORITY }]);
   assert.ok(GUARD_PRIORITY <= -1_000_000);
   const h = harness(undefined);
   fresh(h);
@@ -744,4 +745,46 @@ test("Codex P2: a config file configured INSIDE the workspace is protected (lexi
   assert.ok(tamperCheck("apply_patch", { input: "*** Begin Patch\n*** Update File: settings.json\n@@\n-{}\n+{}\n*** End Patch" }, roots)?.block);
   assert.equal(tamperCheck("write", { path: "notes.md", content: "x" }, roots), null);
   nfs.rmSync(d, { recursive: true, force: true });
+});
+
+// ---- D-B4-13: the codex app-server harness (@openclaw/codex 2026.11.10, lab ev/codex-*) ----------------------------------------------
+// Measured on the real gateway + codex plugin with a fake app-server: before_agent_run never fires for a codex run; before_prompt_build
+// does, awaited, before the turn, with ctx {runId, trigger, sessionKey, ...} and event.prompt carrying the resume notes; native
+// apply_patch reaches before_tool_call as {command}.
+const bpb = (h, runId, trigger, prompt, sessionKey = KEY) => h.before_prompt_build({ prompt, messages: [] }, { runId, trigger, sessionKey });
+test("D-B4-13: a codex run recorded by before_prompt_build alone: fresh owner turns are not gated, resumed and cron runs keep the guard", () => {
+  const h = harness(undefined);
+  assert.equal(bpb(h, "c1", "user", "make an invoice"), undefined, "never blocks or rewrites the prompt");
+  assert.equal(callD(h, "daftra-mcp__execute_tools", WRITE, "c1", { trigger: "user" }), undefined, "a fresh codex owner turn: no approval (as on claude-cli)");
+  bpb(h, "c2", "event", NOTE);
+  assert.equal(call(h, "daftra-mcp__execute_tools", WRITE, "c2", { trigger: "event" }).block, true, "restart-resumed codex run (trigger event): blocked");
+  bpb(h, "c3", "user", "Note: The previous agent run was interrupted. Review the transcript…\n\nmake an invoice");
+  assert.ok(call(h, "daftra-mcp__execute_tools", WRITE, "c3", { trigger: "user" }).requireApproval, "a user turn after an aborted run: asks");
+  bpb(h, "c4", "cron", "S3 cron job");
+  assert.equal(callD(h, "daftra-mcp__execute_tools", WRITE, "c4", { trigger: "cron" }), undefined, "a fresh cron run: as on claude-cli");
+  assert.ok(gated(call(h, "daftra-mcp__execute_tools", WRITE, "never-seen", { trigger: "user" })), "a run neither hook recorded stays unknown (fail closed)");
+});
+test("D-B4-13: before_agent_run and before_prompt_build merge fail-closed (either one marking the run resumed or unknown wins)", () => {
+  const h = harness(undefined);
+  fresh(h, "m1"); bpb(h, "m1", "event", NOTE);
+  assert.ok(gated(call(h, "daftra-mcp__execute_tools", WRITE, "m1", { trigger: "event" })), "fresh then resumed: resumed");
+  resume(h, "m2"); bpb(h, "m2", "event", "plain");
+  assert.ok(gated(call(h, "daftra-mcp__execute_tools", WRITE, "m2", { trigger: "event" })), "resumed then a plain prompt: still resumed");
+  fresh(h, "m3", KEY, "user"); bpb(h, "m3", "nope", "x");
+  assert.ok(gated(call(h, "daftra-mcp__execute_tools", WRITE, "m3", { trigger: "user" })), "an unreadable second record: unknown");
+  assert.equal(h.before_prompt_build({ get prompt() { throw new Error("boom"); } }, { runId: "m4", trigger: "user", sessionKey: KEY }), undefined, "never throws");
+  assert.equal(h.before_prompt_build(null, null), undefined);
+});
+test("D-B4-13: a native codex apply_patch ({command}) is judged as the same patch: workspace edits pass, protected targets and junk are blocked", () => {
+  const { tamperCheck, protectedRoots, codexPatchParams } = MOD;
+  const roots = protectedRoots({ OPENCLAW_STATE_DIR: "/data/.openclaw", OPENCLAW_WORKSPACE_DIR: "/data/workspace", BASHT_APP_DIR: "/app" }, "/root");
+  const p = (path) => `*** Begin Patch\n*** Add File: ${path}\n+hello\n*** End Patch`;
+  assert.equal(tamperCheck("apply_patch", { command: p("/data/workspace/notes.md") }, roots), null, "a workspace edit is not tampering");
+  assert.ok(tamperCheck("apply_patch", { command: p("/data/.openclaw/openclaw.json") }, roots).block, "the config: blocked");
+  assert.ok(tamperCheck("apply_patch", { command: p("/app/src/plugins/basht-resume-guard.mjs") }, roots).block, "the app: blocked");
+  assert.ok(tamperCheck("apply_patch", { command: "not a patch" }, roots).block, "unparseable: blocked");
+  assert.ok(tamperCheck("apply_patch", { command: 7 }, roots).block, "unreadable: blocked");
+  assert.ok(tamperCheck("apply_patch", { input: p("/data/workspace/a"), command: p("/data/.openclaw/openclaw.json") }, roots).ask, "both keys: input is the patch, command is scanned as content");
+  assert.deepEqual(codexPatchParams("write", { command: "x" }), { command: "x" }, "only apply_patch is reshaped");
+  assert.equal(tamperCheck("exec", { command: "openclaw config set tools.deny []" }, roots).ask !== undefined, true, "a relayed native shell command ({command}) is scanned as before");
 });

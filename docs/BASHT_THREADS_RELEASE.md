@@ -299,8 +299,21 @@ Development and lab only; nothing below touched production. Evidence: `scratchpa
   transcript), whether a real model repeats an interrupted call (the guard does not depend on it), and real-account native session
   reuse.
 
+**Codex app-server harness (D-B4-13, lab 2026-12-01, real 2026.11.10 gateway + the official `@openclaw/codex@2026.11.10` plugin +
+a fake `codex app-server` speaking the harness's JSON-RPC protocol; production runs `openai/gpt-6-sol` on it):** with
+`tools.deny` holding `plugins` (BASHT_AGENT_ADMIN_TOOLS=deny), the codex plugin marks every run's tool policy *restricted* (`plugins` is
+not in its safe-deny list) and starts each codex thread with **no native tools** (`features.shell_tool`/`code_mode`/`unified_exec`
+false, `environments: []`, codex hooks off): every file, shell, Daftra and session tool is an OpenClaw dynamic tool that runs through
+`before_tool_call` under its plain name (`exec`, `write`, `apply_patch`, `daftra-mcp__execute_tools`, `sessions_history`), with
+`ctx.trigger`, `runId` and `sessionKey`; `gateway`, `openclaw` and `plugins` are not offered at all. **`before_agent_run` never fires on
+this harness** (only the embedded and CLI runners call it); the guard therefore also records runs from `before_prompt_build`, which
+the harness runs, awaited, before every turn, with the same context and the resume notes in `event.prompt` (a restart-resumed run is
+`trigger:"event"` with both notes). Without `tools.deny` the owner's turns get codex's native shell (`approvalPolicy: never`,
+`danger-full-access`) and only codex's `PreToolUse` command hook reaches OpenClaw (`openclaw hooks relay`, fail-closed on timeout):
+`Bash` arrives as `exec {command}`, `apply_patch` as `apply_patch {command}` (read by both plugins as the patch).
+
 **Production verification before W2 (each with owner approval; W2-b and W2-c in a gated restart window):**
-- **W2-a** (read-only): `openclaw plugins inspect basht-resume-guard` lists `before_agent_run` and `before_tool_call`; the image has the
+- **W2-a** (read-only): `openclaw plugins inspect basht-resume-guard` lists `before_agent_run`, `before_prompt_build` and `before_tool_call`; the image has the
   allowlist (`2026-11-29 463`).
 - **W2-b** (W2 itself): the enable procedure above, then its four checks.
 - **W2-c** (staged resumed run with a harmless sensitive tool): in a thread, ask the agent to wait about a minute (for example a short
@@ -463,7 +476,7 @@ check below. A pass reads exactly this (review round 5, I2: it is **not** "the r
 |---|---|---|
 | `admin_tools_mode` | the wrapper's environment | `BASHT_AGENT_ADMIN_TOOLS` is not exactly `deny` (`admin_tools_unset`, `admin_tools_allow`); the pass then reads **nothing else** (the other checks say `not_checked`) |
 | `tools_deny` | the gateway's `config.get` RPC (read-only): `runtimeConfig` (what the gateway applies now) and its view of the file; **and** the config file as the CLI reads it now, `openclaw config get tools.deny --json` (round 5, M1: `config.get`'s file view may be cached) | `gateway`, `openclaw`, `plugins` not all denied in the runtime config (`deny_missing_runtime`), in `config.get`'s file view or in the CLI's file read (`deny_missing_file`); either file read unreadable (`config_file_unreadable`) or failing (`config_file_read_failed`); `*` or `group:automation` count |
-| `resume_guard` | (1) the gateway's `plugins.inspect` RPC: **config enablement only** (installed, enabled); (2) `openclaw plugins inspect basht-resume-guard --runtime --json`: a **separate CLI process** that loads the plugin from the configured path (its JSON says `"inspectionScope":"cli"`): loaded + activated, source, hooks, description; (3) that same JSON's `gatewayRuntime`, which the CLI fetched with the `plugins.list` RPC from the **running gateway's own plugin registry**; (4) the files on disk | not installed/enabled (`guard_disabled`, `guard_not_installed`); not `loaded`+`activated` in the CLI (`guard_not_loaded`); loaded from another file than the wrapper's own `src/plugins/basht-resume-guard.mjs` (`guard_source_mismatch`); `before_agent_run`/`before_tool_call` missing or not at `GUARD_PRIORITY` in the CLI load (`guard_hook_missing`, `guard_hook_priority`); its `allowlist=<names>#<sha256 12>` stamp missing or not the committed allowlist's (`guard_stamp_missing`, `guard_stamp_mismatch`; `unavailable:*` never passes); the gateway registry's state is not `active` (`guard_gateway_inactive`: `disabled`, `unloaded`, `service-failed`) or the CLI could not get it (`guard_gateway_unavailable`); the plugin file or the allowlist differs from what it was when the wrapper started (`guard_file_changed`) |
+| `resume_guard` | (1) the gateway's `plugins.inspect` RPC: **config enablement only** (installed, enabled); (2) `openclaw plugins inspect basht-resume-guard --runtime --json`: a **separate CLI process** that loads the plugin from the configured path (its JSON says `"inspectionScope":"cli"`): loaded + activated, source, hooks, description; (3) that same JSON's `gatewayRuntime`, which the CLI fetched with the `plugins.list` RPC from the **running gateway's own plugin registry**; (4) the files on disk | not installed/enabled (`guard_disabled`, `guard_not_installed`); not `loaded`+`activated` in the CLI (`guard_not_loaded`); loaded from another file than the wrapper's own `src/plugins/basht-resume-guard.mjs` (`guard_source_mismatch`); `before_agent_run`/`before_prompt_build`/`before_tool_call` missing or not at `GUARD_PRIORITY` in the CLI load (`guard_hook_missing`, `guard_hook_priority`); its `allowlist=<names>#<sha256 12>` stamp missing or not the committed allowlist's (`guard_stamp_missing`, `guard_stamp_mismatch`; `unavailable:*` never passes); the gateway registry's state is not `active` (`guard_gateway_inactive`: `disabled`, `unloaded`, `service-failed`) or the CLI could not get it (`guard_gateway_unavailable`); the plugin file or the allowlist differs from what it was when the wrapper started (`guard_file_changed`) |
 | `thread_tools` | the same for `basht-thread-tools` | the same reasons with the `thread_tools_` prefix; its hook is `before_tool_call` |
 
 **What this proves, and what it cannot.** The gateway's own answers are `config.get` (applied config), `plugins.inspect` (config
