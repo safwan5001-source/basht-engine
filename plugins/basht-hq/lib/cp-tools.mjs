@@ -24,7 +24,52 @@ export const CP_TOOLS = Object.freeze([
     } },
   },
 ]);
-export const CP_TOOL_NAMES = Object.freeze(CP_TOOLS.map((t) => t.name));
+// Phase 3 organisational operation. The identity and the task always come from the HOST (toolContext), never from model text.
+const UUID = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$';
+export const ORG_TOOLS = Object.freeze([
+  { name: 'hq__task_update', label: 'Update my task status', who: 'assignee',
+    description: 'Update the status of the task you are working on (this session\'s task only): in_progress when you start, blocked if you cannot proceed, escalated if the owner must decide. Use hq__task_report to hand in results.',
+    parameters: { type: 'object', additionalProperties: false, required: ['status'], properties: {
+      status: { type: 'string', enum: ['in_progress', 'blocked', 'escalated'] }, note: { type: 'string', maxLength: 200 } } } },
+  { name: 'hq__task_report', label: 'Hand in my result', who: 'assignee',
+    description: 'Hand your result for this session\'s task back to BASHT: a clear summary, references to what you produced (no customer secrets), and the outcome. "completed" sends the task to review.',
+    parameters: { type: 'object', additionalProperties: false, required: ['summary', 'outcome'], properties: {
+      summary: { type: 'string', maxLength: 8000 }, outcome: { type: 'string', enum: ['completed', 'partial', 'blocked', 'needs_owner'] },
+      artifacts: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 300 } } } } },
+  { name: 'hq__task_delegate', label: 'Delegate a task to a specialist', who: 'coordinator',
+    description: 'Delegate a task to one specialist (mizan, mimar, rawaj, ibdaa) in one company (tenant) with a written brief. The control plane wakes them after its checks (oversight holds, budget, quota); you review their report and close the task. Oversight agents (miyar, haseen) are never delegated to.',
+    parameters: { type: 'object', additionalProperties: false, required: ['tenant_id', 'assignee', 'title', 'brief'], properties: {
+      tenant_id: { type: 'string', pattern: '^[a-z][a-z0-9-]{1,47}$' }, assignee: { type: 'string', pattern: '^[a-z][a-z0-9_-]{1,31}$' },
+      title: { type: 'string', maxLength: 300 }, brief: { type: 'string', maxLength: 4000 },
+      parent_task_id: { type: 'string', pattern: UUID }, idempotency_key: { type: 'string', pattern: '^[A-Za-z0-9_.:-]{8,128}$' } } } },
+  { name: 'hq__org_status', label: 'Company status board', who: 'coordinator',
+    description: 'The live status of every agent: active / escalated / blocked tasks, holds, quota, readiness, and the escalation queue. Read only.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} } },
+]);
+
+export function makeOrgTool(def, toolContext, { cp, mainAgentId = 'main' } = {}) {
+  return {
+    name: def.name, label: def.label, description: def.description, parameters: def.parameters,
+    async execute(toolCallId, params = {}) {
+      const agentId = toolContext?.agentId; const sessionKey = toolContext?.sessionKey;
+      if (!agentId || !toolCallId) return textResult({ ok: false, refused: 'NO_HOST_IDENTITY', error: 'the host did not supply agent / tool-call identity' });
+      if (!cp) return textResult({ ok: false, refused: 'NOT_CONFIGURED', error: 'the control plane is not configured' });
+      if (def.who === 'coordinator' && agentId !== mainAgentId) return textResult({ ok: false, refused: 'AGENT_NOT_ALLOWED', error: 'only BASHT coordinates' });
+      if (def.who === 'assignee' && (agentId === mainAgentId || !sessionKey)) return textResult({ ok: false, refused: 'AGENT_NOT_ALLOWED', error: 'only an assignee in its task session' });
+      toolContext.assertInvocationCurrent?.();
+      try {
+        let r;
+        if (def.name === 'hq__task_update') r = await cp.taskTransition(agentId, { session_key: sessionKey, to_state: params.status, note: params.note });
+        else if (def.name === 'hq__task_report') r = await cp.taskReport(agentId, { session_key: sessionKey, summary: String(params.summary ?? ''), outcome: params.outcome, artifacts: Array.isArray(params.artifacts) ? params.artifacts.map(String) : [] });
+        else if (def.name === 'hq__task_delegate') r = await cp.taskDelegate(agentId, { tenant_id: params.tenant_id, assignee: params.assignee, title: params.title, brief: params.brief, parent_task_id: params.parent_task_id,
+          idempotency_key: params.idempotency_key ?? ('dlg-' + String(toolCallId).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 60).padEnd(8, '0')) });
+        else r = await cp.orgStatus(agentId);
+        return textResult({ ok: true, result: r });
+      } catch (e) { return textResult({ ok: false, refused: 'CP_' + String(e?.code ?? 'error').toUpperCase(), error: 'the control plane refused (' + (e?.code ?? e?.status ?? 'error') + ')' }); }
+    },
+  };
+}
+export const CP_TOOL_NAMES = Object.freeze([...CP_TOOLS.map((t) => t.name), ...ORG_TOOLS.map((t) => t.name)]);
 
 export function normaliseDomain(raw) {
   const d = String(raw ?? '').trim().toLowerCase().replace(/\.$/, '').replace(/^\*\./, '');
@@ -62,4 +107,5 @@ export function makeCpTool(def, toolContext, { cp, egress, mainAgentId = 'main' 
 
 export function registerCpTools(api, cfg) {
   for (const def of CP_TOOLS) api.registerTool((toolContext) => makeCpTool(def, toolContext, cfg), { name: def.name, optional: true, workspaceAccess: false });
+  for (const def of ORG_TOOLS) api.registerTool((toolContext) => makeOrgTool(def, toolContext, cfg), { name: def.name, optional: true, workspaceAccess: false });
 }

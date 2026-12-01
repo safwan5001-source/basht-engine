@@ -11,6 +11,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { registerBashtHq, resolveConfig, PLUGIN_TOOL_NAMES } from '../lib/plugin.mjs';
 import { BROKER_TOOLS } from '../lib/broker-tools.mjs';
+import { CP_TOOL_NAMES } from '../lib/cp-tools.mjs';
 import { createAuditExporter } from '../lib/audit-export.mjs';
 import { buildClaims, signAttestation, createMockAuditLedger, ATTEST_HEADER } from '../lib/vendor/hq-attestation.mjs';
 import { createControlPlaneClient } from '../lib/vendor/hq-cp-client.mjs';
@@ -51,7 +52,7 @@ test('manifest, package.json and entry agree with what register() actually regis
   assert.equal(hooks.before_tool_call[0].opts.matcher, undefined, 'no matcher: wildcards are not supported and every governed tool must be seen');
   assert.deepEqual(tools.map((t) => t.opts.name).sort(), [...manifest.contracts.tools].sort());
   assert.ok(tools.every((t) => t.opts.optional === true && manifest.toolMetadata[t.opts.name].optional === true), 'broker tools are opt-in');
-  assert.deepEqual([...BROKER_TOOLS.map((t) => t.name), 'hq__egress_request'].sort(), [...manifest.contracts.tools].sort());
+  assert.deepEqual([...BROKER_TOOLS.map((t) => t.name), ...CP_TOOL_NAMES].sort(), [...manifest.contracts.tools].sort());   // P3: + org tools
   for (const k of Object.keys(resolveConfig({})).filter((x) => x !== 'warnings')) assert.ok(Object.hasOwn(manifest.configSchema.properties, k), 'config key in schema: ' + k);
   assert.equal(manifest.configSchema.properties.mode.default, 'enforce');
   assert.deepEqual([...PLUGIN_TOOL_NAMES].sort(), [...manifest.contracts.tools].sort());
@@ -295,7 +296,7 @@ test('tool-events exporter: bounded queue, retry with backoff on CP failure, dro
   ex.stop(); ev(99); assert.equal(ex.queued(), 0, 'stopped: nothing queued');
 });
 
-test('real OpenClaw loads the plugin: 7 typed hooks, 7 optional tools, no diagnostics; config schema enforced', { timeout: 600_000 }, async (t) => {
+test('real OpenClaw loads the plugin: 7 typed hooks, 11 optional tools, no diagnostics; config schema enforced', { timeout: 600_000 }, async (t) => {
   const root = process.env.OPENCLAW_PACKAGE_ROOT;
   if (!root || !existsSync(join(root, 'openclaw.mjs'))) return t.skip('OPENCLAW_PACKAGE_ROOT not set');
   const tmp = await mkdtemp(join(tmpdir(), 'basht-hq-oc-'));
@@ -311,13 +312,14 @@ test('real OpenClaw loads the plugin: 7 typed hooks, 7 optional tools, no diagno
     // P2: before_agent_run and llm_output are conversation hooks: without the operator's explicit consent OpenClaw blocks them for a
     // non-bundled plugin (diagnostic below). The basht-hq config therefore needs plugins.entries.basht-hq.hooks.allowConversationAccess.
     const insp0 = JSON.parse(oc('plugins', 'inspect', 'basht-hq', '--runtime', '--json').stdout);
-    assert.deepEqual(insp0.diagnostics.map((d) => d.message.match(/typed hook "([a-z_]+)" blocked/)?.[1]).sort(), ['agent_end', 'before_agent_run', 'llm_output']);
+    assert.deepEqual([...new Set(insp0.diagnostics.map((d) => d.message.match(/typed hook "([a-z_]+)" blocked/)?.[1]))].sort(), ['agent_end', 'before_agent_run', 'llm_output']);   // one diagnostic per handler
     { const c0 = JSON.parse(readFileSync(env.OPENCLAW_CONFIG_PATH, 'utf8')); c0.plugins.entries['basht-hq'].hooks = { allowConversationAccess: true }; writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(c0)); }
     const insp = oc('plugins', 'inspect', 'basht-hq', '--runtime', '--json');
     assert.equal(insp.status, 0, insp.stderr);
     const r = JSON.parse(insp.stdout);
     assert.equal(r.plugin.status, 'loaded');
-    assert.deepEqual(r.typedHooks.map((h) => h.name).sort(), ['after_tool_call', 'agent_end', 'before_agent_run', 'before_tool_call', 'gateway_start', 'gateway_stop', 'llm_output']);
+    // P3: several handlers per hook (run ceiling, quota guard) are listed once per registration
+    assert.deepEqual([...new Set(r.typedHooks.map((h) => h.name))].sort(), ['after_tool_call', 'agent_end', 'before_agent_run', 'before_tool_call', 'gateway_start', 'gateway_stop', 'llm_output']);
     assert.deepEqual(r.tools.map((x) => [x.names[0], x.optional]).sort(), [...PLUGIN_TOOL_NAMES].map((x) => [x, true]).sort());
     assert.deepEqual(r.diagnostics, []);
     const cfgPath = env.OPENCLAW_CONFIG_PATH; const base = JSON.parse(readFileSync(cfgPath, 'utf8'));
@@ -325,6 +327,8 @@ test('real OpenClaw loads the plugin: 7 typed hooks, 7 optional tools, no diagno
       [{ observeAgents: ['main'], bindingCacheTtlMs: 5000, auditToControlPlane: true }, true], [{ bindingCacheTtlMs: 60000 }, false], [{ observeAgents: ['Main!'] }, false],
       [{ egress: { agents: { rawaj: { mode: 'open-with-dlp', until: '2026-12-31', reason: 'sprint' }, mimar: { mode: 'allowlist', list: 'research', domains: ['example.org'] } } } }, true],
       [{ nativeWebSearch: 'deny', runGuard: { newAgentSessions: 'hook-only', budget: { mode: 'enforce', main: 'observe', estOutputTokens: 4096 } }, usageMeter: { enabled: true, includeMain: false }, memoryGuard: { enabled: true, intervalMs: 60000, quarantineDir: '/tmp/q' } }, true],
+      [{ runCeiling: { mode: 'enforce', main: 'off', maxModelCalls: 30 }, quotaGuard: { enabled: true, newAgents: 'enforce', mainBackground: 'observe' } }, true],
+      [{ runCeiling: { main: 'always' } }, false], [{ quotaGuard: { mainBackground: 'yes' } }, false],
       [{ nativeWebSearch: 'sometimes' }, false], [{ runGuard: { newAgentSessions: 'all' } }, false], [{ memoryGuard: { bogus: 1 } }, false],
       [{ egress: { agents: { rawaj: { mode: 'wide-open' } } } }, false], [{ egress: { agents: { rawaj: { list: 'everything' } } } }, false], [{ egress: { agents: { rawaj: { mode: 'allowlist', bogus: 1 } } } }, false]]) {
       base.plugins.entries['basht-hq'].config = cfg; writeFileSync(cfgPath, JSON.stringify(base));

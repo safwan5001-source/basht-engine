@@ -188,6 +188,12 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     //   {agent_id, run_kind: interactive|task|background} -> {action: allow|throttle|defer|deny, class, pool, reason, pools}
     quotaSignal: (agent, body, o) => request('POST', '/quota/signal', defined({ agent_id: agent, ...body }), as(agent, o)),
     quotaRoute: (agent, { run_kind }, o) => request('POST', '/quota/route', { agent_id: agent, run_kind }, as(agent, o)),
+    // Phase 3 organisational operation (CP dispatch.py / org.py, HQ 0010): BASHT delegates and reads the board; the assignee
+    // updates / reports from its bound session (the CP derives tenant and task from it)
+    taskDelegate: (agent, body, o) => request('POST', '/tasks/delegate', defined(body), as(agent, o)),
+    orgStatus: (agent, o) => request('POST', '/org/status', {}, as(agent, o)),
+    taskTransition: (agent, { session_key, ...body }, o) => request('POST', '/tasks/transition', withSession(defined(body), session_key), as(agent, o)),
+    taskReport: (agent, { session_key, ...body }, o) => request('POST', '/tasks/report', withSession(defined(body), session_key), as(agent, o)),
     // persistent search meter (CP egress.py, HQ 0009; BROKER principal only): {agent_id, query_chars} -> {allowed, queries, max_queries, ...}
     searchConsume: (agent, { query_chars }, o) => request('POST', '/egress/search/consume', { agent_id: agent, query_chars }, as(agent, o)),
   };

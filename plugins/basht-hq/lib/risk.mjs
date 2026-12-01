@@ -41,6 +41,11 @@ export const RISK_TABLE = Object.freeze({
   hq__evidence_request: R('internal-write', { task: 'required', allow: ['miyar'] }),
   hq__oversight_alert: R('internal-write', { allow: ['miyar', 'haseen'] }),
   hq__egress_request: R('internal-write', { task: 'optional', deny: NEW_ONLY }),       // P2: asks the OWNER for a domain (CP pending decision)
+  // Phase 3 organisational operation (CP HQ 0010): BASHT delegates (the CP dispatcher wakes the agent after its gates) and reads the
+  // board; the assignee reports from its bound session
+  hq__task_report: R('internal-write', { task: 'required', deny: NEW_ONLY }),
+  hq__task_delegate: R('internal-write', { allow: ['main'] }),
+  hq__org_status: R('read', { allow: ['main'] }),
 
   // ---- broker tools (executed by this plugin, identity attested to the broker) ----
   broker__web_fetch: R('read', { egress: 'url' }), broker__web_fetch_allowlisted: R('read', { egress: 'url' }),
