@@ -183,3 +183,15 @@ test("m11: a socket that opens but never sends connect.challenge is dropped afte
   assert.equal(gw.sockets.length, 2);
   link.stop();
 });
+
+test("review I3: watch() reports up on every hello and down when an up link drops (the readiness gate re-verifies / closes)", async () => {
+  const seen = [];
+  const { gw, link } = await up({}, { random: () => 0 });
+  link.watch((w) => seen.push(w));
+  gw.last().close();
+  await until(() => !link.isUp());
+  await until(() => link.isUp(), 5000);
+  assert.deepEqual(seen, ["down", "up"]);
+  link.stop();
+  assert.deepEqual(seen, ["down", "up"], "stop() is not a drop");
+});

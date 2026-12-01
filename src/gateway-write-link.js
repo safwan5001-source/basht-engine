@@ -77,6 +77,12 @@ const str = (v, max = 200) => {
 const posInt = (v) => (Number.isSafeInteger(v) && v > 0 ? v : null);
 const decodedBytes = (b64) => Math.floor((b64.length * 3) / 4) - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
 const fail = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
+/** An own data property of a plain object, else undefined (never an inherited field, never a getter's value). */
+const ownField = (o, k) => {
+  if (o === null || typeof o !== "object") return undefined;
+  const d = Object.getOwnPropertyDescriptor(o, k);
+  return d && "value" in d ? d.value : undefined;
+};
 
 function validAttachment(a) {
   return isPlain(a) && ownData(a) && Object.keys(a).sort().join(",") === "content,fileName,mimeType,type" && a.type === "image"
@@ -94,8 +100,8 @@ export function validChatSendParams(p, config = WRITE_LINK_CONFIG) {
   if (typeof p.sessionKey !== "string" || !UNQUALIFIED_THREAD_KEY_RE.test(p.sessionKey)) return false;
   if (typeof p.idempotencyKey !== "string" || !CLIENT_MSG_ID_RE.test(p.idempotencyKey)) return false;
   if (typeof p.message !== "string" || p.message.length > MAX_SEND_CHARS) return false;
-  if ("attachments" in p && !(Array.isArray(p.attachments) && p.attachments.length >= 1 && p.attachments.length <= MAX_ATTACHMENTS && p.attachments.every(validAttachment))) return false;
-  if (!p.message.trim() && !p.attachments) return false;
+  if (Object.hasOwn(p, "attachments") && !(Array.isArray(p.attachments) && Object.getPrototypeOf(p.attachments) === Array.prototype && p.attachments.length >= 1 && p.attachments.length <= MAX_ATTACHMENTS && p.attachments.every(validAttachment))) return false;
+  if (!p.message.trim() && !Object.hasOwn(p, "attachments")) return false;
   return true;
 }
 
@@ -158,6 +164,8 @@ export function createGatewayWriteLink({ url, token, log, WebSocketImpl = global
   let limits = { ...DEFAULT_LIMITS };
   const inflight = new Map(); // id -> { resolve, reject, t } : ONLY frames that were written
   const listeners = new Set();
+  const watchers = new Set(); // review I3: "up" / "down" for the threads readiness gate
+  const tell = (what) => { for (const fn of watchers) { try { fn(what); } catch { /* ignore */ } } };
 
   const setState = (s, err) => {
     if (state === s) return;
@@ -176,7 +184,9 @@ export function createGatewayWriteLink({ url, token, log, WebSocketImpl = global
     ws = null;
     loseInflight();
     if (stopped) { setState("off"); return; }
+    const wasUp = state === "up";
     setState("down", reason ?? "closed");
+    if (wasUp) tell("down");
     clearTimer(retryTimer);
     const base = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)]; attempt += 1;
     retryTimer = setTimer(connect, Math.round(base * (0.8 + random() * 0.4)));
@@ -245,6 +255,7 @@ export function createGatewayWriteLink({ url, token, log, WebSocketImpl = global
           attempt = 0; lastError = null;
           setState("up");
           armWatchdog();
+          tell("up");
         }).catch((err) => { why = str(err?.code, 60) ?? "connect_refused"; try { sock.close(); } catch { /* ignore */ } });
         return;
       }
@@ -282,25 +293,35 @@ export function createGatewayWriteLink({ url, token, log, WebSocketImpl = global
     isUp: () => state === "up",
     status: () => ({ state, since, lastError: state === "up" ? null : lastError }),
     limits: () => ({ ...limits }),
+    /** review I3: fn("up" | "down") on each (re)connect and drop. Returns an unsubscribe. */
+    watch(fn) { if (typeof fn === "function") watchers.add(fn); return () => watchers.delete(fn); },
     /** Gateway events seen on this connection (every operator link receives every session's chat events, lab L3). */
     onEvent(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /**
      * One chat.send. `{sessionKey (unqualified), message, idempotencyKey (= clientMsgId), attachments?}`; the suppress flag comes from
      * the config, never from the caller. Resolves with the gateway's ack payload.
      */
-    chatSend({ sessionKey, message, idempotencyKey, attachments }) {
+    chatSend(args) {
+      // Condition 4: only the caller's OWN data fields are read (an inherited or accessor field is absent), and the frame is rebuilt
+      // from primitives after validation, so nothing the caller passes (extra keys, a suppress flag, toJSON, getters) reaches it.
+      const sessionKey = ownField(args, "sessionKey"), message = ownField(args, "message"), idempotencyKey = ownField(args, "idempotencyKey");
+      const attachments = ownField(args, "attachments");
       const params = { sessionKey, message, idempotencyKey,
         ...(config.suppressCommandInterpretation ? { suppressCommandInterpretation: true } : {}),
-        ...(attachments?.length ? { attachments } : {}) };
+        // absent or [] = no images; anything else is validated (and refused unless it is 1..8 valid images)
+        ...(attachments === undefined || (Array.isArray(attachments) && Object.getPrototypeOf(attachments) === Array.prototype && attachments.length === 0) ? {} : { attachments }) };
       if (!validChatSendParams(params, config)) return Promise.reject(fail("bad_params"));
-      const big = attachmentsTooLarge(params.attachments, limits);
+      const frame = { sessionKey, message, idempotencyKey,
+        ...(config.suppressCommandInterpretation ? { suppressCommandInterpretation: true } : {}),
+        ...(Object.hasOwn(params, "attachments") ? { attachments: params.attachments.map((a) => ({ type: a.type, mimeType: a.mimeType, fileName: a.fileName, content: a.content })) } : {}) };
+      const big = attachmentsTooLarge(Object.hasOwn(frame, "attachments") ? frame.attachments : undefined, limits);
       if (big) return Promise.reject(fail("too_large", { reason: big }));
-      return write("chat.send", params);
+      return write("chat.send", frame);
     },
-    chatAbort({ sessionKey, runId }) {
-      const params = { sessionKey, runId };
+    chatAbort(args) {
+      const params = { sessionKey: ownField(args, "sessionKey"), runId: ownField(args, "runId") };
       if (!validChatAbortParams(params)) return Promise.reject(fail("bad_params"));
-      return write("chat.abort", params);
+      return write("chat.abort", { sessionKey: params.sessionKey, runId: params.runId });
     },
     /** Any other method is refused locally (nothing is written). */
     request(method) { return Promise.reject(fail(WRITE_METHODS.has(method) ? "use_typed_method" : "not_allowed")); },

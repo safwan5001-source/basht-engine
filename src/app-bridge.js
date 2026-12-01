@@ -22,6 +22,7 @@
 //   GET  /history?…&before=|around=-> earlier rows (also across a reset) / a window around one message; rows carry id, media, kind
 //   POST /app/v1/new               -> «محادثة جديدة»: sessions.reset on the app session (nothing deleted; earlier rows stay readable)
 //   GET  /app/v1/search?q=         -> sessions.search over the readable conversations only
+//   POST /app/v1/search {q}        -> the same, with the query in the body (feature search.post.v1)
 //   GET  /app/v1/media?key&msg&ref -> one image/file of one message of a readable conversation (engine-owned files only)
 //   /app/v1/automations*, /usage, /memory/*, /capabilities -> src/app-control.js (B5–B7: read-mostly views, two cron switches)
 //   /app/v1/threads/*              -> src/app-bridge-threads.js (B4 independent conversations) ONLY while BASHT_THREADS=on; else 404
@@ -311,11 +312,20 @@ async function readCompletionStream(body, onText, onEngineRunId) {
  * @returns {import("express").Router | null} null when the bridge is not enabled
  */
 export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, log, fetchImpl = fetch, now = Date.now, gatewayCall: rawGatewayCall, link,
-  writeLink, stateDir, workspaceDir, transcribe, transcribeTimeoutMs = TRANSCRIBE_TIMEOUT_MS, signing, env = process.env, recentAcceptMs }) {
+  writeLink, stateDir, workspaceDir, transcribe, transcribeTimeoutMs = TRANSCRIBE_TIMEOUT_MS, signing, env = process.env, recentAcceptMs, threadsGate }) {
   const appToken = String(token ?? "").trim();
   if (appToken.length < MIN_TOKEN_LENGTH) return null;
   // B4: independent conversations. OFF unless BASHT_THREADS=on: then nothing below behaves differently from before batch 4.
   const threads = threadsEnabled(env);
+  // Owner review #3 (item 1): with the flag on, the thread capability ids and /threads/* exist ONLY while the readiness gate
+  // (src/threads-protection.js, which lists what a pass reads) has verified every protection. No gate = closed. Legacy routes never
+  // look at it; /events and /approvals follow the flag, not the gate (docs/BASHT_THREADS_RELEASE.md, "Readiness gate").
+  const safe = (fn, dflt) => { try { return fn() ?? dflt; } catch { return dflt; } };
+  const [NO_GATE, VERIFY_FAILED] = ["no_gate", "verify_failed"]; // the gate's reason codes (not voice-contract reasons)
+  const threadsOpen = () => threads && safe(() => threadsGate?.isOpen?.() === true, false);
+  const gateReason = () => safe(() => threadsGate?.reason?.(), threadsGate ? VERIFY_FAILED : NO_GATE);
+  const gateStatus = () => (threadsGate ? safe(() => threadsGate.status(), { state: "failed", verified: false, reason: VERIFY_FAILED, checks: [] })
+    : { state: "absent", verified: false, reason: NO_GATE, checks: [] });
   const gatewayCall = rawGatewayCall ? capConcurrency(rawGatewayCall, GATEWAY_CONCURRENCY, GATEWAY_QUEUE_MAX) : undefined;
   const router = express.Router();
   const resetState = { active: false }; // B1: shared by /new and /send (see app-bridge-convo.js)
@@ -440,7 +450,7 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
     res.json({
       ok: true, appSession: APP_SESSION_KEY, link: link ? link.status() : { state: "off" },
       // FEATURES is the shared voice contract with the app (src/fixtures/voice-contract.json); EXTRA_FEATURES are the non-voice ids after it
-      features: [...FEATURES, ...EXTRA_FEATURES, ...(threads ? THREAD_FEATURES : [])],
+      features: [...FEATURES, ...EXTRA_FEATURES, ...(threadsOpen() ? THREAD_FEATURES : [])],
       wrapper: { commit: wrapperCommit(env) }, // 12 hex characters of the build's commit, or null; nothing else from the environment
       attachments: attachmentLimits(), // the limits /send and /media enforce (bytes), from the real constants
       voice: { ...speakStatus(guard, { linkUp: link?.isUp?.() === true, toolPath: !!speechDir }), warnings: guard.warnings },
@@ -451,7 +461,9 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
       signing: { ...verifier.status(), ...(lastRejected ? { lastRejected } : {}) },
       ...(version ? { engine: { version } } : {}),
       // B4 (flag on only): the write link's state and the CLOSED list of definite send refusals (everything else is unknown)
-      ...(threads ? { writeLinkProfile: writeLink?.config?.profile ?? null,
+      // the readiness gate (flag on only): state, each check with ok + a reason code, when it was checked; no config values
+      ...(threads ? { threadsProtection: gateStatus() } : {}),
+      ...(threadsOpen() ? { writeLinkProfile: writeLink?.config?.profile ?? null,
         threads: { writeLink: writeLink ? writeLink.status().state : "off", definiteRefusals: [...DEFINITE_REFUSALS],
           resumeGuard: { configured: resumeGuardConfigured(configPath) } } } : {}),
     });
@@ -1013,6 +1025,10 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
     } });
 
   if (threads) {
+    // the readiness gate in front of EVERY /threads/* route: closed = the API's own "no independent conversations" answer (404
+    // threads_unavailable, a definite refusal: nothing reached the engine) with the gate's reason code
+    router.use("/threads", (_req, res, next) => (threadsOpen() ? next()
+      : res.status(404).json({ ok: false, error: "threads_unavailable", reason: gateReason() })));
     // POST /threads/legacy/reset (plan §3.4, review I5): the explicit reset of the legacy conversation once the API refuses legacy /new.
     // The same reset as /new (sessions.reset, nothing deleted, the ledger for earlier rows), plus the global one-run cap under the
     // send mutex: no reset while ANY app conversation runs, and no send starts while it is under way. Same settings queue as /new.

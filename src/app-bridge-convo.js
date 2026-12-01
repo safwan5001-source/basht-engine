@@ -122,9 +122,17 @@ export function registerConvoRoutes(router, ctx) {
   }
 
   let searches = [];
-  router.get("/search", async (req, res) => {
+  // GET /search?q= (unchanged) and POST /search {q} (engine follow-up b: the query stays out of URLs and access logs; feature
+  // "search.post.v1"): the SAME handler, validation, rate limit and answer; only where q is read from differs.
+  router.get("/search", (req, res) => search(req.query?.q, res));
+  router.post("/search", (req, res) => {
+    const b = req.body;
+    if (b === null || typeof b !== "object" || Array.isArray(b) || Object.keys(b).join(",") !== "q") return res.status(400).json({ ok: false, error: "bad_request" });
+    return search(b.q, res);
+  });
+  async function search(rawQ, res) {
     if (needsCall(res)) return;
-    const q = typeof req.query.q === "string" ? req.query.q.replace(/[\u0000-\u001f\u007f]/g, " ").trim() : "";
+    const q = typeof rawQ === "string" ? rawQ.replace(/[\u0000-\u001f\u007f]/g, " ").trim() : "";
     if (!q || q.length > MAX_QUERY) return res.status(400).json({ ok: false, error: "bad_request" });
     const t = ctx.now();
     searches = searches.filter((s) => t - s < 60_000);
@@ -144,7 +152,7 @@ export function registerConvoRoutes(router, ctx) {
       if (err?.refused) return res.status(400).json({ ok: false, error: "rejected" });
       ctx.fail(res, err, "search");
     }
-  });
+  }
   return { reset };
 }
 
