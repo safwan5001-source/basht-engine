@@ -101,7 +101,20 @@ function removeSheetsDir(dir) {
 export function publicMeta(meta, now = Date.now()) {
   const expired = meta.state === "staged" && Number.isFinite(meta.expiresAt) && now > meta.expiresAt;
   return { id: meta.id, kind: meta.kind, mime: meta.mime, size: meta.size, sha256: meta.sha256, state: expired ? "expired" : meta.state,
-    createdAt: meta.createdAt, expiresAt: meta.state === "staged" ? meta.expiresAt : null, derived: !!meta.derived };
+    createdAt: meta.createdAt, expiresAt: meta.state === "staged" ? meta.expiresAt : null, derived: !!meta.derived, sendBytes: sendBytesOf(meta) };
+}
+
+/**
+ * B7 alignment: the bytes this file puts into a chat.send frame (before base64), what the API's frame budget reads as `file.sendBytes`:
+ *   a file sent as its derived text (Office, OCR-read PDF): the UTF-8 byte length of that doc-<n>.md (after the 60,000-unit cut, its
+ *   TRUNCATED line included); a native file: its original size, or the byte length of its UTF-8 copy when it is `transcoded`;
+ *   a file that cannot be sent: 0. Persisted at commit; a record written before the field existed falls back to the same rule's
+ *   stored facts (derived size, else the original size for a native kind).
+ */
+export function sendBytesOf(meta) {
+  if (Number.isSafeInteger(meta?.sendBytes) && meta.sendBytes >= 0) return meta.sendBytes;
+  if (Number.isSafeInteger(meta?.derived?.size)) return meta.derived.size;
+  return Object.hasOwn(KINDS, meta?.kind) && KINDS[meta.kind].native && Number.isSafeInteger(meta.size) ? meta.size : 0;
 }
 
 /**
@@ -267,7 +280,7 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
    * Publish a finished upload as STAGED: `.part` -> `.ready` (atomic rename), the derivative (if any) copied in as `.ready.md`, then
    * the metadata. `derivativePath` is a file the extractor wrote (regular, not a symlink, <= MAX_DERIVED_BYTES); it is copied, never moved.
    */
-  function commitStaged({ id, kind, size, sha256: sha, extract, idem, derivativePath, csvPaths }) {
+  function commitStaged({ id, kind, size, sha256: sha, extract, idem, derivativePath, csvPaths, sendBytes }) {
     need();
     if (!Object.hasOwn(KINDS, kind) || !SHA_RE.test(String(sha))) throw fail("storage", { why: "bad_commit" });
     let derived = null; let sheets = null;
@@ -289,6 +302,9 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
       const meta = { v: 1, id, kind, ext: KINDS[kind].ext, mime: KINDS[kind].mime, size, sha256: sha, createdAt: t, expiresAt: t + STAGED_TTL_MS,
         state: "staged", ...(idem ? { idemSha: sha256(`idem\0${idem}`) } : {}), ...(derived ? { derived } : {}), ...(sheets ? { sheets } : {}),
         extract: extract ?? null };
+      // what this file adds to a chat.send frame (sendBytesOf): the derivative actually stored, else the caller's measure of the
+      // native bytes to be sent (UTF-8 copy when transcoded), else the original size; an Office file without a derivative: 0
+      meta.sendBytes = derived ? derived.size : KINDS[kind].native ? (Number.isSafeInteger(sendBytes) && sendBytes >= 0 ? sendBytes : size) : 0;
       writeAtomic(p.readyMeta(id), JSON.stringify(meta));
       const b = size + (derived?.size ?? 0) + (sheets?.bytes ?? 0);
       usage.count += 1; usage.bytes += b; usage.staged.count += 1; usage.staged.bytes += b;

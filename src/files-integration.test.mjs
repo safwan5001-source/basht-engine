@@ -249,7 +249,7 @@ test("API hop: POST /files?idem&ext + X-Basht-Content-SHA256 -> 201 {file:{id,ki
     const h = { "x-basht-content-sha256": sha(body) };
     const r = await b.upload(body, `?idem=${IDEM}&ext=markdown`, h);
     assert.equal(r.status, 201, JSON.stringify(r.json));
-    assert.deepEqual(Object.keys(r.json.file).sort(), ["expiresAt", "id", "kind", "mime", "sha256", "size", "state"]);
+    assert.deepEqual(Object.keys(r.json.file).sort(), ["expiresAt", "id", "kind", "mime", "sendBytes", "sha256", "size", "state"]);
     assert.deepEqual([r.json.file.kind, r.json.file.mime, r.json.file.size, r.json.file.sha256, r.json.file.state], ["md", "text/markdown", body.length, sha(body), "staged"]);
     assert.ok(Number.isSafeInteger(r.json.file.expiresAt) && r.json.file.expiresAt > Date.now());
     assert.equal(typeof r.json.extract, "object");

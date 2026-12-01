@@ -80,7 +80,13 @@ is present it must be 64 lowercase hex (400 `bad_request/bad_digest`) and equal 
 `bad_request/digest_mismatch`, nothing stored). A client that disconnects leaves nothing.
 Same `idem` + same sha256 → the same file (`repeated: true`, also after a restart); same `idem`, other bytes → 409 `conflict` (`idem_reused`).
 
-`201 {ok:true, file:{id, kind, mime, size, sha256, state:"staged", expiresAt}, extract}` (`expiresAt` in ms).
+`201 {ok:true, file:{id, kind, mime, size, sha256, state:"staged", expiresAt, sendBytes}, extract}` (`expiresAt` in ms; the idempotent
+repeat echoes the same `file`, `sendBytes` included).
+
+**`file.sendBytes`** (B7 alignment with the API's frame budget; persisted in the metadata, also in `GET /files/:id/meta`): the bytes this
+file puts into the chat.send frame (before base64) — for a native kind its original size, or the byte length of its UTF-8 copy when it is
+`transcoded`; for an Office file or an OCR-read PDF the UTF-8 byte length of the derived `doc-<n>.md` that will be sent (after the
+60,000-unit cut, its TRUNCATED line included); 0 for a file that cannot be sent.
 
 | error | status |
 |---|---|
@@ -93,7 +99,7 @@ Same `idem` + same sha256 → the same file (`repeated: true`, also after a rest
 | `engine_unavailable` (no PDF pre-check library; extractor crashed/timed out) | 503 |
 
 ### `GET /files/:id/meta`, `GET /files/:id?name=`, `DELETE /files/:id`
-Meta: `{file:{id, kind, mime, size, sha256, state: staged|expired|sent, createdAt, expiresAt, derived}, extract}`. Download: the original
+Meta: `{file:{id, kind, mime, size, sha256, state: staged|expired|sent, createdAt, expiresAt, derived, sendBytes}, extract}`. Download: the original
 (Office originals too — the engine's `/media` never serves `app-files`), `Content-Disposition: attachment; filename="<ascii>";
 filename*=UTF-8''<name>` (`?name=` basename, control/bidi removed, ≤ 120), `nosniff`, `CSP: default-src 'none'; sandbox`, `no-store`,
 `charset=utf-8` for text. The API never sends `?name=` (its own `Content-Disposition` is used); without it the engine names the download
@@ -112,11 +118,10 @@ pre-check that times out answers `corrupt`, a worker that dies or cannot load th
 mutex: each id must exist, be `staged` and not expired (or already sent **with this clientMsgId** — a resend); total ≤ 18 MiB. Expiry is
 checked once, there; from then until the send is answered the ids are held, and the sweeper never removes a held id (review fix 8).
 
-**Message total (the rule the API applies too, review fix 5):** the sum of the decoded image bytes, plus for each file of a NATIVE kind
-(pdf, txt, md, csv, json) its ORIGINAL stored size (also when its OCR text is what is sent, and before any UTF-8 transcoding), plus for each
-Office file (docx, xlsx, pptx, xls) the byte size of the derived text actually sent; must be ≤ 18,874,368. Above it: 413 `too_large`
-`files_too_large`, nothing written, files stay `staged`. (A transcoded text can be up to ~2× its original in UTF-8: the write link's frame
-check remains the final gate, 413 `frame_too_large`.)
+**Message total (the frame budget; the API applies the same rule to the same field):** what goes into the frame must be ≤ 18,874,368
+bytes: each file by its `sendBytes` (native files by what is sent — their size, or their UTF-8 copy when transcoded; Office files and
+OCR-read PDFs by their DERIVED text), plus the message's photos (decoded). Above it: 413 `too_large` `files_too_large`, nothing written,
+files stay `staged`. The write link's frame check (`maxPayload − 4096`) remains the final gate (413 `frame_too_large`).
 
 **Footer cap (review fix 3):** all footer lines together are ≤ 900 characters. When longer, every line's warning list is shortened with the
 same cap, from the full list down to none (`*_truncated` codes first, the rest counted as `+N`); the coverage word and the `basht-extract`
@@ -133,7 +138,8 @@ never the owner's file name; `footerLine()` in `src/app-bridge-files.js`):
 A PDF always gets its line (so a scan can be OCR-read and a long one continued); another native kind only when it has warnings (the PDF
 line without «(مع OCR)»). Without the extractor installed (`files.office.v1` absent) no line carries a command, and a native file gets a
 line only with warnings. The footer is part of the message (≤ 8,000 characters with the owner's words), never of the derived text, so the
-60,000-unit cut of a derivative never removes it (the cut adds `text_truncated` to its coverage). History removes these lines from the user row. `202 {…, files:[{id, n, name}]}`. The ids become `sent` on the ack **or** an unknown outcome;
+60,000-unit cut of a derivative never removes it (the cut adds `text_truncated` to its coverage). History removes these lines from the user row. `202 {…, files:[{id, n, name}]}`: `id` = the engine id the API passed, in attach order (= the order of `files`), `n` = its position from
+1, `name` = `doc-<n>.<ext>` (the API checks `[{id, n}]` exactly; absent = the engine did not take the files). The ids become `sent` on the ack **or** an unknown outcome;
 a definite refusal leaves them `staged`. Refusals (definite), in codes the API's final closed list counts as definite (B7 integration):
 400 `bad_request` with `reason: "bad_request"` and the precise `filesReason` (`bad_files`, `too_many_files`, `file_not_found`,
 `file_expired`, `file_not_staged`, `too_many_attachments`); 400 `bad_request/bad_message`; 413 `too_large` `files_too_large`/`file_too_large`;

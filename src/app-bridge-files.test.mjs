@@ -165,7 +165,7 @@ test("upload: 201 {file, extract}; staged 0600 in app-staging; meta; download wi
     assert.equal(r.status, 201);
     const f = r.json.file;
     assert.match(f.id, /^[0-9a-f]{32}$/);
-    assert.deepEqual({ ...f, id: "x", expiresAt: typeof f.expiresAt }, { id: "x", kind: "md", mime: "text/markdown", size: body.length, sha256: sha(body), state: "staged", expiresAt: "number" });
+    assert.deepEqual({ ...f, id: "x", expiresAt: typeof f.expiresAt }, { id: "x", kind: "md", mime: "text/markdown", size: body.length, sha256: sha(body), state: "staged", expiresAt: "number", sendBytes: body.length });
     assert.deepEqual(r.json.extract, { kind: "md", truncated: false, warnings: [], chars: body.toString().length, charsRead: body.toString().length });
     assert.deepEqual(fs.readdirSync(b.staging).sort(), [`${f.id}.ready`, `${f.id}.ready.json`]);
     for (const n of fs.readdirSync(b.staging)) assert.equal(fs.statSync(path.join(b.staging, n)).mode & 0o777, 0o600);
@@ -645,5 +645,52 @@ test("review (encodings): Windows-1256 and UTF-16 Arabic CSVs are accepted as tr
     assert.equal(Buffer.from(atts[0].content, "base64").toString("utf8"), "الاسم,المبلغ\n");
     assert.equal(Buffer.from(atts[1].content, "base64").toString("utf8"), ar);
     assert.ok(!b.writeLink.sends.at(-1).message.includes("transcoded"), "not a coverage loss: no footer for it");
+  } finally { await b.close(); }
+});
+
+// ---------------------------------------------------------------- B7 alignment with the API: sendBytes, the 202 echo -------------------
+
+test("alignment: file.sendBytes (201, meta, repeat) = what goes into the frame: original, UTF-8 copy when transcoded, derived text (after the cut)", async () => {
+  const x = fakeExtractor({ result: ({ outDir }) => { const d = path.join(outDir, "d.md"); fs.writeFileSync(d, "ب".repeat(70_000)); return { ok: true, derivativePath: d, meta: { warnings: [] } }; } });
+  const b = await bridge({ extractor: x });
+  try {
+    const plain = Buffer.from("plain text\n");
+    const r1 = await b.upload(plain, "?ext=txt");
+    assert.equal(r1.json.file.sendBytes, plain.length);
+    const cp1256 = Buffer.from([0xc7, 0xe1, 0xc7, 0xd3, 0xe3, 0x2c, 0xc7, 0xe1, 0xe3, 0xc8, 0xe1, 0xdb, 0x0a]);
+    const r2 = await b.upload(cp1256, `?ext=csv&idem=${IDEM}`);
+    assert.equal(r2.json.file.sendBytes, Buffer.byteLength("الاسم,المبلغ\n"), "the UTF-8 copy, not the original 13 bytes");
+    assert.equal((await b.upload(cp1256, `?ext=csv&idem=${IDEM}`)).json.file.sendBytes, r2.json.file.sendBytes, "the idempotent repeat echoes it");
+    const r3 = await b.upload(xlsx());
+    const derived = fs.readFileSync(path.join(b.staging, `${r3.json.file.id}.ready.md`));
+    assert.equal(r3.json.file.sendBytes, derived.length, "the stored (cut) derivative's UTF-8 bytes, TRUNCATED line included");
+    assert.ok(derived.toString("utf8").length <= 60_000 && derived.length > 100_000);
+    for (const r of [r1, r2, r3]) assert.equal((await b.call("GET", `/files/${r.json.file.id}/meta`)).json.file.sendBytes, r.json.file.sendBytes);
+    // persisted: a restarted service reads the same value from the metadata
+    const meta = JSON.parse(fs.readFileSync(path.join(b.staging, `${r2.json.file.id}.ready.json`), "utf8"));
+    assert.equal(meta.sendBytes, r2.json.file.sendBytes);
+    // the message total uses the same field: the sum of sendBytes is what the send counts, and the attachments really are that big
+    const s = await send(b, K1, { files: [r1.json.file.id, r2.json.file.id, r3.json.file.id] });
+    assert.equal(s.status, 202, JSON.stringify(s.json));
+    const atts = b.writeLink.sends.at(-1).attachments;
+    assert.deepEqual(atts.map((a) => Buffer.from(a.content, "base64").length), [r1, r2, r3].map((r) => r.json.file.sendBytes));
+    // the 202 echo is exactly what the API requires: [{id: engine id, n}] in attach order, n from 1
+    assert.deepEqual(s.json.files.map((f) => ({ id: f.id, n: f.n })), [r1, r2, r3].map((r, i) => ({ id: r.json.file.id, n: i + 1 })));
+    assert.deepEqual(s.json.files.map((f) => f.name), ["doc-1.txt", "doc-2.csv", "doc-3.md"]);
+  } finally { await b.close(); }
+});
+
+test("alignment: the message total counts sendBytes — transcoded texts whose UTF-8 copies exceed 18 MiB are refused although their originals fit", async () => {
+  const b = await bridge();
+  try {
+    // ~6 MB of Windows-1256 Arabic each (3 x 6,000,000 = 18,000,000 <= 18,874,368), but ~12 MB each in UTF-8
+    const one = Buffer.alloc(6_000_000, 0xc7);
+    for (let i = 0; i < one.length; i += 50) one[i] = 0x0a;
+    const ids = [];
+    for (let i = 0; i < 3; i++) { const r = await b.upload(one, "?ext=txt"); assert.equal(r.status, 201, JSON.stringify(r.json)); ids.push(r.json.file.id); }
+    const r = await send(b, K1, { files: ids });
+    assert.deepEqual([r.status, r.json.reason], [413, "files_too_large"]);
+    assert.equal(b.writeLink.sends.length, 0);
+    assert.equal((await send(b, K2, { files: ids.slice(0, 1) })).status, 202, "one alone fits");
   } finally { await b.close(); }
 });

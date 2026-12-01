@@ -46,7 +46,7 @@ test("upload -> staged -> sent: 0600 files, atomic names, metadata without paths
   for (const f of [`${fin.id}.ready`, `${fin.id}.ready.json`]) assert.equal(mode(path.join(s.stagingDir, f)), 0o600, f);
   assert.ok(!JSON.stringify(meta).includes("11111111-1111"), "the idempotency key itself is never stored");
   const pub = publicMeta(meta, 2_000);
-  assert.deepEqual(Object.keys(pub).sort(), ["createdAt", "derived", "expiresAt", "id", "kind", "mime", "sha256", "size", "state"]);
+  assert.deepEqual(Object.keys(pub).sort(), ["createdAt", "derived", "expiresAt", "id", "kind", "mime", "sendBytes", "sha256", "size", "state"]);
   assert.equal(publicMeta(meta, 1_000 + STAGED_TTL_MS + 1).state, "expired");
   assert.deepEqual(s.usage(), { count: 1, bytes: body.length, staged: { count: 1, bytes: body.length } });
   // sent: moved (rename) into app-files, the staged names are gone; the client message id is stored only as a hash
