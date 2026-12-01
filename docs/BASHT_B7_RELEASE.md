@@ -42,7 +42,7 @@ the engine's `files.v1`; the web needs the API's capability).
 ## 3. Release steps (engine)
 
 1. **Before:** CI green (`npm run lint`, `npm test`, `npm run test:packaging`, `bash scripts/test-entrypoint.sh`, the office Python tests
-   `OFFICE_PYTHON=… python -m unittest discover -s tools/office/tests`); a volume backup; free space on the volume ≥ 2 GB (the store
+   `OFFICE_PYTHON=… python -m unittest tools/office/tests/test_*.py`); a volume backup; free space on the volume ≥ 2 GB (the store
    keeps 512 MiB free, staged bytes ≤ 1 GiB).
 2. **Image build:** the office layer (apt `python3-venv tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng`, `/opt/basht-office` from
    `tools/office/requirements.txt` with hashes, pip removed) and the build-time extractor self-test as the runtime user must pass;

@@ -36,6 +36,15 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_EXTRACTOR_SCRIPT = path.resolve(HERE, "../tools/office/safe_extract.py");
 const TESSDATA_DIRS = ["/usr/share/tesseract-ocr/5/tessdata", "/usr/share/tesseract-ocr/4.00/tessdata", "/usr/share/tessdata"];
 
+/** The worker's confinement as the extractor reported it (never assumed): level "kernel" (seccomp + landlock), "seccomp", or
+ * "audit-hook-only" (the host refused the kernel layers); the booleans say exactly what was installed. */
+export function sanitizeSandbox(sb) {
+  if (!sb || typeof sb !== "object") return null;
+  const level = ["kernel", "seccomp", "audit-hook-only"].includes(sb.level) ? sb.level : "audit-hook-only";
+  return { level, seccomp: sb.seccomp === true, landlock: Number.isSafeInteger(sb.landlock) && sb.landlock > 0 ? sb.landlock : 0,
+    noNewPrivs: sb.noNewPrivs === true, dlopenClosed: sb.dlopenClosed === true, unprivileged: Number.isSafeInteger(sb.uid) && sb.uid > 0 };
+}
+
 function emptyMeta(kind) {
   return { kind: OFFICE_KINDS.includes(kind) ? kind : "unknown", truncated: false, warnings: [] };
 }
@@ -102,6 +111,7 @@ export function createOfficeExtractor(opts = {}) {
   const quarantineDir = () => opts.quarantineDir ?? path.join(stateDir(), "app-quarantine");
   const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : EXTRACT_TIMEOUT_MS;
   let running = false;
+  let lastSandbox = null;
 
   function officeAvailable() {
     try {
@@ -132,7 +142,12 @@ export function createOfficeExtractor(opts = {}) {
       child.on("error", () => { clearTimeout(t); resolve(fail); });
       child.on("close", () => {
         clearTimeout(t);
-        try { const r = JSON.parse(out); resolve({ python: r.python === true, imports: r.imports === true, ocr: r.ocr === true, langs: Array.isArray(r.langs) ? r.langs.filter((l) => l === "ara" || l === "eng") : [] }); } catch { resolve(fail); }
+        try {
+          const r = JSON.parse(out);
+          const sandbox = sanitizeSandbox(r.sandbox);
+          if (sandbox && r.imports === true) lastSandbox = sandbox;
+          resolve({ python: r.python === true, imports: r.imports === true, ocr: r.ocr === true, langs: Array.isArray(r.langs) ? r.langs.filter((l) => l === "ara" || l === "eng") : [], sandbox });
+        } catch { resolve(fail); }
       });
     });
   }
@@ -223,12 +238,16 @@ export function createOfficeExtractor(opts = {}) {
     }
     if (!within(outDir, r.derivativePath)) return { ok: false, error: "engine_unavailable", meta: emptyMeta(kind) };
     const files = (a) => (Array.isArray(a) ? a.filter((x) => within(outDir, x)) : []);
-    const res = { ok: true, derivativePath: r.derivativePath, meta, sha256, stats, outDir, csvPaths: files(r.csvPaths) };
+    const sandbox = sanitizeSandbox(r.sandbox);
+    if (sandbox) lastSandbox = sandbox;
+    const res = { ok: true, derivativePath: r.derivativePath, meta, sha256, stats, outDir, csvPaths: files(r.csvPaths), sandbox };
     if (within(outDir, r.profilePath)) res.profilePath = r.profilePath;
     return res;
   }
 
-  return { extractFile, officeAvailable, ocrAvailable, probeOffice, isBusy: () => running };
+  /** The confinement the last extraction (or probeOffice) reported; null until one ran. Not a guess: see sanitizeSandbox. */
+  const sandboxLevel = () => lastSandbox;
+  return { extractFile, officeAvailable, ocrAvailable, probeOffice, sandboxLevel, isBusy: () => running };
 }
 
 let defaultExtractor = null;
@@ -241,3 +260,5 @@ export function officeAvailable() { return dflt().officeAvailable(); }
 /** Cheap synchronous check for `/status` `files.ocr.v1`: office available + tesseract with Arabic and English data. */
 export function ocrAvailable() { return dflt().ocrAvailable(); }
 export function probeOffice() { return dflt().probeOffice(); }
+/** The worker confinement last reported by the default instance ({level, seccomp, landlock, noNewPrivs, dlopenClosed, unprivileged}) or null. */
+export function sandboxLevel() { return dflt().sandboxLevel(); }
