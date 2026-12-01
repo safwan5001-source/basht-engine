@@ -238,3 +238,25 @@ test("Codex P2: in threads, a config file configured inside the workspace is eng
   assert.equal(out.status, 0, out.stderr);
   assert.deepEqual(JSON.parse(out.stdout.trim()), [true, true, true, false]);
 });
+
+// D-B4-13: the codex app-server harness relays a NATIVE apply_patch as {command: <patch>} (lab ev/codex-*): judged as the same patch
+test("D-B4-13: a native codex apply_patch ({command}) into the engine state dir is refused in a thread; a workspace patch is not", () => {
+  const h = on();
+  const p = (path) => `*** Begin Patch\n*** Add File: ${path}\n+x\n*** End Patch`;
+  assert.ok(blocked(call(h, "apply_patch", { command: p("/data/.openclaw/agents/main/agent/x.txt") })), "state dir: refused");
+  assert.ok(blocked(call(h, "apply_patch", { command: "*** Begin Patch\n*** Stray: /data/.openclaw/x\n*** End Patch" })), "a header in disguise: refused");
+  assert.ok(blocked(call(h, "apply_patch", { command: 42 })), "unreadable: refused");
+  assert.equal(call(h, "apply_patch", { command: p("/data/workspace/notes.md") }), undefined, "the thread's own workspace: allowed");
+  assert.equal(call(h, "write", { path: "/data/workspace/a.md", content: "x", command: "/data/.openclaw/openclaw.json" }), undefined, "command is read as a patch only for apply_patch");
+});
+
+test("Claude CLI native tools under OpenClaw's normalized names (grep, glob, multi_edit, notebook_edit) cannot reach engine state from a thread", () => {
+  const h = on();
+  const cross = [["grep", { pattern: "x", path: "/data/.openclaw/agents" }], ["glob", { pattern: "*.jsonl", path: "/data/.openclaw" }],
+    ["multi_edit", { file_path: "/data/.openclaw/openclaw.json", edits: [] }], ["notebook_edit", { notebook_path: "/data/.openclaw/x.ipynb", new_source: "x" }],
+    ["mcp__openclaw__grep", { pattern: "x", path: "/data/.openclaw" }], ["grep", { pattern: "x", path: 5 }]];
+  for (const [t, p] of cross) assert.ok(blocked(call(h, t, p)), `${t} ${JSON.stringify(p)}`);
+  const ok = [["grep", { pattern: "x" }], ["grep", { pattern: "x", path: "/data/workspace" }], ["glob", { pattern: "**/*.md" }],
+    ["multi_edit", { file_path: "/data/workspace/notes.md", edits: [] }], ["notebook_edit", { notebook_path: "/data/workspace/a.ipynb", new_source: "x" }]];
+  for (const [t, p] of ok) assert.equal(call(h, t, p), undefined, `${t} ${JSON.stringify(p)}`);
+});

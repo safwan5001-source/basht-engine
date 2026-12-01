@@ -1,9 +1,11 @@
 // The threads readiness gate (owner review #3, item 1): every protection verified on the running gateway, or no threads.
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
 import { test } from "node:test";
-import { CHECK_IDS, GUARD_ID, PROTECTION_RPC, RETRY_CLOSED_MS, THREAD_TOOLS_ID, VERIFY_EVERY_MS, checkPlugin, checkToolsDeny, createThreadsProtection,
-  expectedProtection, jsonOf, verifyProtection } from "./threads-protection.js";
-import { ALLOWLIST_STAMP, GUARD_PRIORITY } from "./plugins/basht-resume-guard.mjs";
+import { CHECK_IDS, CODEX_PLUGIN_ID, CODEX_VERIFIED_VERSIONS, GUARD_ID, PROTECTION_RPC, RETRY_CLOSED_MS, THREAD_TOOLS_ID, VERIFY_EVERY_MS, checkCodex, checkPlugin, computerUseEnvName, gatewayEnvNames, isPluginNotFoundAnswer, markPluginNotFound,
+  checkToolsDeny, createThreadsProtection, expectedProtection, jsonOf, verifyProtection } from "./threads-protection.js";
+import { ALLOWLIST_STAMP, GUARD_PRIORITY, GUARD_RECORD_PRIORITY } from "./plugins/basht-resume-guard.mjs";
 
 const EXP = expectedProtection();
 const SECRET = "synthetic-config-token-must-never-show-0123456789";
@@ -13,12 +15,17 @@ function world() {
   const deny = ["gateway", "openclaw", "plugins"];
   return {
     env: { BASHT_THREADS: "on", BASHT_AGENT_ADMIN_TOOLS: "deny" },
-    config: { runtimeConfig: { tools: { deny: [...deny] }, gateway: { auth: { token: SECRET } } }, resolved: { tools: { deny: [...deny] } } },
-    live: { [GUARD_ID]: { ok: true, plugin: { id: GUARD_ID, installed: true, enabled: true } }, [THREAD_TOOLS_ID]: { ok: true, plugin: { id: THREAD_TOOLS_ID, installed: true, enabled: true } } },
+    // the production shape read on 2026-12-01: codex 2026.11.10 installed + enabled, its config without apps / Computer Use
+    config: { runtimeConfig: { tools: { deny: [...deny] }, gateway: { auth: { token: SECRET } },
+      plugins: { entries: { codex: { enabled: true, config: { sessionCatalog: { enabled: false }, codexDynamicToolsLoading: "searchable", codexDynamicToolsExclude: [] } } } } },
+    resolved: { tools: { deny: [...deny] } } },
+    live: { [GUARD_ID]: { ok: true, plugin: { id: GUARD_ID, installed: true, enabled: true } }, [THREAD_TOOLS_ID]: { ok: true, plugin: { id: THREAD_TOOLS_ID, installed: true, enabled: true } },
+      [CODEX_PLUGIN_ID]: { ok: true, plugin: { id: CODEX_PLUGIN_ID, name: "Codex", version: "2026.11.10", origin: "global", installed: true, enabled: true },
+        source: { kind: "npm", spec: "@openclaw/codex@2026.11.10", packageName: "@openclaw/codex" } } },
     runtime: {
       [GUARD_ID]: { plugin: { id: GUARD_ID, enabled: true, status: "loaded", activated: true, source: EXP.guardSource,
         description: `Fresh owner approval … (D-B4-9). allowlist=${EXP.stamp}` },
-      typedHooks: [{ name: "before_agent_run", priority: GUARD_PRIORITY }, { name: "before_tool_call", priority: GUARD_PRIORITY }],
+      typedHooks: [{ name: "before_agent_run", priority: GUARD_PRIORITY }, { name: "before_prompt_build", priority: GUARD_RECORD_PRIORITY }, { name: "before_tool_call", priority: GUARD_PRIORITY }],
       inspectionScope: "cli", gatewayRuntime: { state: "active" } },
       [THREAD_TOOLS_ID]: { plugin: { id: THREAD_TOOLS_ID, enabled: true, status: "loaded", activated: true, source: EXP.threadToolsSource, description: "Narrows…" },
         typedHooks: [{ name: "before_tool_call" }], inspectionScope: "cli", gatewayRuntime: { state: "active" } },
@@ -32,11 +39,15 @@ function world() {
 function deps(w) {
   return {
     env: w.env,
+    ...(w.dotenvFiles ? { dotenvFiles: w.dotenvFiles } : {}),
     gatewayCall: async (method, params) => {
       w.calls.push(method);
       assert.ok(PROTECTION_RPC.includes(method), `only ${PROTECTION_RPC}`);
       if (method === "config.get") { if (w.throws.has("config.get")) throw new Error("gateway down"); return structuredClone(w.config); }
       if (w.throws.has(`inspect:${params.pluginId}`)) throw new Error("no answer");
+      // the wrapper's gateway call rejects a refusal; the gateway's "Plugin \"x\" not found." refusal is marked notFound (server.js)
+      if (w.throws.has(`refused:${params.pluginId}`)) throw Object.assign(new Error("gateway call plugins.inspect failed (gateway_request_error)"), { refused: true, notFound: false });
+      if (params.pluginId === CODEX_PLUGIN_ID && !w.live[CODEX_PLUGIN_ID]) throw Object.assign(new Error("gateway call plugins.inspect failed (gateway_request_error)"), { refused: true, notFound: true });
       return structuredClone(w.live[params.pluginId] ?? { ok: false, error: { type: "not_found" } });
     },
     runCli: async (args) => {
@@ -58,9 +69,9 @@ function deps(w) {
 const verdict = (checks) => Object.fromEntries(checks.map((c) => [c.id, c.ok ? "ok" : c.reason]));
 const ALL_OK = Object.fromEntries(CHECK_IDS.map((id) => [id, "ok"]));
 
-test("all protections verified: every check ok (and the checks are exactly the four, in order)", async () => {
+test("all protections verified: every check ok (and the checks are exactly the five, in order)", async () => {
   const checks = await verifyProtection(deps(world()));
-  assert.deepEqual(checks.map((c) => c.id), ["admin_tools_mode", "tools_deny", "resume_guard", "thread_tools"]);
+  assert.deepEqual(checks.map((c) => c.id), ["admin_tools_mode", "tools_deny", "resume_guard", "thread_tools", "codex_harness"]);
   assert.deepEqual(verdict(checks), ALL_OK);
   assert.equal(EXP.stamp, ALLOWLIST_STAMP, "the wrapper's expected stamp is the committed allowlist's");
   assert.match(EXP.stamp, /^\d+#[0-9a-f]{12}$/);
@@ -75,8 +86,8 @@ const BREAKS = [
   ["tools_deny", "deny_missing_runtime", (w) => { delete w.config.runtimeConfig.tools.deny; }],
   ["tools_deny", "deny_missing_file", (w) => { w.config.resolved.tools.deny = ["gateway", "plugins"]; }],
   ["tools_deny", "config_file_unreadable", (w) => { delete w.config.resolved; }],
-  ["tools_deny", "config_unreadable", (w) => { delete w.config.runtimeConfig; }],
-  ["tools_deny", "config_read_failed", (w) => { w.throws.add("config.get"); }],
+  ["tools_deny", "config_unreadable", (w) => { delete w.config.runtimeConfig; }, { codex_harness: "codex_config_unreadable" }],
+  ["tools_deny", "config_read_failed", (w) => { w.throws.add("config.get"); }, { codex_harness: "config_read_failed" }],
   // review M1: the config FILE read by the CLI (config.get's file view may be cached)
   ["tools_deny", "deny_missing_file", (w) => { w.fileDeny = ["gateway", "openclaw"]; }],
   ["tools_deny", "deny_missing_file", (w) => { w.fileDeny = undefined; }],
@@ -94,7 +105,13 @@ const BREAKS = [
   ["resume_guard", "guard_source_mismatch", (w) => { w.runtime[GUARD_ID].plugin.source = EXP.threadToolsSource; }],
   ["resume_guard", "guard_hook_missing", (w) => { w.runtime[GUARD_ID].typedHooks = w.runtime[GUARD_ID].typedHooks.filter((h) => h.name !== "before_agent_run"); }],
   ["resume_guard", "guard_hook_missing", (w) => { w.runtime[GUARD_ID].typedHooks = [{ name: "before_agent_run", priority: GUARD_PRIORITY }]; }],
-  ["resume_guard", "guard_hook_priority", (w) => { w.runtime[GUARD_ID].typedHooks[1].priority = 0; }],
+  // D-B4-13: the codex harness only runs before_prompt_build; a guard without it would treat every codex run as unknown
+  ["resume_guard", "guard_hook_missing", (w) => { w.runtime[GUARD_ID].typedHooks = w.runtime[GUARD_ID].typedHooks.filter((h) => h.name !== "before_prompt_build"); }],
+  ["resume_guard", "guard_hook_priority", (w) => { w.runtime[GUARD_ID].typedHooks.find((h) => h.name === "before_prompt_build").priority = 0; }],
+  // PR #63 review M1: each hook's priority, the hook picked by NAME (before_prompt_build at the highest priority: review M4)
+  ["resume_guard", "guard_hook_priority", (w) => { w.runtime[GUARD_ID].typedHooks.find((h) => h.name === "before_tool_call").priority = 0; }],
+  ["resume_guard", "guard_hook_priority", (w) => { w.runtime[GUARD_ID].typedHooks.find((h) => h.name === "before_agent_run").priority = 0; }],
+  ["resume_guard", "guard_hook_priority", (w) => { w.runtime[GUARD_ID].typedHooks.find((h) => h.name === "before_prompt_build").priority = GUARD_PRIORITY; }],
   ["resume_guard", "guard_stamp_missing", (w) => { w.runtime[GUARD_ID].plugin.description = "Fresh owner approval (D-B4-9)."; }],
   ["resume_guard", "guard_stamp_mismatch", (w) => { w.runtime[GUARD_ID].plugin.description = "x allowlist=463#000000000000"; }],
   ["resume_guard", "guard_stamp_mismatch", (w) => { w.runtime[GUARD_ID].plugin.description = "x allowlist=unavailable:malformed"; }],
@@ -111,15 +128,46 @@ const BREAKS = [
   ["resume_guard", "guard_gateway_inactive", (w) => { w.runtime[GUARD_ID].gatewayRuntime = { state: "service-failed", error: "x" }; }],
   ["thread_tools", "thread_tools_gateway_inactive", (w) => { w.runtime[THREAD_TOOLS_ID].gatewayRuntime = { state: "disabled" }; }],
   ["thread_tools", "thread_tools_gateway_unavailable", (w) => { w.runtime[THREAD_TOOLS_ID].gatewayRuntime = "active"; }],
+  // PR #63 review I1: the codex harness (no tools.deny-proof native surface in a codex version nobody verified)
+  ["codex_harness", "codex_version_unverified", (w) => { w.live[CODEX_PLUGIN_ID].plugin.version = "2026.11.12"; }],
+  ["codex_harness", "codex_version_unverified", (w) => { delete w.live[CODEX_PLUGIN_ID].plugin.version; }],
+  ["codex_harness", "codex_version_unverified", (w) => { w.live[CODEX_PLUGIN_ID].plugin.version = " 2026.11.10"; }],
+  // `enabled` missing is not "disabled" (only an explicit false is): the version is still checked
+  ["codex_harness", "codex_version_unverified", (w) => { delete w.live[CODEX_PLUGIN_ID].plugin.enabled; w.live[CODEX_PLUGIN_ID].plugin.version = "2026.11.12"; }],
+  ["codex_harness", "codex_read_failed", (w) => { w.throws.add(`inspect:${CODEX_PLUGIN_ID}`); }],
+  ["codex_harness", "codex_read_failed", (w) => { w.throws.add(`refused:${CODEX_PLUGIN_ID}`); }],
+  ["codex_harness", "codex_live_unreadable", (w) => { w.live[CODEX_PLUGIN_ID] = { ok: true }; }],
+  ["codex_harness", "codex_live_unreadable", (w) => { w.live[CODEX_PLUGIN_ID] = { ok: false, error: { type: "x" } }; }],
+  ["codex_harness", "codex_apps_enabled", (w) => { w.config.runtimeConfig.plugins.entries.codex.config.codexPlugins = { enabled: true }; }],
+  ["codex_harness", "codex_computer_use_enabled", (w) => { w.config.runtimeConfig.plugins.entries.codex.config.computerUse = { enabled: true }; }],
+  // PR #63 review N3: the answer must be about the codex plugin from the @openclaw/codex package
+  ["codex_harness", "codex_identity_mismatch", (w) => { w.live[CODEX_PLUGIN_ID].plugin.id = "something-else"; }],
+  ["codex_harness", "codex_identity_mismatch", (w) => { delete w.live[CODEX_PLUGIN_ID].plugin.id; }],
+  ["codex_harness", "codex_source_unverified", (w) => { w.live[CODEX_PLUGIN_ID].source.packageName = "@evil/codex"; }],
+  ["codex_harness", "codex_source_unverified", (w) => { delete w.live[CODEX_PLUGIN_ID].source; }],
+  ["codex_harness", "codex_source_unverified", (w) => { w.live[CODEX_PLUGIN_ID].source = { kind: "path" }; }],
+  // PR #63 review N2: Computer Use on as the codex resolver turns it on (implied by its other keys, or by the gateway's env)
+  ...["autoInstall", "marketplaceSource", "marketplacePath", "marketplaceName", "pluginName", "mcpServerName"].map((k) =>
+    ["codex_harness", "codex_computer_use_enabled", (w) => { w.config.runtimeConfig.plugins.entries.codex.config.computerUse = { [k]: k === "autoInstall" ? true : "x" }; }]),
+  ["codex_harness", "codex_computer_use_enabled", (w) => { w.config.runtimeConfig.plugins.entries.codex.config.computerUse = { enabled: "yes" }; }],
+  ["codex_harness", "codex_computer_use_enabled", (w) => { w.config.runtimeConfig.plugins.entries.codex.config.computerUse = true; }],
+  ["codex_harness", "codex_computer_use_enabled", (w) => { w.env.OPENCLAW_CODEX_COMPUTER_USE = "1"; }],
+  ["codex_harness", "codex_computer_use_enabled", (w) => { w.env.OPENCLAW_CODEX_COMPUTER_USE = "false"; }], // any value: fail closed
+  ...["autoInstall", "marketplaceSource", "marketplacePath", "marketplaceName", "pluginName", "mcpServerName"].map((k) =>
+    ["codex_harness", "codex_computer_use_enabled", (w) => { w.env[computerUseEnvName(k)] = "x"; }]),
+  ["codex_harness", "codex_computer_use_enabled", (w) => { w.config.runtimeConfig.env = { vars: { OPENCLAW_CODEX_COMPUTER_USE_PLUGIN_NAME: "x" } }; }],
+  ["codex_harness", "codex_computer_use_enabled", (w) => { w.config.runtimeConfig.env = { openclaw_codex_computer_use: "true" }; }],
+  ["codex_harness", "codex_computer_use_enabled", (w) => { w.dotenvFiles = [DOTENV("export OPENCLAW_CODEX_COMPUTER_USE_AUTO_INSTALL=1\n")]; }],
+  ["codex_harness", "codex_env_unreadable", (w) => { w.dotenvFiles = [os.tmpdir()]; }],
 ];
 // review I4: without the admin-tools deny nothing else is read (closed anyway): the other checks say "not_checked", no CLI ran
 const NOT_CHECKED = Object.fromEntries(CHECK_IDS.map((id) => [id, "not_checked"]));
-for (const [id, reason, mutate] of BREAKS) {
+for (const [id, reason, mutate, also = {}] of BREAKS) {
   test(`one failure alone: ${id} -> ${reason}; the gate stays closed, the other checks ok`, async () => {
     const w = world(); mutate(w);
     const checks = await verifyProtection(deps(w));
     if (id === "admin_tools_mode") { assert.deepEqual(verdict(checks), { ...NOT_CHECKED, [id]: reason }); assert.deepEqual(w.calls, [], "no read at all"); }
-    else assert.deepEqual(verdict(checks), { ...ALL_OK, [id]: reason });
+    else assert.deepEqual(verdict(checks), { ...ALL_OK, ...also, [id]: reason });
     const g = createThreadsProtection({ enabled: true, ...deps(w), setTimer: () => null, clearTimer: () => {} });
     await g.kick();
     assert.equal(g.isOpen(), false);
@@ -298,7 +346,7 @@ test("item 3 detection: a plugin file or the allowlist edited after the wrapper 
   // the server's gate (no `expected`) takes the hashes once at creation: expectedProtection is not re-read per pass
   const src = nfs.readFileSync(new URL("./threads-protection.js", import.meta.url), "utf8");
   assert.match(src, /const exp = enabled \? \(expected \?\? expectedProtection\(\)\) : null;/);
-  assert.match(src, /verify\(\{ env, gatewayCall, runCli, expected: exp \}\)/);
+  assert.match(src, /verify\(\{ env, gatewayCall, runCli, expected: exp, dotenvFiles \}\)/);
   assert.match(EXP.sha.guard, /^[0-9a-f]{64}$/);
   nfs.rmSync(d, { recursive: true, force: true });
 });
@@ -383,7 +431,7 @@ test("I4: the documented rollback state (BASHT_AGENT_ADMIN_TOOLS=allow, threads 
   for (let i = 0; i < 4; i++) await T.fire(T.timers.at(-1));
   assert.deepEqual(w.calls, [], "nothing read at all");
   assert.equal(g.reason(), "admin_tools_mode:admin_tools_allow");
-  assert.deepEqual(g.status().checks.map((c) => c.reason), ["admin_tools_allow", "not_checked", "not_checked", "not_checked"]);
+  assert.deepEqual(g.status().checks.map((c) => c.reason), ["admin_tools_allow", "not_checked", "not_checked", "not_checked", "not_checked"]);
   assert.equal(T.timers.at(-1).ms, 300_000);
   g.stop();
 });
@@ -488,4 +536,84 @@ test("review r5 m3: a flapping link starts at most one nudge pass per NUDGE_MIN_
   assert.ok(n.ms >= NUDGE_MIN_GAP_MS - NUDGE_COALESCE_MS - 200 && n.ms <= NUDGE_MIN_GAP_MS, `the next nudge pass waits out the gap (${n.ms})`);
   t += n.ms; await T.fire(n); assert.equal(passes, 3);
   g.stop();
+});
+
+// PR #63 review I1: no codex runs (not installed, disabled) = nothing to verify; the allowlist is exact and closed
+test("codex_harness: codex not installed (the gateway's own not-found answer) or disabled passes; only verified versions open the gate", async () => {
+  for (const mutate of [(w) => { delete w.live[CODEX_PLUGIN_ID]; }, (w) => { w.live[CODEX_PLUGIN_ID].plugin.enabled = false; },
+    (w) => { w.live[CODEX_PLUGIN_ID].plugin.installed = false; w.live[CODEX_PLUGIN_ID].plugin.version = "9.9.9"; },
+    (w) => { w.live[CODEX_PLUGIN_ID].plugin.enabled = false; w.config.runtimeConfig.plugins.entries.codex.config.codexPlugins = { enabled: true }; }]) {
+    const w = world(); mutate(w);
+    assert.deepEqual(verdict(await verifyProtection(deps(w))), ALL_OK);
+  }
+  assert.deepEqual(CODEX_VERIFIED_VERSIONS, ["2026.11.10"], "re-verify in the codex lab before adding a version");
+  assert.ok(Object.isFrozen(CODEX_VERIFIED_VERSIONS));
+  const none = () => false;
+  const ok = { ok: true, plugin: { id: "codex", version: "2026.11.10", installed: true, enabled: true }, source: { packageName: "@openclaw/codex" } };
+  assert.equal(checkCodex(null, { refused: true }, {}, none).reason, "codex_read_failed", "a refusal that is not the not-found answer fails closed");
+  assert.equal(checkCodex(null, {}, {}, none).reason, "codex_read_failed");
+  assert.equal(checkCodex(ok, null, null, none).reason, "codex_config_unreadable");
+  assert.equal(checkCodex(ok, null, {}, none).ok, true, "no codex config block: defaults (apps and Computer Use off)");
+  assert.equal(checkCodex(ok, null, {}).reason, "codex_env_unreadable", "no environment test given: fail closed");
+  assert.equal(checkCodex(ok, null, {}, null).reason, "codex_env_unreadable", "an unreadable dotenv (null): fail closed");
+});
+
+test("codex_harness: only the gateway's exact not-found answer counts as 'not installed' (as captured from 2026.11.10)", () => {
+  const nf = (message, code = "INVALID_REQUEST") => ({ ok: false, error: { type: "gateway_request_error", code, message, retryable: false } });
+  assert.equal(isPluginNotFoundAnswer(nf('Plugin "codex" not found.')), true);
+  for (const j of [nf('Plugin "codex" not found'), nf("Plugin codex not found."), nf('Plugin "codex" not found.', "UNAVAILABLE"), nf("gateway timeout"),
+    { ok: true, plugin: {} }, { ok: false }, null, "x", nf('Plugin "" not found.')]) assert.equal(isPluginNotFoundAnswer(j), false, JSON.stringify(j));
+});
+
+// PR #63 review N2: Computer Use off only when explicitly false, or when nothing that implies it is set anywhere in the gateway's env
+const DOTENV = (text) => { const f = `${os.tmpdir()}/basht-gate-dotenv-${process.pid}-${Math.random().toString(16).slice(2)}`; fs.writeFileSync(f, text); return f; };
+test("codex_harness N2: an explicit computerUse.enabled=false wins over any implying key or env (as the codex resolver); nothing set = off", async () => {
+  for (const mutate of [(w) => { w.config.runtimeConfig.plugins.entries.codex.config.computerUse = { enabled: false, autoInstall: true, pluginName: "x" }; w.env.OPENCLAW_CODEX_COMPUTER_USE = "1"; },
+    (w) => { w.config.runtimeConfig.plugins.entries.codex.config.computerUse = {}; },
+    (w) => { w.config.runtimeConfig.plugins.entries.codex.config.computerUse = { healthCheckEnabled: true, toolCallTimeoutMs: 5 }; },
+    (w) => { w.env.OPENCLAW_CODEX_APP_SERVER_BIN = "/x"; w.env.OPENCLAW_CODEX_COMPUTER_USE_X = ""; w.dotenvFiles = [DOTENV("# OPENCLAW_CODEX_COMPUTER_USE=1\nOTHER=1\n"), "/nonexistent/.env"]; },
+    (w) => { w.config.runtimeConfig.plugins.entries.codex.config.codexPlugins = { enabled: false, plugins: { a: { enabled: true, marketplaceName: "m", pluginName: "p" } } }; }]) {
+    const w = world(); mutate(w);
+    assert.deepEqual(verdict(await verifyProtection(deps(w))), ALL_OK);
+  }
+  const has = gatewayEnvNames({ env: { a_b: "1", EMPTY: "" }, runtimeConfig: { env: { vars: { V1: "x" }, T1: "y", shellEnv: { enabled: true }, NUM: 5 } }, dotenvFiles: [DOTENV(" export D1 = 2\nD2=\n#D3=1\n")] });
+  assert.deepEqual(["A_B", "V1", "T1", "D1", "D2", "NUM", "EMPTY", "D3", "SHELLENV"].map(has), [true, true, true, true, true, true, false, false, false]);
+  assert.equal(gatewayEnvNames({ env: {}, dotenvFiles: ["/x"], readFile: () => { throw Object.assign(new Error("perm"), { code: "EACCES" }); } }), null);
+  assert.equal(computerUseEnvName("marketplaceSource"), "OPENCLAW_CODEX_COMPUTER_USE_MARKETPLACE_SOURCE");
+});
+// PR #63 review n7/n9: the wrapper's gateway call marks ONLY the gateway's not-found refusal (src/server.js appBridgeCliCall uses this)
+test("markPluginNotFound: the not-found refusal only; appBridgeCliCall's rejection path uses it (and nothing else sets notFound)", () => {
+  const nf = { ok: false, error: { type: "gateway_request_error", code: "INVALID_REQUEST", message: 'Plugin "codex" not found.', retryable: false } };
+  const e = new Error("x");
+  assert.equal(markPluginNotFound(e, nf), e);
+  assert.equal(e.notFound, true);
+  for (const j of [{ ok: false, error: { type: "gateway_request_error", code: "UNAVAILABLE", message: "gateway closed" } }, { ok: false }, null, { ok: true }]) assert.equal(markPluginNotFound(new Error("y"), j).notFound, false, JSON.stringify(j));
+  const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
+  const a = src.indexOf("function appBridgeCliCall("), b = src.indexOf("\n}\n", a);
+  const body = src.slice(a, b);
+  assert.ok(a > 0 && /e\.refused = [^\n]+\n\s*(?:\/\/[^\n]*\n\s*)*markPluginNotFound\(e, j\);\n\s*return reject\(e\);/.test(body), "the rejection marks the error with markPluginNotFound(e, j)");
+  assert.equal((src.match(/\.notFound\s*=/g) ?? []).length, 0, "server.js never sets notFound itself");
+});
+// PR #63 review N2: the wrapper hands the gate the dotenv files OpenClaw loads into the gateway's env (<state>/.env, the cwd .env)
+test("server.js: the readiness gate gets the gateway's dotenv files (state dir and cwd .env)", () => {
+  const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
+  const a = src.indexOf("const threadsGateCandidate = BASHT_THREADS_ON && appTokenOk ? createThreadsProtection({"), b = src.indexOf("}) : null;", a);
+  assert.ok(a > 0 && b > a);
+  assert.match(src.slice(a, b), /\n\s*dotenvFiles: \[path\.join\(STATE_DIR, "\.env"\), path\.join\(process\.cwd\(\), "\.env"\)\],/);
+});
+
+test("follow-up review: the gate's dotenv reading covers what dotenv 18 loads (colon form, bare CR); a comment is not an assignment", async () => {
+  const { gatewayEnvNames } = await import("./threads-protection.js");
+  const files = {
+    a: "OPENCLAW_CODEX_COMPUTER_USE: 1\n",
+    b: "A=1\rOPENCLAW_CODEX_COMPUTER_USE_AUTO_INSTALL=true\r",
+    c: "# OPENCLAW_CODEX_COMPUTER_USE_PLUGIN_NAME is mentioned here only\n",
+    d: "OTHER=1\nNOTHING_ELSE: x\n",
+  };
+  const has = (f) => gatewayEnvNames({ env: {}, runtimeConfig: {}, dotenvFiles: [f], readFile: (x) => files[x] });
+  assert.equal(has("a")("OPENCLAW_CODEX_COMPUTER_USE"), true, "the colon form");
+  assert.equal(has("b")("OPENCLAW_CODEX_COMPUTER_USE_AUTO_INSTALL"), true, "a bare CR ends the line");
+  assert.equal(has("c")("OPENCLAW_CODEX_COMPUTER_USE_PLUGIN_NAME"), false, "a comment line is not loaded (as dotenv)");
+  assert.equal(has("d")("OTHER"), true); assert.equal(has("d")("NOTHING_ELSE"), true);
+  assert.equal(has("d")("OPENCLAW_CODEX_COMPUTER_USE"), false);
 });

@@ -29,7 +29,7 @@ import { createGatewayWriteLink } from "./gateway-write-link.js";
 import { applyAgentAdminTools } from "./agent-admin-tools.js";
 import { validateSessionRpc } from "./session-rpc-guard.js";
 import { threadsEnabled } from "./thread-keys.js";
-import { PROTECTION_RPC, RETRY_CLOSED_MS, createThreadsProtection, verifyEveryFromEnv } from "./threads-protection.js";
+import { PROTECTION_RPC, RETRY_CLOSED_MS, createThreadsProtection, markPluginNotFound, verifyEveryFromEnv } from "./threads-protection.js";
 import { signingConfigFromEnv } from "./app-bridge-signing.js";
 import { registerBackupRoute } from "./backup.js";
 import { recoverRestoredGatewayLock } from "./gateway-lock-recovery.js";
@@ -709,6 +709,8 @@ function appBridgeCliCall(method, params) {
         const type = typeof j?.error?.type === "string" ? j.error.type : err?.code ?? "no_json";
         const e = new Error(`gateway call ${method} failed (${type})`);
         e.refused = !!j && j.ok === false; // the gateway answered and said no (a refusal), as opposed to not answering
+        // the gateway's own "no such plugin" answer to plugins.inspect (the readiness gate's codex check: no codex = no codex runs)
+        markPluginNotFound(e, j);
         return reject(e);
       }
       resolve(j);
@@ -765,6 +767,8 @@ const pendingLink = createGatewayLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${IN
 const appTokenOk = String(process.env.BASHT_APP_TOKEN ?? "").trim().length >= APP_MIN_TOKEN_LENGTH;
 const threadsGateCandidate = BASHT_THREADS_ON && appTokenOk ? createThreadsProtection({
   enabled: true, env: process.env, log,
+  // review N2: the dotenv files OpenClaw loads into the gateway's env at start (it runs with the wrapper's cwd)
+  dotenvFiles: [path.join(STATE_DIR, ".env"), path.join(process.cwd(), ".env")],
   everyMs: verifyEveryFromEnv(process.env), retryMs: Math.min(verifyEveryFromEnv(process.env), RETRY_CLOSED_MS),
   gatewayCall: (method, params) => (PROTECTION_RPC.includes(method) ? appBridgeCliCall(method, params) : Promise.reject(new Error(`gateway call ${method} is not allowed`))),
   // Bounded: a runtime inspection that hangs is killed after 60 s and counts as a failed read (the pass itself has a 120 s deadline).
