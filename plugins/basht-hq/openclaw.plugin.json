@@ -1,7 +1,7 @@
 {
   "id": "basht-hq",
   "name": "BASHT HQ governance",
-  "description": "before_tool_call governance (risk table, session binding, tasks, grants, kill switch, oversight holds, budget, egress/DLP), attested broker__* tools, after_tool_call audit export to the control plane; P2: broker__web_search + hq__egress_request, before_agent_run (hook-only sessions for new agents, budget precheck), llm_output usage meter, per-run ceiling for new agents, memory guard for new agents' workspaces; P3: quota guard, org tools (hq__task_delegate / hq__org_status for BASHT, hq__task_update / hq__task_report for assignees). Enforces by default; observe-only only when chosen explicitly.",
+  "description": "before_tool_call governance (risk table, session binding, tasks, grants, kill switch, oversight holds, budget, egress/DLP), attested broker__* tools, after_tool_call audit export to the control plane; P2: broker__web_search + hq__egress_request, before_agent_run (hook-only sessions for new agents, budget precheck), llm_output usage meter, per-run ceiling for new agents, memory guard for new agents' workspaces; P3: quota guard, org tools (hq__task_delegate / hq__org_status for BASHT, hq__task_update / hq__task_report for assignees). Enforces by default; observe-only only when chosen explicitly; P4: broker__visual_check (deterministic visual gate against the owner-approved brand registry) and broker__attachment_stage (sealed outbound attachments).",
   "categories": [
     "other"
   ],
@@ -13,6 +13,8 @@
       "broker__daftra_status",
       "broker__daftra_propose",
       "broker__web_search",
+      "broker__attachment_stage",
+      "broker__visual_check",
       "hq__egress_request",
       "hq__task_update",
       "hq__task_report",
@@ -37,6 +39,12 @@
       "optional": true
     },
     "broker__web_search": {
+      "optional": true
+    },
+    "broker__attachment_stage": {
+      "optional": true
+    },
+    "broker__visual_check": {
       "optional": true
     },
     "hq__egress_request": {
@@ -69,7 +77,7 @@
           "enforce"
         ],
         "default": "enforce",
-        "description": "enforce (default; a missing value is enforce) | observe = log decisions, never block \u2014 an explicit, temporary choice (see observeUntil)"
+        "description": "enforce (default; a missing value is enforce) | observe = log decisions, never block — an explicit, temporary choice (see observeUntil)"
       },
       "observeAgents": {
         "type": "array",

@@ -27,7 +27,7 @@ export const R1_ROUTES = Object.freeze([
 // They mirror the CP's P2 Track C router.py / business.py / usage.py / egress.py (uncommitted in the CP worktree at the time of writing).
 export const PROPOSED_ROUTES = Object.freeze(['POST /business/fingerprints/check', 'POST /business/fingerprints/reserve', 'POST /business/fingerprints/resolve',
   'POST /egress/grants/check', 'POST /egress/grants/request', 'POST /usage/model-events', 'POST /budget/precheck', 'POST /budget/release',
-  'POST /egress/search/consume']);
+  'POST /egress/search/consume', 'POST /visual-assets/gate']);
 const ALL_ROUTES = [...R1_ROUTES, ...PROPOSED_ROUTES];
 const OVERSIGHT_ROUTES = R1_ROUTES.filter((r) => / \/(oversight|audit)\//.test(r));
 const OWNER_ONLY = new Set(['POST /sessions/bind', 'POST /sessions/unbind', 'POST /effects/reconcile', 'POST /effects/sweep', 'POST /kill-switch', 'POST /budgets', 'POST /agents/readiness', 'POST /tenants',
@@ -36,7 +36,7 @@ const OWNER_ONLY = new Set(['POST /sessions/bind', 'POST /sessions/unbind', 'POS
 export const BROKER_ROUTES = Object.freeze(['POST /sessions/binding', 'POST /preflight', 'POST /effects/reserve', 'POST /effects/in_flight', 'POST /effects/confirm', 'POST /effects/unknown',
   'POST /effects/fail', 'POST /effects/retry', 'POST /effects/get', 'POST /approvals/consume', 'POST /usage', 'POST /broker/events',
   'POST /business/fingerprints/check', 'POST /business/fingerprints/reserve', 'POST /business/fingerprints/resolve', 'POST /egress/grants/check',
-  'POST /egress/search/consume']);
+  'POST /egress/search/consume', 'POST /visual-assets/gate']);
 
 const HOST_SESSION_KEY = /^[A-Za-z0-9:_.-]{1,200}$/;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_.:|-]{0,127}$/;
@@ -69,6 +69,7 @@ const MODELS = {
     tenant_id: opt(P.TENANT), task_id: opt(P.UUID), duration_ms: { num: true, min: 0, max: 86_400_000 }, at: opt(/^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$/) },
   'POST /egress/grants/check': { ...SK, agent_id: str(P.AGENT), domain: str(/^[^:/@?#*\\ ]{4,253}$/) },
   'POST /egress/search/consume': { agent_id: str(P.AGENT), query_chars: { num: true, min: 1, max: 2000 } },
+  'POST /visual-assets/gate': { ...SK, tenant_id: opt(P.TENANT) },
   'POST /egress/grants/request': { ...SK, agent_id: str(P.AGENT), domain: str(/^[^:/@?#*\\ ]{4,253}$/), include_subdomains: { bool: true }, reason: str(/^[\s\S]{1,300}$/), ttl_seconds: { num: true, min: 60, max: 604800 }, tenant_id: opt(P.TENANT), task_id: opt(P.UUID) },
   'POST /budget/precheck': { agent_id: str(P.AGENT), provider: str(/^[a-z][a-z0-9_.-]{1,31}$/), model: str(/^[A-Za-z0-9][A-Za-z0-9_.:\/@-]{0,99}$/), est_input_tokens: { num: true, min: 0 }, est_output_tokens: { num: true, min: 0 }, est_cache_read_tokens: { num: true, min: 0 }, est_cache_write_tokens: { num: true, min: 0 } },
   'POST /budget/release': { reservation_id: str(P.UUID) },
@@ -350,6 +351,10 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
       return g ? { agent_id: b.agent_id, domain: host, allowed: true, via: 'grant', grant_id: g.grant_id, valid_until: new Date(g.valid_until * 1000).toISOString(), task_id: g.task_id }
         : { agent_id: b.agent_id, domain: host, allowed: false, via: null, reason: 'no_category_or_live_grant' };
     },
+    'POST /visual-assets/gate': (p, b) => {                         // CP visual_assets.gate_set() (HQ 0011): approved rows of the bound tenant
+      const s = scope(p, b);
+      return { assets: (st.visualAssets ?? []).filter((a) => a.tenant_id === s.tenant && a.status === 'approved') };
+    },
     'POST /egress/search/consume': (p, b) => {                      // CP egress.py search_consume() (HQ 0009)
       if (!p.broker) throw new HQError(403, 'broker_only');
       if (p.agent !== b.agent_id) throw new HQError(403, 'search_of_another_agent');
@@ -461,6 +466,7 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
       budgetAllow: (agent) => st.budgetDeny.delete(agent),
       /** POST /egress/grants/request + /decide approve (owner) */
       setSearchLimits: (queries, chars) => { st.searchLimits = { queries, chars }; },
+      addVisualAsset: (a) => { (st.visualAssets ??= []).push(a); },
       searchUsage: (agent) => st.searchUsage?.get(agent) ?? null,
       grantEgress: ({ agent_id, domain, include_subdomains = true, tenant_id = null, task_id = null, ttl = 3600 }) => { const g = { grant_id: randomUUID(), agent_id, domain, include_subdomains, tenant_id, task_id: task_id?.toLowerCase() ?? null, valid_until: nowS() + ttl, active: true }; st.egressGrants.push(g); return g; },
       revokeEgress: (grant_id) => { for (const g of st.egressGrants) if (!grant_id || g.grant_id === grant_id) g.active = false; },

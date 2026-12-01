@@ -49,7 +49,11 @@ export const RISK_TABLE = Object.freeze({
 
   // ---- broker tools (executed by this plugin, identity attested to the broker) ----
   broker__web_fetch: R('read', { egress: 'url' }), broker__web_fetch_allowlisted: R('read', { egress: 'url' }),
-  broker__web_search: R('read', { egress: 'query', deny: NEW_ONLY }),                  // P2: DLP on the query here AND at the broker; never main
+  broker__web_search: R('read', { egress: 'query', deny: NEW_ONLY }),
+  // P4 V1 / V3: the deterministic visual gate and attachment staging run in the broker under its identity; never main (DEC-42 is
+  // a separate decision for main's delivery path). Staging writes only the broker's sealed store: no external effect, no grant.
+  broker__visual_check: R('read', { deny: NEW_ONLY }),
+  broker__attachment_stage: R('internal-write', { deny: NEW_ONLY }),                  // P2: DLP on the query here AND at the broker; never main
   'broker__daftra_read*': R('read'), 'broker__daftra_report*': R('read'), broker__daftra_invoice_pdf: R('read'), broker__daftra_status: R('read'),
   'broker__daftra_propose*': R('financial', { task: 'required', grant: true }),
   broker__github_branch_create: R('internal-write', { task: 'required', grant: true, deny: NEW_ONLY }),

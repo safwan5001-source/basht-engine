@@ -327,3 +327,57 @@ test('P2-R M7: the CP search meter is consumed before the provider (persistent d
     assert.equal(provider.calls.length, calls, 'the provider is never asked once the daily cap is reached');
   } finally { await c.stop(); }
 });
+
+// ---- P4 V1 / V3 through the real broker service: attested, bound, approved-registry driven, sealed output ------------------
+test('P4 V1: broker__visual_check gates an edit against the APPROVED registry asset and seals only a passing candidate', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, readFileSync } = await import('node:fs');
+  const { createHash } = await import('node:crypto');
+  const w = mkdtempSync(join(tmpdir(), 'hq-vis-'));
+  execFileSync('convert', ['-size', '120x60', 'xc:#0B1F3A', '-fill', '#C8A24B', '-draw', 'rectangle 0,0 23,11', join(w, 'o.png')]);
+  execFileSync('convert', [join(w, 'o.png'), '-fill', 'red', '-draw', 'rectangle 90,40 110,55', join(w, 'ok.png')]);
+  execFileSync('convert', [join(w, 'o.png'), '-fill', 'red', '-draw', 'rectangle 2,2 6,6', join(w, 'logo.png')]);
+  const o = readFileSync(join(w, 'o.png'));
+  const c = await start();
+  try {
+    c.mock.owner.addVisualAsset({ tenant_id: 'nebras', name: 'poster-base', version: 3, status: 'approved', sha256: createHash('sha256').update(o).digest('hex'),
+      protected_regions: [{ x: 0, y: 0, w: 0.2, h: 0.2, label: 'logo' }], rules: {} });
+    const body = (cand) => ({ asset_name: 'poster-base', original_b64: o.toString('base64'), candidate_b64: readFileSync(join(w, cand)).toString('base64'),
+      masks: [{ x: 0.7, y: 0.6, w: 0.3, h: 0.4 }] });
+    const ok = await c.as('rawaj', 'broker__visual_check', '/v1/hq/visual/check', body('ok.png'), { task: T3 });
+    assert.equal(ok.status, 200, ok.text); assert.equal(ok.json.result.pass, true); assert.equal(ok.json.result.asset.version, 3);
+    assert.match(ok.json.result.sealed.sha256, /^[0-9a-f]{64}$/);
+    const bad = await c.as('rawaj', 'broker__visual_check', '/v1/hq/visual/check', body('logo.png'), { task: T3 });
+    assert.equal(bad.json.result.pass, false); assert.equal(bad.json.result.sealed, null);
+    assert.ok(bad.json.result.checks.some((k) => k.id === 'protected_regions_untouched' && !k.ok));
+    // no approved asset of that name -> refused; a non-creative agent -> refused; main -> refused; wrong tool -> refused
+    const none = await c.as('rawaj', 'broker__visual_check', '/v1/hq/visual/check', { ...body('ok.png'), asset_name: 'unknown-asset' }, { task: T3 });
+    assert.equal(none.json.refused, 'NO_APPROVED_ASSET');
+    assert.equal((await c.as('mizan', 'broker__visual_check', '/v1/hq/visual/check', body('ok.png'))).json.refused, 'AGENT_NOT_ALLOWED');
+    assert.equal((await c.as('main', 'broker__visual_check', '/v1/hq/visual/check', body('ok.png'))).json.refused, 'AGENT_NOT_ALLOWED');
+    assert.equal((await c.as('rawaj', 'broker__web_fetch', '/v1/hq/visual/check', body('ok.png'), { task: T3 })).status, 401);
+    // an unbound session is refused before any decoding
+    assert.notEqual((await c.as('rawaj', 'broker__visual_check', '/v1/hq/visual/check', body('ok.png'), { task: T2, bind: false })).status, 200);
+  } finally { await c.stop(); }
+});
+
+test('P4 V3: broker__attachment_stage seals valid files and refuses corrupt / SVG / mismatched ones; the Daftra body cap is unchanged', async () => {
+  const c = await start();
+  try {
+    const st = (name, buf, agent = 'mizan', task = T1) => c.as(agent, 'broker__attachment_stage', '/v1/hq/attachments/stage', { name, content_b64: Buffer.from(buf).toString('base64') }, { task });
+    const ok = await st('prices.csv', 'item,price\nديزل,0.75\n');
+    assert.equal(ok.status, 200, ok.text); assert.equal(ok.json.result.mime, 'text/csv; charset=utf-8'); assert.match(ok.json.result.sha256, /^[0-9a-f]{64}$/);
+    assert.equal((await st('card.svg', '<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>')).json.refused, 'SVG_NOT_DELIVERABLE');
+    assert.equal((await st('report.pdf', '%PDF-1.7\nnot a pdf\n%%EOF\n')).json.refused, 'PDF_INVALID');
+    assert.equal((await st('x.zip', Buffer.concat([Buffer.from('PK\x03\x04'), Buffer.alloc(64)]))).json.refused.startsWith('ZIP_'), true);
+    assert.equal((await st('a.pdf', 'item,price\n')).json.refused, 'UNSUPPORTED_TYPE');
+    assert.equal((await st('notes.txt', 'x', 'main')).json.refused, 'AGENT_NOT_ALLOWED');
+    // a held agent cannot stage (effectful path checks holds live)
+    c.mock.owner.hold({ scope_kind: 'agent', agent_id: 'mizan', reason: 'audit' });
+    assert.equal((await st('more.csv', 'a,b\n')).status, 423);
+    c.mock.owner.lift();
+    // the large-body allowance exists ONLY on the HQ file routes: a Daftra route still refuses > 256 KiB
+    const big = await c.call('/v1/get', { path: '/x', pad: 'a'.repeat(300 * 1024) });
+    assert.equal(big.status, 413);
+  } finally { await c.stop(); }
+});

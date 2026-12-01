@@ -37,7 +37,9 @@ export const BROKER_ROUTES = Object.freeze(['/sessions/binding', '/preflight', '
   // P2 (CP Track C auth.py BROKER_ROUTES: hq_business_check / _legacy_reserve / _legacy_resolve, hq_egress_check)
   '/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve', '/egress/grants/check',
   // Phase 3 (P2-R M7, CP auth.py hq_search_consume): the persistent search meter
-  '/egress/search/consume']);
+  '/egress/search/consume',
+  // Phase 4 (V2, CP auth.py hq_visual_asset_gate): approved brand assets for the visual gate
+  '/visual-assets/gate']);
 // P2 routes the engine calls, as implemented by the CP's Track C (services/api/app/hq/router.py + business.py / usage.py / egress.py /
 // knowledge_import.py; uncommitted in the CP worktree at the time of writing — re-check against its coordination doc §8 when it lands).
 export const P2_ROUTES = Object.freeze(['/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve',
@@ -196,6 +198,8 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     taskReport: (agent, { session_key, ...body }, o) => request('POST', '/tasks/report', withSession(defined(body), session_key), as(agent, o)),
     // persistent search meter (CP egress.py, HQ 0009; BROKER principal only): {agent_id, query_chars} -> {allowed, queries, max_queries, ...}
     searchConsume: (agent, { query_chars }, o) => request('POST', '/egress/search/consume', { agent_id: agent, query_chars }, as(agent, o)),
+    // P4 V2 (HQ 0011, BROKER_ROUTES hq_visual_asset_gate): the APPROVED brand assets of the bound session's tenant, for the visual gate
+    visualAssetsGate: (agent, { session_key } = {}, o) => request('POST', '/visual-assets/gate', withSession({}, session_key), as(agent, o)),
   };
 }
 

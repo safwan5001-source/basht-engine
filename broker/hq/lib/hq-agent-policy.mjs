@@ -13,17 +13,24 @@ export const BROKER_OPS = Object.freeze({
   web_fetch: 'read', web_search: 'read',
   daftra_get: 'read', daftra_invoice_pdf: 'read', daftra_show: 'read', daftra_status: 'read',
   daftra_propose: 'financial', daftra_propose_duplicate: 'financial',
+  // P4 V1 / V3: the deterministic visual gate (read: it judges, it changes nothing outside the broker's sealed store) and attachment
+  // staging (internal-write: a sealed copy in the broker's store, never an external send)
+  visual_check: 'read', attachment_stage: 'internal-write',
 });
 export const EFFECTFUL_RISKS = new Set(['financial', 'external-effect', 'internal-write', 'cost']);
 
 const DAFTRA_READ = ['daftra_get', 'daftra_invoice_pdf', 'daftra_show', 'daftra_status'];
 export const DEFAULT_AGENT_POLICY = Object.freeze({
   main: [...DAFTRA_READ, 'daftra_propose', 'daftra_propose_duplicate'],
-  mizan: ['web_fetch', 'web_search', ...DAFTRA_READ, 'daftra_propose', 'daftra_propose_duplicate'],
+  mizan: ['web_fetch', 'web_search', ...DAFTRA_READ, 'daftra_propose', 'daftra_propose_duplicate', 'attachment_stage'],
   miyar: ['web_fetch', 'web_search', ...DAFTRA_READ],
-  haseen: ['web_fetch', 'web_search'], mimar: ['web_fetch', 'web_search'], rawaj: ['web_fetch', 'web_search'], ibdaa: ['web_fetch', 'web_search'],
+  haseen: ['web_fetch', 'web_search'], mimar: ['web_fetch', 'web_search', 'visual_check', 'attachment_stage'],
+  rawaj: ['web_fetch', 'web_search', 'visual_check', 'attachment_stage'], ibdaa: ['web_fetch', 'web_search', 'visual_check', 'attachment_stage'],
 });
+// (mizan stages its reports — PDF / CSV — too; main keeps its own delivery path until DEC-42 is decided for it)
 export const WEB_FETCH_TOOLS = Object.freeze(['broker__web_fetch', 'broker__web_fetch_allowlisted']);
+export const VISUAL_TOOLS = Object.freeze(['broker__visual_check']);
+export const STAGE_TOOLS = Object.freeze(['broker__attachment_stage']);
 
 // broker command -> (attested tool name, op)
 export const DAFTRA_CMD_TOOLS = Object.freeze({

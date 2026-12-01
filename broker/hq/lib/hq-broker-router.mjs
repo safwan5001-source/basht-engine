@@ -73,7 +73,9 @@ import { createDlp } from './hq-dlp.mjs';
 import { createEgressPolicy, DEFAULT_AGENT_ALLOWLISTS, EgressRefused, OPEN } from './hq-egress.mjs';
 import { ATTEST_HEADER, AttestationRefused, createAttestationVerifier, createAuditCorrelator, createReplayCache, MAX_SKEW_MS } from './hq-attestation.mjs';
 import { createPreflightCache, createBindingCache } from './hq-preflight.mjs';
-import { createAgentPolicy, DAFTRA_CMD_TOOLS, EFFECTFUL_RISKS, WEB_FETCH_TOOLS } from './hq-agent-policy.mjs';
+import { createAgentPolicy, DAFTRA_CMD_TOOLS, EFFECTFUL_RISKS, WEB_FETCH_TOOLS, VISUAL_TOOLS, STAGE_TOOLS } from './hq-agent-policy.mjs';
+import { gate as visualGate, seal, GateRefused } from './hq-visual-gate.mjs';
+import { stageBytes } from './hq-attachments.mjs';
 import { createControlPlaneClient, OVERSIGHT_AGENTS, BROKER_PRINCIPAL } from './hq-cp-client.mjs';
 import { createExecutionGuard, createProposalContextStore, ExecutionRefused } from './hq-execution.mjs';
 import { createSearchService, createRateLimiter, searchProviderFromEnv, SearchRefused, SEARCH_TOOLS } from './hq-search.mjs';
@@ -407,11 +409,60 @@ export function createHqRouter(options = {}) {
     return { kind: r?.kind ?? business.kind, fingerprint: r?.fingerprint ?? null, duplicate: r?.duplicate === true, override: override ?? null };
   }
 
-  const ROUTES = new Set(['/v1/hq/web_fetch', '/v1/hq/web_search']);
+  // ---- P4 V1 / V3: deterministic visual gate + attachment staging (sealed store under the broker's own state dir) -------------
+  const sealedDir = hqDir ? join(hqDir, 'sealed') : null; const stageTmp = hqDir ? join(hqDir, 'stage-tmp') : null;
+  const b64 = (v, what, cap) => {
+    if (typeof v !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(v)) throw new HqRefused(400, 'BAD_CONTENT', `${what} must be base64`);
+    const buf = Buffer.from(v, 'base64'); if (buf.length === 0 || buf.length > cap) throw new HqRefused(413, 'TOO_LARGE', `${what} is empty or over ${cap} bytes`);
+    return buf;
+  };
+  async function visualCheck(claims, body) {
+    if (!policy.allows(claims.agent, 'visual_check')) { audit('hq_policy_refused', { agent: claims.agent, op: 'visual_check' }); throw new HqRefused(403, 'AGENT_NOT_ALLOWED', `${claims.agent} may not use the visual gate`); }
+    if (!sealedDir) throw new HqRefused(503, 'HQ_NOT_READY', 'the broker has no state directory for sealed outputs');
+    if (!cp) throw new HqRefused(503, 'CP_NOT_CONFIGURED', 'the visual gate needs the approved asset registry (control plane)');
+    const scope = await boundScope(claims);
+    await checkControls({ agentId: claims.agent, scope, effectful: false });
+    const name = String(body?.asset_name ?? '');
+    if (!/^[a-z0-9][a-z0-9_.-]{1,63}$/.test(name)) throw new HqRefused(400, 'BAD_ASSET_NAME', 'asset_name is required');
+    let assets;
+    try { assets = (await cp.visualAssetsGate(claims.agent, { session_key: claims.agent === 'main' ? undefined : scope.session }))?.assets ?? []; }
+    catch (e) { audit('hq_visual_registry_unavailable', { agent: claims.agent, code: e?.code ?? 'error' }); throw new HqRefused(503, 'CP_UNAVAILABLE', 'the approved asset registry could not be read (fail closed)'); }
+    const asset = assets.find((a) => a.name === name);
+    if (!asset) throw new HqRefused(404, 'NO_APPROVED_ASSET', `no approved version of ${name} in this company's brand registry`);
+    const cap = 25 * 1024 * 1024;
+    let report;
+    try { report = await visualGate({ original: b64(body.original_b64, 'original', cap), candidate: b64(body.candidate_b64, 'candidate', cap), masks: body.masks, asset,
+      minChangedPixels: Number.isInteger(body.min_changed_pixels) && body.min_changed_pixels > 0 ? body.min_changed_pixels : 1 }); }
+    catch (e) { if (e instanceof GateRefused) throw new HqRefused(422, e.code, e.message); throw e; }
+    let sealed = null;
+    if (report.pass) { const ext = { png: '.png', 'webp-lossless': '.webp', webp: '.webp', jpeg: '.jpg', gif: '.gif' }[report.format] ?? ''; sealed = seal(sealedDir, b64(body.candidate_b64, 'candidate', cap), ext); }
+    audit('hq_visual_gate', { agent: claims.agent, task: scope.task ?? null, asset: name, asset_version: asset.version, pass: report.pass,
+      failed: report.checks.filter((c) => !c.ok).map((c) => c.id), candidate: report.candidate_sha256 });
+    return { ...report, asset: { name, version: asset.version }, sealed: sealed ? { sha256: sealed.sha256, bytes: sealed.bytes } : null,
+      next: report.pass ? 'independent review by miyar, then the owner\'s approval before any external delivery' : 'fix the failed checks; nothing was sealed' };
+  }
+  async function attachmentStage(claims, body) {
+    if (!policy.allows(claims.agent, 'attachment_stage')) { audit('hq_policy_refused', { agent: claims.agent, op: 'attachment_stage' }); throw new HqRefused(403, 'AGENT_NOT_ALLOWED', `${claims.agent} may not stage attachments`); }
+    if (!sealedDir) throw new HqRefused(503, 'HQ_NOT_READY', 'the broker has no state directory for sealed attachments');
+    const scope = await boundScope(claims);
+    // live holds / kill switches / budget for the bound task, but no extra grant: staging the task's own deliverable into the broker's
+    // store is part of the task (the external SEND stays an effect with its own approval, DEC-42)
+    await checkControls({ agentId: claims.agent, scope, effectful: true });
+    let m;
+    try { m = await stageBytes({ buf: b64(body?.content_b64, 'content', 25 * 1024 * 1024), name: String(body?.name ?? ''), store: sealedDir, tmpDir: stageTmp }); }
+    catch (e) { if (e instanceof GateRefused) throw new HqRefused(422, e.code, e.message); throw e; }
+    audit('hq_attachment_staged', { agent: claims.agent, task: scope.task ?? null, sha256: m.sha256, kind: m.kind, bytes: m.bytes });
+    return m;
+  }
+
+  const ROUTES = new Set(['/v1/hq/web_fetch', '/v1/hq/web_search', '/v1/hq/visual/check', '/v1/hq/attachments/stage']);
+  const BIG_BODY = new Set(['/v1/hq/visual/check', '/v1/hq/attachments/stage']);
   return {
     enabled: cfg.enabled, ready, issues, warnings: [...cfg.warnings, ...egress.configWarnings], egress, cfg, preflight, bindings, contexts, role: cfg.role,
     start: () => {}, stop: () => {},
     ownsPath: (p) => cfg.enabled && ROUTES.has(p),
+    /** P4: the visual / attachment routes carry base64 files (two 25 MiB images at most); every other route keeps the service cap. */
+    maxBodyFor: (p) => (cfg.enabled && BIG_BODY.has(p) ? 70 * 1024 * 1024 : null),
     gate, checkProposal, search, grantFor,
     /** H4: after createProposal, the broker stores the HQ context of an attested proposal (never for legacy ones). */
     async recordProposal(id, context) { if (!context) return; if (!contexts) throw new HqRefused(503, 'HQ_NOT_READY', 'HQ proposal context store is not configured'); await contexts.write(id, context); },
@@ -427,6 +478,14 @@ export function createHqRouter(options = {}) {
     /** Returns { status, body } for an HQ route; the service writes the JSON reply. */
     async handle({ req, path, rawBody, body }) {
       try {
+        if (path === '/v1/hq/visual/check') {
+          const claims = await verifyIdentity(req, path, rawBody, VISUAL_TOOLS);
+          return { status: 200, body: { ok: true, result: await visualCheck(claims, body) } };
+        }
+        if (path === '/v1/hq/attachments/stage') {
+          const claims = await verifyIdentity(req, path, rawBody, STAGE_TOOLS);
+          return { status: 200, body: { ok: true, result: await attachmentStage(claims, body) } };
+        }
         if (path === '/v1/hq/web_search') {
           const claims = await verifyIdentity(req, path, rawBody, SEARCH_TOOLS);
           return { status: 200, body: { ok: true, result: await webSearch(claims, body) } };

@@ -401,7 +401,7 @@ export function createBrokerService(options = {}) {
     // (4) body
     let body; let rawText = '';
     try {
-      const raw = await readBody(req, MAX_API_BODY);
+      const raw = await readBody(req, (hqRoute && hq.maxBodyFor?.(url.pathname)) || MAX_API_BODY);   // P4: only the HQ file routes are larger
       rawText = raw.toString('utf8');
       body = JSON.parse(rawText);
     } catch (e) { return jsonReply(res, e.status ?? 400, { ok: false, error: e.status === 413 ? 'Request too large' : 'Invalid JSON', refused: 'BAD_REQUEST' }); }
