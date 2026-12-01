@@ -38,8 +38,9 @@ export const ORG_TOOLS = Object.freeze([
       summary: { type: 'string', maxLength: 8000 }, outcome: { type: 'string', enum: ['completed', 'partial', 'blocked', 'needs_owner'] },
       artifacts: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 300 } } } } },
   { name: 'hq__task_delegate', label: 'Delegate a task to a specialist', who: 'coordinator',
-    description: 'Delegate a task to one specialist (mizan, mimar, rawaj, ibdaa) in one company (tenant) with a written brief. The control plane wakes them after its checks (oversight holds, budget, quota); you review their report and close the task. Oversight agents (miyar, haseen) are never delegated to.',
+    description: 'Delegate a task to one specialist (mizan, mimar, rawaj, ibdaa) in one company (tenant) with a written brief. The control plane wakes them after its checks (oversight holds, budget, quota); you review their report and close the task. With kind "audit_request" you ASSIGN an audit / inspection to an oversight agent (miyar: quality / audit, haseen: security); its judgment is independent: only that agent (or the owner) moves or closes it, and you read its report. Ordinary work never goes to miyar / haseen.',
     parameters: { type: 'object', additionalProperties: false, required: ['tenant_id', 'assignee', 'title', 'brief'], properties: {
+      kind: { type: 'string', enum: ['work', 'audit_request'] },
       tenant_id: { type: 'string', pattern: '^[a-z][a-z0-9-]{1,47}$' }, assignee: { type: 'string', pattern: '^[a-z][a-z0-9_-]{1,31}$' },
       title: { type: 'string', maxLength: 300 }, brief: { type: 'string', maxLength: 4000 },
       parent_task_id: { type: 'string', pattern: UUID }, idempotency_key: { type: 'string', pattern: '^[A-Za-z0-9_.:-]{8,128}$' } } } },
@@ -62,10 +63,10 @@ export function makeOrgTool(def, toolContext, { cp, mainAgentId = 'main' } = {})
         let r;
         if (def.name === 'hq__task_update') r = await cp.taskTransition(agentId, { session_key: sessionKey, to_state: params.status, note: params.note });
         else if (def.name === 'hq__task_report') r = await cp.taskReport(agentId, { session_key: sessionKey, summary: String(params.summary ?? ''), outcome: params.outcome, artifacts: Array.isArray(params.artifacts) ? params.artifacts.map(String) : [] });
-        else if (def.name === 'hq__task_delegate') r = await cp.taskDelegate(agentId, { tenant_id: params.tenant_id, assignee: params.assignee, title: params.title, brief: params.brief, parent_task_id: params.parent_task_id,
+        else if (def.name === 'hq__task_delegate') r = await cp.taskDelegate(agentId, { tenant_id: params.tenant_id, assignee: params.assignee, title: params.title, brief: params.brief, parent_task_id: params.parent_task_id, kind: params.kind,
           // P3-R M6: the key covers the call AND its content, so a replay with a changed brief is a different request (the CP
           // also refuses a reused key with a different brief)
-          idempotency_key: params.idempotency_key ?? ('dlg-' + createHash('sha256').update([toolCallId, params.tenant_id, params.assignee, params.title, params.brief].join('\u0000')).digest('hex').slice(0, 40)) });
+          idempotency_key: params.idempotency_key ?? ('dlg-' + createHash('sha256').update([toolCallId, params.tenant_id, params.assignee, params.title, params.brief].join('\u0000')).digest('hex').slice(0, 40)) });   // (kind is part of the CP's own idempotency comparison)
         else r = await cp.orgStatus(agentId);
         return textResult({ ok: true, result: r });
       } catch (e) { return textResult({ ok: false, refused: 'CP_' + String(e?.code ?? 'error').toUpperCase(), error: 'the control plane refused (' + (e?.code ?? e?.status ?? 'error') + ')' }); }

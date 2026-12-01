@@ -35,3 +35,14 @@ test('org tools: the assignee updates / reports with the HOST session (never a m
   assert.equal(res(await tool('hq__task_update', { agentId: 'mizan' }, cp).execute('c4', { status: 'blocked' })).refused, 'AGENT_NOT_ALLOWED', 'no session -> refused');
   assert.equal(res(await tool('hq__task_update', ctx, null).execute('c5', { status: 'blocked' })).refused, 'NOT_CONFIGURED');
 });
+
+test('P4: hq__task_delegate forwards kind audit_request (BASHT assigns an audit to an overseer)', async () => {
+  const calls = [];
+  const cp = { taskDelegate: async (agent, body) => { calls.push([agent, body]); return { created: true }; } };
+  const r = await tool('hq__task_delegate', { agentId: 'main', sessionKey: 'agent:main:app:owner' }, cp)
+    .execute('call-a1', { tenant_id: 'alpha', assignee: 'miyar', kind: 'audit_request', title: 'Audit Q4', brief: 'sample 10' });
+  assert.equal(JSON.parse(r.content[0].text).ok, true);
+  assert.equal(calls[0][1].kind, 'audit_request'); assert.equal(calls[0][1].assignee, 'miyar');
+  const def = ORG_TOOLS.find((t) => t.name === 'hq__task_delegate');
+  assert.deepEqual(def.parameters.properties.kind.enum, ['work', 'audit_request']);
+});
