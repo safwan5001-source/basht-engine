@@ -47,7 +47,9 @@ def _hook(event, args):
             if i < len(args) and not _inside(args[i]):
                 raise PermissionError("blocked path outside sandbox: " + event)
     elif event == "ctypes.dlopen":
-        name = os.fsdecode(args[0]) if args and args[0] is not None else ""
+        if not args or args[0] is None:              # dlopen(NULL): the already loaded program (ctypes import on 3.11)
+            return
+        name = os.fsdecode(args[0])
         if "pdfium" not in os.path.basename(name):
             raise PermissionError("blocked dlopen")
 

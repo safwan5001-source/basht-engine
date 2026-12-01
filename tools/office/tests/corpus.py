@@ -28,6 +28,16 @@ INVOICE_LINES = ["فاتورة ضريبية رقم 2026-0457", "اسم العم�
 
 
 # ---------------------------------------------------------------- low-level writers (stdlib)
+def wb(path, data):
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
+def rb(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
 def ooxml(path, parts, ct_extra=b"", main=None):
     """Write a minimal OOXML package. parts: {name: bytes|str|callable(fh)}."""
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -386,18 +396,18 @@ def build(d):
     cfb(P("password.docx"), [("EncryptionInfo", b"\x04\x00\x04\x00\x40\x00\x00\x00" + b"<encryption/>"),
                              ("EncryptedPackage", os.urandom(6000))])
     add("password.docx", "docx", "encrypted")
-    b = open(base_xlsx, "rb").read()
-    open(P("corrupt.xlsx"), "wb").write(b[: len(b) // 2])
+    b = rb(base_xlsx)
+    wb(P("corrupt.xlsx"), b[: len(b) // 2])
     add("corrupt.xlsx", "xlsx", "corrupt")
-    open(P("pdf_named.xlsx"), "wb").write(open(base_pdf, "rb").read())
+    wb(P("pdf_named.xlsx"), rb(base_pdf))
     add("pdf_named.xlsx", "xlsx", "unsupported_type")
-    open(P("xlsx_named.docx"), "wb").write(open(base_xlsx, "rb").read())
+    wb(P("xlsx_named.docx"), rb(base_xlsx))
     add("xlsx_named.docx", "docx", "unsupported_type")
-    open(P("elf_named.docx"), "wb").write(b"\x7fELF\x02\x01\x01" + b"\x00" * 200)
+    wb(P("elf_named.docx"), b"\x7fELF\x02\x01\x01" + b"\x00" * 200)
     add("elf_named.docx", "docx", "unsupported_type")
-    open(P("polyglot_pdf_zip.xlsx"), "wb").write(open(base_pdf, "rb").read() + open(base_xlsx, "rb").read())
+    wb(P("polyglot_pdf_zip.xlsx"), rb(base_pdf) + rb(base_xlsx))
     add("polyglot_pdf_zip.xlsx", "xlsx", "unsupported_type")
-    open(P("polyglot_trailing.docx"), "wb").write(open(base_docx, "rb").read() + b"<html><script>alert(1)</script></html>")
+    wb(P("polyglot_trailing.docx"), rb(base_docx) + b"<html><script>alert(1)</script></html>")
     add("polyglot_trailing.docx", "docx", "unsafe")
     rewrite(base_xlsx, P("macro_disguised.xlsx"), add={"xl/vbaProject.bin": b"\xd0\xcf\x11\xe0fakevba"},
             replace={"[Content_Types].xml": lambda x: x.replace(b"spreadsheetml.sheet.main+xml", b"sheet.macroEnabled.main+xml")})
@@ -422,7 +432,7 @@ def build(d):
     pdfjs = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R/OpenAction 4 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
              b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\n4 0 obj<</S/JavaScript/JS(app.alert('x'))>>endobj\n"
              b"trailer<</Root 1 0 R>>\n%%EOF")
-    open(P("javascript.pdf"), "wb").write(pdfjs)
+    wb(P("javascript.pdf"), pdfjs)
     add("javascript.pdf", "pdf", "ok", ["JavaScript", "none of it is executed"])
     from pypdf import PdfReader, PdfWriter
     wr = PdfWriter(clone_from=PdfReader(base_pdf))
@@ -432,7 +442,7 @@ def build(d):
     cfb(P("legacy.xls"), [("Workbook", biff8([("ميزان", True, [["الحساب", "مدين"], ["الصندوق", 1250.5], ["البنك", 300]]),
                                                ("مخفي", False, [["سر"]])]))])
     add("legacy.xls", "xls", "ok", ["الصندوق", "1250.5"], ["hidden_content"])
-    open(P("empty.docx"), "wb").close()
+    wb(P("empty.docx"), b"")
     add("empty.docx", "docx", "empty")
     col = lambda i: (col(i // 26 - 1) if i >= 26 else "") + chr(65 + i % 26)  # noqa: E731
     small_xlsx(P("wide.xlsx"), SHEET_HEAD + '<dimension ref="A1:VB1"/><sheetData><row r="1">' + "".join(
@@ -452,7 +462,7 @@ def build(d):
     add("xls_vba.xls", "xls", "macro_rejected")
     cfb(P("xls_ole_object.xls"), [("Workbook", biff8([("S", True, [["x"]])]))], storages=["MBD0001A2B3"])
     add("xls_ole_object.xls", "xls", "macro_rejected")
-    open(P("garbage_ole.xls"), "wb").write(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + os.urandom(3000))
+    wb(P("garbage_ole.xls"), b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + os.urandom(3000))
     add("garbage_ole.xls", "xls", "corrupt")
     notes_pptx(P("notes_hidden.pptx"))
     add("notes_hidden.pptx", "pptx", "ok", ["ملاحظة المتحدث: ركّز على نمو الإيرادات 18٪", "hidden slide", "41,250"],
@@ -503,32 +513,32 @@ def build(d):
             z.writestr("word/document.xml", b"<x/>")
     add("duplicate.docx", "docx", "unsafe")
     # encrypted-entry flag on one entry
-    raw = bytearray(open(base_docx, "rb").read())
+    raw = bytearray(rb(base_docx))
     pos = raw.find(b"PK\x01\x02")
     struct.pack_into("<H", raw, pos + 8, struct.unpack_from("<H", raw, pos + 8)[0] | 1)
     lpos = raw.find(b"PK\x03\x04")
     struct.pack_into("<H", raw, lpos + 6, struct.unpack_from("<H", raw, lpos + 6)[0] | 1)
-    open(P("zip_encrypted_entry.docx"), "wb").write(bytes(raw))
+    wb(P("zip_encrypted_entry.docx"), bytes(raw))
     add("zip_encrypted_entry.docx", "docx", "encrypted")
     # lying sizes: central directory claims a small entry, data inflates larger (bad CRC/size)
-    raw = bytearray(open(base_docx, "rb").read())
+    raw = bytearray(rb(base_docx))
     pos = raw.find(b"PK\x01\x02")
     struct.pack_into("<I", raw, pos + 16, 0)        # crc 0
-    open(P("bad_crc.docx"), "wb").write(bytes(raw))
+    wb(P("bad_crc.docx"), bytes(raw))
     add("bad_crc.docx", "docx", "corrupt")
-    open(P("pdf_zip_polyglot.pdf"), "wb").write(open(base_pdf, "rb").read() + open(base_xlsx, "rb").read())
+    wb(P("pdf_zip_polyglot.pdf"), rb(base_pdf) + rb(base_xlsx))
     add("pdf_zip_polyglot.pdf", "pdf", "unsafe")
     blank_pdf(P("giant_page.pdf"), size=(14400, 14400))
     add("giant_page.pdf", "pdf", "ok", ["Page 1 of 1"], ["scanned_images_only"])
-    open(P("nul.txt"), "wb").write(b"abc\x00def")
+    wb(P("nul.txt"), b"abc\x00def")
     add("nul.txt", "txt", "unsupported_type")
-    open(P("latin1.csv"), "wb").write("name,amount\ncaf\xe9,12\n".encode("latin-1"))
+    wb(P("latin1.csv"), "name,amount\ncaf\xe9,12\n".encode("latin-1"))
     add("latin1.csv", "csv", "ok", ["amount"], ["not_utf8_text"])
-    open(P("big.txt"), "wb").write((("سطر عربي للاختبار %06d\n" % 0).encode() * 1) + b"x" * 200_000)
+    wb(P("big.txt"), (("سطر عربي للاختبار %06d\n" % 0).encode() * 1) + b"x" * 200_000)
     add("big.txt", "txt", "ok", ["TRUNCATED"], ["text_truncated"])
-    open(P("exact_limit.txt"), "wb").write(b"a" * 15_000_000)
+    wb(P("exact_limit.txt"), b"a" * 15_000_000)
     add("exact_limit.txt", "txt", "ok", ["TRUNCATED"], ["text_truncated"])
-    open(P("over_limit.txt"), "wb").write(b"a" * 15_000_001)
+    wb(P("over_limit.txt"), b"a" * 15_000_001)
     add("over_limit.txt", "txt", "too_large")
     os.symlink(base_pdf, P("symlink.pdf"))
     add("symlink.pdf", "pdf", "unsupported_type")
