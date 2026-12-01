@@ -230,3 +230,15 @@ test('office layer: OCR + a hash-locked venv, nothing resolved at runtime, no Li
   assert.ok(req.length >= 8);
   for (const l of req) assert.match(l.trim(), /^[a-z0-9-]+==[0-9][^ ]*( +--hash=sha256:[0-9a-f]{64})+$/, 'unpinned or unhashed: ' + l);
 });
+
+test('office documents skill v3: synced fail-soft and only while BASHT_FILES=on, before the exec line', () => {
+  const entry = read('entrypoint.sh');
+  const i = entry.indexOf('basht-office-documents');
+  assert.ok(i > 0 && i < entry.indexOf('exec gosu openclaw'));
+  assert.match(entry, /if \[ "\$\{BASHT_FILES:-\}" = "on" \]; then\n\s+\/app\/skill-sync\.sh \/app\/skills "\$\{OPENCLAW_WORKSPACE_DIR:-\/data\/workspace\}" openclaw:openclaw basht-office-documents \\\n\s+\|\| echo/);
+  assert.match(read('skill-sync.sh'), /basht-daftra\|basht-accounting\|basht-transport-sales\|basht-office-documents\) ;;/);
+  const skill = read('skills/basht-office-documents/SKILL.md');
+  assert.match(skill, /^name: basht-office-documents$/m);
+  assert.match(skill, /^description: "v3\./m, 'skill-sync recognises v3 by this description prefix (backup of older copies)');
+  assert.match(skill, /basht-extract <id>/);
+});

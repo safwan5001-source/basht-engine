@@ -406,10 +406,13 @@ def do_xlsx():
         if in_chunk and not out.full:
             out.add("\n## Sheet %d: %s%s" % (si + 1, md_cell(title), "  (⚠ %s sheet)" % state if state != "visible" else ""),
                     "x%d:%d" % (si, 1 if si > s0 else r0))
-        rows_f = wsf.iter_rows(values_only=True) if wsf is not None else None
+        # cells (not values) of the formula workbook: only data_type "f" is a formula; text that merely starts with
+        # "=" is text (it must not be mistaken for a formula, nor flagged as DDE)
+        rows_f = wsf.iter_rows() if wsf is not None else None
         ri = 0
         for ri, rv in enumerate(wsv.iter_rows(values_only=True), start=1):
-            rf = next(rows_f, ()) if rows_f is not None else ()
+            rf = tuple(c.value if getattr(c, "data_type", None) == "f" else None for c in next(rows_f, ())) \
+                if rows_f is not None else ()
             if not rv and not rf:
                 continue
             if ri % 2000 == 0 and time_left() < 0:

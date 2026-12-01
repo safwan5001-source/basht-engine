@@ -79,7 +79,8 @@ MACRO_CT = re.compile(rb"macroEnabled|vbaProject|vbaData|ms-office\.activeX|ms-e
 MACRO_PART = re.compile(r"(^|/)(vbaProject\.bin|vbaData\.xml|vbaProjectSignature[^/]*\.bin)$|(^|/)activeX/|"
                         r"(^|/)macrosheets/|(^|/)xl/dialogsheets/", re.I)
 EMBED_DIRS = ("xl/embeddings/", "word/embeddings/", "ppt/embeddings/")
-EMBED_OK_EXT = (".png", ".jpeg", ".jpg", ".gif", ".emf", ".wmf", ".tif", ".tiff", ".bmp", ".svg")
+EMBED_OK_EXT = (".png", ".jpeg", ".jpg", ".gif", ".emf", ".wmf", ".tif", ".tiff", ".bmp", ".svg",
+                ".xlsx", ".docx", ".pptx")   # OOXML packages (chart data workbooks): stored, NEVER opened or parsed
 EXTERNAL_REL = re.compile(rb'<Relationship\b[^>]*?TargetMode\s*=\s*"External"[^>]*>', re.I)
 REL_TYPE = re.compile(rb'Type\s*=\s*"[^"]*/([A-Za-z]+)"')
 DDE_XML = re.compile(rb"<f[ >][^<]{0,400}?(?:\w+\|'|\bDDE\w*\s*\()|<ddeLink\b|\bDDEAUTO\b|<w:instrText[^>]*>\s*DDE", re.I)
@@ -366,6 +367,9 @@ def preflight_zip(path, size, kind):
             warnings.add("dde_neutralised")
         if found.get("hidden"):
             warnings.add("hidden_content")
+        packages = sum(1 for k in seen if k.startswith(EMBED_DIRS) and k.endswith((".xlsx", ".docx", ".pptx")))
+        if packages:
+            notes.append("%d embedded workbooks/documents (e.g. chart data) are not opened" % packages)
         if any(k.startswith(("word/afchunk", "word/altchunk")) or "/afchunk" in k for k in seen):
             warnings.add("hidden_content")
             notes.append("alternative-format chunks (embedded HTML/RTF) present and NOT read")

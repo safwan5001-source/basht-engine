@@ -67,6 +67,28 @@ mkdir -p "$TMP/bin"; printf '#!/bin/bash\necho "$@" >> "%s/chown.log"\n' "$TMP" 
 PATH="$TMP/bin:$PATH" "$SYNC" "$S" "$TMP/ws8" openclaw:openclaw >/dev/null 2>&1
 check "owner applied with chown -R -h (never following symlinks)" 'grep -q -- "-R -h openclaw:openclaw" "$TMP/chown.log"'
 
+# ---------------- skill-sync: allowlist incl. basht-office-documents (B7) ----------------
+SA="$TMP/sall"; mkdir -p "$SA"
+for n in basht-daftra basht-accounting basht-transport-sales basht-office-documents; do
+  mkdir -p "$SA/$n/scripts"; printf -- '---\nname: %s\ndescription: "v3. test"\n---\n' "$n" > "$SA/$n/SKILL.md"; echo x > "$SA/$n/scripts/a.py"
+done
+WA="$TMP/wsall"
+for n in basht-daftra basht-accounting basht-transport-sales basht-office-documents; do "$SYNC" "$SA" "$WA" - "$n" >/dev/null 2>&1; done
+check "all four allowlisted skills install" '[ -f "$WA/skills/basht-daftra/SKILL.md" ] && [ -f "$WA/skills/basht-accounting/SKILL.md" ] && [ -f "$WA/skills/basht-transport-sales/SKILL.md" ] && [ -f "$WA/skills/basht-office-documents/scripts/a.py" ]'
+"$SYNC" "$SA" "$WA" - basht-evil >/dev/null 2>&1; check "a name outside the allowlist is refused" '[ $? -ne 0 ] && [ ! -e "$WA/skills/basht-evil" ]'
+check "no backup when there was no previous office skill" '[ ! -e "$WA/.skill-backups" ]'
+WO="$TMP/wsold"; mkdir -p "$WO/skills/basht-office-documents"; printf -- '---\nname: basht-office-documents\ndescription: old v2\n---\nOLD\n' > "$WO/skills/basht-office-documents/SKILL.md"; echo mine > "$WO/skills/basht-office-documents/notes.txt"
+"$SYNC" "$SA" "$WO" - basht-office-documents >/dev/null 2>&1
+check "older office skill kept once in .skill-backups and replaced by v3" 'grep -q OLD "$WO/.skill-backups/basht-office-documents.prev/SKILL.md" && [ -f "$WO/.skill-backups/basht-office-documents.prev/notes.txt" ] && grep -q "v3. test" "$WO/skills/basht-office-documents/SKILL.md" && [ ! -e "$WO/skills/basht-office-documents/notes.txt" ]'
+echo "v3 again" >> "$SA/basht-office-documents/SKILL.md"; "$SYNC" "$SA" "$WO" - basht-office-documents >/dev/null 2>&1
+check "a v3 upgrade never touches the backup" 'grep -q "v3 again" "$WO/skills/basht-office-documents/SKILL.md" && grep -q OLD "$WO/.skill-backups/basht-office-documents.prev/SKILL.md" && [ "$(ls -A "$WO/.skill-backups")" = basht-office-documents.prev ]'
+WL="$TMP/wslink"; mkdir -p "$WL/skills/basht-office-documents" "$TMP/bkvictim"; echo old > "$WL/skills/basht-office-documents/SKILL.md"; ln -s "$TMP/bkvictim" "$WL/.skill-backups"
+"$SYNC" "$SA" "$WL" - basht-office-documents >/dev/null 2>&1
+check "symlinked backup dir refused; old copy left in place" '[ $? -ne 0 ] && [ -z "$(ls -A "$TMP/bkvictim")" ] && grep -q old "$WL/skills/basht-office-documents/SKILL.md"'
+WS9="$TMP/wslinkin"; mkdir -p "$WS9/skills/basht-office-documents"; echo old > "$WS9/skills/basht-office-documents/SKILL.md"; ln -s /etc/passwd "$WS9/skills/basht-office-documents/p"
+"$SYNC" "$SA" "$WS9" - basht-office-documents >/dev/null 2>&1
+check "old copy containing a symlink: not backed up, not replaced" '[ $? -ne 0 ] && [ ! -e "$WS9/.skill-backups/basht-office-documents.prev" ] && [ -L "$WS9/skills/basht-office-documents/p" ]'
+
 # ---------------- broker-entrypoint ----------------
 cat > "$TMP/bin/id" <<'EOS'
 #!/bin/bash

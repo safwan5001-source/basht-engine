@@ -497,7 +497,11 @@ def build(d):
     with zipfile.ZipFile(inner, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("a.xml", b"0" * (20 << 20))
     rewrite(base_xlsx, P("nested_zip.xlsx"), add={"xl/embeddings/inner.xlsx": inner.getvalue()})
-    add("nested_zip.xlsx", "xlsx", "macro_rejected")
+    add("nested_zip.xlsx", "xlsx", "ok", ["embedded workbooks/documents", "not opened"])
+    # text that merely LOOKS like a formula/DDE is text: no warning, no "formula"
+    small_xlsx(P("formula_like_text.xlsx"), SHEET_HEAD + '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>=cmd|\' /C calc\'!A0'
+               '</t></is></c><c r="B1"><f>1+1</f><v>2</v></c></row></sheetData></worksheet>')
+    add("formula_like_text.xlsx", "xlsx", "ok", ["=cmd\\|' /C calc'!A0"])
     rewrite(base_docx, P("ole_embedded.docx"), add={"word/embeddings/oleObject1.bin": b"\xd0\xcf\x11\xe0" + b"\x00" * 64})
     add("ole_embedded.docx", "docx", "macro_rejected")
     rewrite(base_docx, P("activex.docx"), add={"word/activeX/activeX1.xml": b"<ax/>"})

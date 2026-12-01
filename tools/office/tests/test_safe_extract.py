@@ -201,6 +201,13 @@ class Contract(unittest.TestCase):
                 self.assertFalse(cell[:1] in ("=", "+", "@") or (cell[:1] == "-" and not re.match(r"-\d", cell)), line)
         self.assertIn("'=HYPERLINK", csv1)
 
+    def test_text_that_looks_like_a_formula_is_text(self):
+        r = result(self.case("formula_like_text.xlsx"))
+        self.assertNotIn("dde_neutralised", r["meta"]["warnings"])
+        self.assertIn("1 formulas", read(r["derivativePath"]), "only the real formula is counted")
+        csv1 = read(r["csvPaths"][0])
+        self.assertIn("'=cmd", csv1, "and it is still escaped in the CSV")
+
     def test_uncached_formulas_are_reported_not_invented(self):
         c = self.case("uncached.xlsx")
         r = run(c.path, "xlsx")
