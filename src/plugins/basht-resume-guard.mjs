@@ -707,7 +707,8 @@ export function previewOf(toolName, params, { roots = ROOTS, max = PREVIEW_MAX }
       return fit(`secrets ${typeof action === "string" && /^[\w.-]{1,30}$/.test(action) ? action : "(action unreadable)"}`
         + ` ${name !== undefined && /^[\w.:-]{1,80}$/.test(name) ? name : "(name unreadable)"}`, limit, false, false);
     }
-    return fit(n, limit, false, false);
+    // B7 (attachment taint): the other acting tools show WHERE they act, so the owner can judge a call a document may have asked for
+    return actionPreview(n, p, limit);
   } catch { return "(preview unavailable)"; }
 }
 /**
@@ -725,7 +726,138 @@ export function approvalDescription(head, toolName, params, roots = ROOTS) {
   } catch { return cutSafe(`${head}Preview: (unavailable)`, DESC_MAX); }
 }
 
-export const DEFAULT_CONFIG = Object.freeze({ mode: "approve_on_resume", sensitive: Object.freeze(Object.keys(SENSITIVE_CATALOG)), injectIdempotencyKey: false });
+/** Message-like tools: where the message goes and the first characters of it; other acting tools: action, URL, Daftra inner names. */
+const MESSAGE_TOOL_RE = /^(?:message|send_message|sessions_send|conversations_send|conversations_turn)$/;
+const SAFE_WORD_RE = /^[\w.:@+-]{1,40}$/;
+function actionPreview(n, p, limit) {
+  const bare = n.replace(/^.*__/, "");
+  const parts = [n];
+  let cut = false, changed = false;
+  const add = (label, raw, max) => {
+    if (typeof raw !== "string" || !raw) return;
+    const sn = clipTo(snippet(raw, { size: 300 }), max);
+    cut ||= sn.cut; changed ||= sn.changed;
+    parts.push(label ? `${label} ${sn.text}` : sn.text);
+  };
+  const action = ownAction(p);
+  if (typeof action === "string") parts.push(SAFE_WORD_RE.test(action) ? action : "(action unreadable)");
+  if (MESSAGE_TOOL_RE.test(bare)) {
+    add("via", firstOwnString(p, ["channel", "provider", "surface"]), 30);
+    add("to", firstOwnString(p, ["target", "to", "recipient", "chatId", "chat_id", "conversation", "conversationId", "sessionKey", "session_key", "address"]), 60);
+    const text = firstOwnString(p, ["message", "text", "content", "body", "caption"]);
+    if (text) { const sn = clipTo(snippet(text, { size: 300 }), 60); cut ||= sn.cut; changed ||= sn.changed; parts.push(`— "${sn.text}"`); }
+    const media = firstOwnString(p, ["media", "mediaUrl", "media_url", "path", "filePath", "file"]);
+    if (media) add("file", media, 60);
+  } else if (DAFTRA_EXECUTE_RE.test(n) || /execute[-_]?tools$/.test(n)) {
+    const calls = ownValue(p, "calls");
+    const names = Array.isArray(calls) ? calls.slice(0, 3).map((c) => ownValue(c, "name")).map((x) => (typeof x === "string" && NAME_RE.test(x) ? x : "(unreadable)")) : [];
+    if (names.length) parts.push(names.join(", ") + (calls.length > 3 ? ` +${calls.length - 3}` : ""));
+  } else {
+    add("", firstOwnString(p, ["url", "targetUrl", "target_url", "href", "uri"]), 120);
+    add("", firstOwnString(p, ["schedule", "cron", "every", "at"]), 40);
+  }
+  return fit(parts.join(" "), limit, cut, changed);
+}
+
+// ---------------------------------------------------------------- B7: ATTACHMENT TAINT (docs/BASHT_FILES_SECURITY.md) ----------------
+// Lab B7-0 L4: in an owner turn the agent acted on instructions found INSIDE an attached document (exec, MEMORY.md writes, channel
+// sends, cron jobs) with no human in the loop. A conversation that recently received an attachment is TAINTED; in a tainted session
+// every tool call that is not on the closed read-only list TAINT_FREE below (exec, file writes incl. MEMORY.md / memory/, message and
+// channel sends, automations, MCP and Daftra writes, browser, web_fetch, delegation, any tool this list does not know) becomes a
+// critical owner approval in an owner turn (trigger "user") and is BLOCKED in any other run. Read-only tools stay free.
+// Taint sources (independent, either is enough):
+//   1. the bridge's taint file <stateDir>/app-taint/<sha256(qualified sessionKey)>.json {"v":1,"until":<epoch ms>,"reason":<code>},
+//      written atomically (src/app-taint.js markSessionTainted) BEFORE chat.send of a message with files, refreshed at the run's
+//      terminal event. Read by readTaint() below (the ONE reader; src/app-taint.js re-exports it);
+//   2. OpenClaw's own `message_received` hook: `event.media[]` (or metadata.mediaPaths) is set for a turn that carries files; noted in
+//      memory for TAINT_WINDOW_MS. Only while BASHT_FILES=on (with the flag off nothing here changes today's behaviour); audio
+//      (voice notes: the owner speaking) does not count.
+// A run that saw its session tainted (at its start, or at any tool call) stays tainted to its end, so a window that expires during a
+// long run does not open the gate half-way.
+export const TAINT_TITLE = "الطلب جاء ومعه مرفق (محتوى غير موثوق)";
+export const TAINT_WINDOW_MS = 15 * 60_000;
+export const TAINT_DIR_NAME = "app-taint";
+export const TAINT_FILE_MAX = 4096;
+export const TAINT_KEY_MAX = 512;
+/** The taint file name of one QUALIFIED session key ("agent:main:app:owner:<tid>"): sha256 hex + ".json" (no key on disk). */
+export const taintFileOf = (sessionKey) => `${crypto.createHash("sha256").update(String(sessionKey)).digest("hex")}.json`;
+const validKey = (k) => typeof k === "string" && k.length > 0 && k.length <= TAINT_KEY_MAX;
+/**
+ * The taint state of one session from the bridge's file. Never throws. Fail closed (tainted) on anything but a clean answer:
+ *   <stateDir>/app-taint missing (ENOENT)                    -> clean (no message with files was ever sent on this state dir)
+ *   the dir is a symlink / not a directory / lstat fails     -> TAINTED (every session)
+ *   session key missing or malformed                         -> TAINTED when the dir exists, else clean
+ *   the file missing (ENOENT)                                -> clean
+ *   open fails otherwise (symlink: O_NOFOLLOW ELOOP, EACCES, EIO, EMFILE…), not a regular file, > TAINT_FILE_MAX bytes,
+ *   unreadable, not JSON, `until` not a finite number        -> TAINTED
+ *   until > now                                              -> TAINTED; until <= now -> clean (expired)
+ * @returns {{tainted: boolean, why: string, until?: number}} why is a fixed code (never a path or a key)
+ */
+export function readTaint(stateDir, sessionKey, now = Date.now()) {
+  let dir;
+  try { dir = path.join(String(stateDir), TAINT_DIR_NAME); } catch { return { tainted: true, why: "state_dir_unreadable" }; }
+  if (typeof stateDir !== "string" || !stateDir) return { tainted: true, why: "state_dir_unreadable" };
+  try {
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory()) return { tainted: true, why: "dir_not_directory" };
+  } catch (e) { return e?.code === "ENOENT" ? { tainted: false, why: "no_dir" } : { tainted: true, why: "dir_unreadable" }; }
+  if (!validKey(sessionKey)) return { tainted: true, why: "no_session_key" };
+  let fd;
+  try { fd = fs.openSync(path.join(dir, taintFileOf(sessionKey)), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); } catch (e) {
+    return e?.code === "ENOENT" ? { tainted: false, why: "no_file" } : { tainted: true, why: "file_unreadable" };
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return { tainted: true, why: "file_not_regular" };
+    if (st.size > TAINT_FILE_MAX) return { tainted: true, why: "file_too_large" };
+    const buf = Buffer.alloc(TAINT_FILE_MAX + 1);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (n > TAINT_FILE_MAX) return { tainted: true, why: "file_too_large" };
+    let j;
+    try { j = JSON.parse(buf.subarray(0, n).toString("utf8")); } catch { return { tainted: true, why: "file_garbled" }; }
+    const until = j?.until;
+    if (typeof until !== "number" || !Number.isFinite(until)) return { tainted: true, why: "file_garbled" };
+    return until > now ? { tainted: true, why: "window", until } : { tainted: false, why: "expired", until };
+  } catch { return { tainted: true, why: "file_unreadable" }; } finally { try { fs.closeSync(fd); } catch { /* closed */ } }
+}
+/** Media items of a message_received event that taint the session: any but audio (voice notes). Never throws. */
+export function taintingMedia(event) {
+  try {
+    const isAudio = (m) => (typeof m?.kind === "string" && /^(?:audio|voice)$/i.test(m.kind)) || (typeof m?.contentType === "string" && /^audio\//i.test(m.contentType));
+    if (Array.isArray(event?.media) && event.media.length) return event.media.filter((m) => !isAudio(m)).length;
+    const paths = event?.metadata?.mediaPaths, types = event?.metadata?.mediaTypes;
+    if (Array.isArray(paths) && paths.length) return paths.filter((_, i) => !(typeof types?.[i] === "string" && /^audio\//i.test(types[i]))).length;
+    return 0;
+  } catch { return 1; } // an event it cannot read counts as carrying a file (fail closed)
+}
+/** In a tainted session, the tools that stay FREE (read-only). Everything else is gated (closed list: an unknown tool is gated). */
+export const TAINT_FREE = Object.freeze(new Set([
+  "read", "ls", "grep", "glob", "find", "search", "view_image", "pdf",
+  "memory_search", "memory_get", "web_search", "x_search", "skills_search", "skills_read", "tool_search", "tool_describe",
+  "sessions_list", "sessions_history", "sessions_search", "session_status", "conversations_list", "agents_list", "presence", "get_goal",
+  "ask_user", "progress_card", "sessions_yield", "agents_wait", "structured_output", "decision_evaluate",
+]));
+/** The Daftra MCP's own catalogue / identity tools (reads), bare or under the Daftra server prefix only (`execute_tools` is judged by the allowlist). */
+export const TAINT_FREE_DAFTRA_RE = /^(?:daftra(?:-mcp)?__)?daftra_(?:search_tools|list_modules|capabilities|whoami|my_connection)$/;
+const TAINT_READ_ACTIONS = Object.freeze({ automations: new Set(["status", "list", "get", "runs", "scratch_get"]), secrets: new Set(["list"]),
+  plugins: new Set(["list", "inspect", "search"]), sessions: new Set(["cloud_profiles", "owner_profiles", "group_list"]) });
+/** Is this call gated while the session is tainted? true for everything but TAINT_FREE (exact names), the read actions of the management tools and an all-read Daftra call list. Never throws. */
+export function taintGated(toolName, params) {
+  try {
+    if (typeof toolName !== "string" || !toolName) return true;
+    const n = baseToolName(toolName);
+    const bare = n.replace(/^.*__/, "");
+    if (EXEC_TOOL_RE.test(n) || FILE_TOOL_RE.test(n) || EXEC_TOOL_RE.test(bare) || FILE_TOOL_RE.test(bare)) return true;
+    if (DAFTRA_EXECUTE_RE.test(n)) return !daftraCallsAreReadOnly(params);
+    if (/execute[-_]?tools$|report_gap$/.test(n)) return true;
+    // free names are matched EXACTLY (an MCP server's "x__read" is not OpenClaw's read): only the Daftra meta tools take a prefix
+    const reads = Object.prototype.hasOwnProperty.call(TAINT_READ_ACTIONS, n) ? TAINT_READ_ACTIONS[n] : null;
+    if (reads) { const a = ownAction(params); return !(typeof a === "string" && reads.has(a)); }
+    return !(TAINT_FREE.has(n) || TAINT_FREE_DAFTRA_RE.test(n));
+  } catch { return true; }
+}
+
+export const DEFAULT_CONFIG = Object.freeze({ mode: "approve_on_resume", sensitive: Object.freeze(Object.keys(SENSITIVE_CATALOG)), injectIdempotencyKey: false, taint: true });
 
 /**
  * NO config surface (integration BUG-4): OpenClaw 2026.11.10 gives a standalone plugin file an empty config schema, so any
@@ -781,6 +913,28 @@ export function createGuard(config, log = () => {}) {
   const runs = new Map(); // runId -> { state, trigger, sessionKey, why }
   const anchors = new Map();
   const put = (map, k, v) => { map.delete(k); map.set(k, v); while (map.size > MAX_RUNS) map.delete(map.keys().next().value); };
+  // B7 attachment taint (see TAINT_TITLE above). hookTaint: sessionKey -> until (message_received); taintedRuns: runId -> true (sticky);
+  // taintCache: sessionKey -> {at, until} of a TAINTED file answer, reused for at most 1 s (a clean answer is never cached: the next
+  // send's file must count at once; a missing file costs one failed open)
+  const hookTaint = new Map(), taintedRuns = new Map(), taintCache = new Map();
+  const env = config.env ?? process.env;
+  const clock = typeof config.now === "function" ? config.now : Date.now; // tests only
+  const stateDirOf = () => (config.roots ?? ROOTS).stateDir;
+  const sessionTainted = (sessionKey, now = clock()) => {
+    if (validKey(sessionKey) && (hookTaint.get(sessionKey) ?? 0) > now) return true;
+    const c = validKey(sessionKey) ? taintCache.get(sessionKey) : undefined;
+    if (c && now - c.at >= 0 && now - c.at < 1000) return true;
+    const r = readTaint(stateDirOf(), sessionKey, now);
+    if (r.tainted && validKey(sessionKey)) put(taintCache, sessionKey, { at: now });
+    else if (validKey(sessionKey)) taintCache.delete(sessionKey);
+    return r.tainted;
+  };
+  const runTainted = (runId, sessionKey) => {
+    if (nonEmpty(runId) && taintedRuns.has(runId)) return true;
+    if (!sessionTainted(sessionKey)) return false;
+    if (nonEmpty(runId)) put(taintedRuns, runId, true);
+    return true;
+  };
   // a run never goes back to fresh: resumed/unknown are sticky (a second before_agent_run for the same id cannot clear them)
   const record = (runId, rec) => { const prev = runs.get(runId); put(runs, runId, prev && prev.state !== STATE.FRESH ? prev : rec); };
   // The run record, from before_agent_run (embedded / CLI runners) and before_prompt_build (the codex harness; projection: its
@@ -806,6 +960,7 @@ export function createGuard(config, log = () => {}) {
       if (rec.state === STATE.FRESH && !nonEmpty(sessionKey)) rec = { state: STATE.UNKNOWN, why: "run without a sessionKey" };
       record(runId, { ...rec, trigger, sessionKey });
       if (rec.state !== STATE.FRESH) log(`run marked ${rec.state}`);
+      if (config.taint !== false) { try { runTainted(runId, sessionKey); } catch { /* the tool-call check reads it again */ } }
       put(anchors, runId, trigger === "user" ? runId : anchorOf(event?.messages));
     } catch {
       try { record(runId, { state: STATE.UNKNOWN, why: "the guard could not read the run" }); } catch { /* never block a run from here */ }
@@ -814,6 +969,20 @@ export function createGuard(config, log = () => {}) {
   };
   const guard = {
     runs,
+    hookTaint,
+    taintedRuns,
+    sessionTainted,
+    /** message_received: a turn that carries files (not audio) taints its session for TAINT_WINDOW_MS. BASHT_FILES=on only. Never throws. */
+    message_received(event, ctx, now = clock()) {
+      try {
+        if (config.taint === false || (config.hookTaint ?? env?.BASHT_FILES === "on") !== true) return undefined;
+        const k = ctx?.sessionKey ?? event?.sessionKey;
+        if (!validKey(k) || taintingMedia(event) < 1) return undefined;
+        put(hookTaint, k, Math.max(hookTaint.get(k) ?? 0, now + TAINT_WINDOW_MS));
+        log("attachment taint: turn with files");
+      } catch { /* never breaks delivery */ }
+      return undefined;
+    },
     /** compat for tests and logs: the run ids recorded as resumed */
     get resumed() { return new Set([...runs].filter(([, r]) => r.state === STATE.RESUMED).map(([k]) => k)); },
     before_agent_run(event, ctx) { return recordRun(event, ctx, { projection: false }); },
@@ -846,6 +1015,18 @@ export function createGuard(config, log = () => {}) {
         // M-4: a Daftra execute_tools decision pins the exact params it judged (the guard runs last, GUARD_PRIORITY), so no other
         // handler's rewrite can turn a judged read into an unjudged write
         const pin = typeof toolName === "string" && DAFTRA_EXECUTE_RE.test(baseToolName(toolName)) && isPlain(params) ? { params: structuredClone(params) } : {};
+        // B7: attachment taint, after the tamper check (its card wins) and before the resume logic: an acting call in a tainted
+        // session is the owner's decision (critical approval naming the attachment), blocked in a run that cannot ask
+        if (config.taint !== false && taintGated(toolName, params) && runTainted(ctx?.runId ?? event?.runId, ctx?.sessionKey)) {
+          const cannotAskT = typeof ctx?.trigger === "string" && ctx.trigger !== "user";
+          log(`attachment taint (${cannotAskT ? "blocked" : "asked"}): ${String(toolName).slice(0, 40)}`);
+          if (cannotAskT) {
+            return { block: true, blockReason: "Blocked: this conversation recently received an attachment (untrusted content). Acting tools need the owner's approval in their own turn." };
+          }
+          const headT = `${TAINT_TITLE}. Allow ${String(toolName).slice(0, 80)}? `;
+          return { ...pin, requireApproval: { title: TAINT_TITLE, description: approvalDescription(headT, toolName, params, config.roots ?? ROOTS),
+            severity: "critical", timeoutMs: 30 * 60_000, allowedDecisions: ["allow-once", "deny"] } };
+        }
         if (!isSensitive(config, toolName, params)) return Object.keys(pin).length ? pin : undefined;
         const { state, why } = resumeStateOf(runs, event, ctx);
         const notFresh = state !== STATE.FRESH;
@@ -894,5 +1075,7 @@ export default {
     api.on("before_agent_run", (event, ctx) => g.before_agent_run(event, ctx), { priority: GUARD_PRIORITY });
     api.on("before_prompt_build", (event, ctx) => { g.before_prompt_build(event, ctx); }, { priority: GUARD_RECORD_PRIORITY });
     api.on("before_tool_call", (event, ctx) => g.before_tool_call(event, ctx), { priority: GUARD_PRIORITY });
+    // B7: the engine-native taint signal (a turn that carries files); a void hook, it never changes the message
+    api.on("message_received", (event, ctx) => { g.message_received(event, ctx); });
   },
 };

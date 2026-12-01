@@ -337,7 +337,7 @@ test("C2: block_on_resume blocks unknown runs too; approve_sensitive keeps askin
 test("BUG-4: no config surface: the registered plugin always runs the built-in defaults, whatever pluginConfig says", () => {
   const IDS = ["automations.write", "daftra.execute_tools", "daftra.report_gap", "gateway.write", "message.send", "other.execute_tools", "plugins.write", "secrets.write", "session.delegate", "sessions.write"];
   assert.deepEqual(Object.keys(SENSITIVE_CATALOG).sort(), IDS);
-  assert.deepEqual({ ...DEFAULT_CONFIG, sensitive: [...DEFAULT_CONFIG.sensitive].sort() }, { mode: "approve_on_resume", sensitive: IDS, injectIdempotencyKey: false });
+  assert.deepEqual({ ...DEFAULT_CONFIG, sensitive: [...DEFAULT_CONFIG.sensitive].sort() }, { mode: "approve_on_resume", sensitive: IDS, injectIdempotencyKey: false, taint: true });
   const hooks = {};
   plugin.register({ pluginConfig: { mode: "approve_sensitive", injectIdempotencyKey: true }, on: (n, fn) => { hooks[n] = fn; }, logger: { info() {}, warn() {} } });
   fresh(hooks, "plain");
@@ -368,10 +368,10 @@ test("the run marks are bounded (a long-lived gateway does not grow them without
   assert.ok(g.resumed.has("r1999") && !g.resumed.has("r0"));
 });
 
-test("shipped disabled: nothing in the wrapper loads it; it registers only its three hooks; its id is fixed", () => {
+test("shipped disabled: nothing in the wrapper loads it; it registers only its four hooks (B7: + message_received); its id is fixed", () => {
   assert.equal(plugin.id, PLUGIN_ID);
   const names = Object.keys(harness(undefined)).sort();
-  assert.deepEqual(names, ["before_agent_run", "before_prompt_build", "before_tool_call"]);
+  assert.deepEqual(names, ["before_agent_run", "before_prompt_build", "before_tool_call", "message_received"]);
   // no auto-load: no wrapper file writes plugins.load.paths or names the plugin
   for (const f of ["src/server.js", "entrypoint.sh", "Dockerfile", "src/app-bridge.js", "src/gateway-link.js", "src/gateway-write-link.js"]) {
     const s = fs.readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
@@ -449,7 +449,8 @@ test("review M-4: the guard registers last (lowest priority) and pins the exact 
   const regs = [];
   plugin.register({ on: (n, fn, o) => regs.push({ n, priority: o?.priority }), logger: { info() {}, warn() {} } });
   // PR #63 review M4: before_prompt_build at the HIGHEST priority (it only records, first, before any handler can change the shared event)
-  assert.deepEqual(regs, [{ n: "before_agent_run", priority: GUARD_PRIORITY }, { n: "before_prompt_build", priority: MOD.GUARD_RECORD_PRIORITY }, { n: "before_tool_call", priority: GUARD_PRIORITY }]);
+  assert.deepEqual(regs, [{ n: "before_agent_run", priority: GUARD_PRIORITY }, { n: "before_prompt_build", priority: MOD.GUARD_RECORD_PRIORITY }, { n: "before_tool_call", priority: GUARD_PRIORITY },
+    { n: "message_received", priority: undefined }]); // B7: the taint signal (a void hook, default priority)
   assert.ok(GUARD_PRIORITY <= -1_000_000);
   assert.ok(MOD.GUARD_RECORD_PRIORITY >= 1_000_000);
   const h = harness(undefined);
