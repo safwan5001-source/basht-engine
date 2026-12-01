@@ -36,6 +36,31 @@ export const PLUGIN_ID = "basht-resume-guard";
 export const RESUME_RE = /The Gateway restarted while you were working|previous agent run was interrupted|CLI agent \([^)]{0,80}\) produced no output for \d+s and was terminated/;
 /** Lowest priority: the guard runs LAST among before_tool_call handlers, so its pinned params win (review M-4). */
 export const GUARD_PRIORITY = -1_000_000;
+/**
+ * PR #63 review M4: before_prompt_build is a modifying hook whose handlers share one event (2026.11.10 runModifyingHook, sorted by
+ * priority, highest first): the guard records the run there FIRST, before another plugin can rewrite the prompt, and never returns
+ * anything (it changes nothing for the handlers after it).
+ */
+export const GUARD_RECORD_PRIORITY = 1_000_000;
+/**
+ * PR #63 review M2: OpenClaw's plugin-runtime refresh continues the SAME run (same runId) with one of these prompts (dist
+ * embedded-agent continuationPrompt, "reload" / "refresh"). A refresh can re-register this plugin with an empty run map, and the
+ * continuation carries no resume note: a run the guard did not see start is recorded UNKNOWN, a run it did see keeps its record.
+ */
+export const CONTINUATION_RE = /A plugin was reloaded while you were working|The plugin runtime has been refreshed/;
+/**
+ * PR #63 review M3: on the codex harness event.prompt may embed earlier turns in <conversation_context>…</conversation_context>; an
+ * old note there is history, not this run. The notes are looked for in the current request: event.currentUserMessage (when the hook
+ * has it) and the prompt WITHOUT those blocks (an unclosed block is not removed: fail closed). Either one matching = a resume note.
+ */
+export const CONTEXT_BLOCK_RE = /<conversation_context>[\s\S]*?<\/conversation_context>/g;
+export function currentRequestTexts(event) {
+  const out = [];
+  const cur = event?.currentUserMessage, prompt = event?.prompt;
+  if (typeof cur === "string") out.push(cur);
+  if (typeof prompt === "string") out.push(prompt.replace(CONTEXT_BLOCK_RE, ""));
+  return out;
+}
 export const MODES = Object.freeze(["approve_on_resume", "approve_sensitive", "block_on_resume"]);
 // OpenClaw 2026.11.10 RunTrigger (dist: `RunTrigger = "cron" | "event" | "manual" | "memory" | "overflow" | "user"`).
 export const KNOWN_TRIGGERS = Object.freeze(new Set(["cron", "event", "manual", "memory", "overflow", "user"]));
@@ -485,10 +510,14 @@ export function createGuard(config, log = () => {}) {
         const trigger = ctx.trigger, sessionKey = ctx.sessionKey;
         let rec;
         const prompt = event?.prompt;
+        const texts = currentRequestTexts(event);
         if (!KNOWN_TRIGGERS.has(trigger)) rec = { state: STATE.UNKNOWN, why: "unknown or missing trigger" };
         else if (typeof prompt !== "string") rec = { state: STATE.UNKNOWN, why: "run without a readable prompt" };
-        else if (RESUME_RE.test(prompt)) rec = { state: STATE.RESUMED, why: trigger === "user" ? "user turn continuing an interrupted run" : "resumed run" };
-        else rec = { state: STATE.FRESH };
+        else if (texts.some((t) => RESUME_RE.test(t))) rec = { state: STATE.RESUMED, why: trigger === "user" ? "user turn continuing an interrupted run" : "resumed run" };
+        else if (texts.some((t) => CONTINUATION_RE.test(t))) {
+          if (runs.has(runId)) return undefined; // a continuation of a run this instance saw start: its record stands
+          rec = { state: STATE.UNKNOWN, why: "plugin-runtime continuation of a run the guard did not see start" };
+        } else rec = { state: STATE.FRESH };
         if (rec.state === STATE.FRESH && !nonEmpty(sessionKey)) rec = { state: STATE.UNKNOWN, why: "run without a sessionKey" };
         record(runId, { ...rec, trigger, sessionKey });
         if (rec.state !== STATE.FRESH) log(`run marked ${rec.state}`);
@@ -498,8 +527,9 @@ export function createGuard(config, log = () => {}) {
       }
       return undefined;
     },
-    // Codex (D-B4-13): the codex app-server harness (@openclaw/codex 2026.11.10) never runs before_agent_run (only the embedded and
-    // CLI runners call runBeforeAgentRunGate); it runs before_prompt_build, awaited, before every turn, with the same ctx (runId,
+    // Codex (D-B4-13): the codex app-server harness (@openclaw/codex 2026.11.10) does not run before_agent_run (2026.11.10 calls
+    // runBeforeAgentRunGate from the embedded attempt, the CLI runner and the cloud worker turn path, none of which a codex run takes on
+    // this deployment); it runs before_prompt_build, awaited, before every turn, with the same ctx (runId,
     // trigger, sessionKey) and event.prompt carrying the resume notes. Recorded the same way; the record is sticky (record above), so
     // where both hooks fire a run marked resumed or unknown by either stays so.
     before_prompt_build(event, ctx) { return guard.before_agent_run(event, ctx); },
@@ -567,7 +597,7 @@ export default {
     if (ALLOWLIST_ERROR) api?.logger?.warn?.(`[${PLUGIN_ID}] Daftra read allowlist unavailable (${ALLOWLIST_ERROR}): every Daftra call is sensitive`);
     const g = createGuard(config, log);
     api.on("before_agent_run", (event, ctx) => g.before_agent_run(event, ctx), { priority: GUARD_PRIORITY });
-    api.on("before_prompt_build", (event, ctx) => g.before_prompt_build(event, ctx), { priority: GUARD_PRIORITY });
+    api.on("before_prompt_build", (event, ctx) => { g.before_prompt_build(event, ctx); }, { priority: GUARD_RECORD_PRIORITY });
     api.on("before_tool_call", (event, ctx) => g.before_tool_call(event, ctx), { priority: GUARD_PRIORITY });
   },
 };

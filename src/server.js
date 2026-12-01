@@ -29,7 +29,7 @@ import { createGatewayWriteLink } from "./gateway-write-link.js";
 import { applyAgentAdminTools } from "./agent-admin-tools.js";
 import { validateSessionRpc } from "./session-rpc-guard.js";
 import { threadsEnabled } from "./thread-keys.js";
-import { PROTECTION_RPC, RETRY_CLOSED_MS, createThreadsProtection, verifyEveryFromEnv } from "./threads-protection.js";
+import { PROTECTION_RPC, RETRY_CLOSED_MS, createThreadsProtection, isPluginNotFoundAnswer, verifyEveryFromEnv } from "./threads-protection.js";
 import { signingConfigFromEnv } from "./app-bridge-signing.js";
 import { registerBackupRoute } from "./backup.js";
 import { recoverRestoredGatewayLock } from "./gateway-lock-recovery.js";
@@ -709,6 +709,8 @@ function appBridgeCliCall(method, params) {
         const type = typeof j?.error?.type === "string" ? j.error.type : err?.code ?? "no_json";
         const e = new Error(`gateway call ${method} failed (${type})`);
         e.refused = !!j && j.ok === false; // the gateway answered and said no (a refusal), as opposed to not answering
+        // the gateway's own "no such plugin" answer to plugins.inspect (the readiness gate's codex check: no codex = no codex runs)
+        e.notFound = isPluginNotFoundAnswer(j);
         return reject(e);
       }
       resolve(j);

@@ -305,16 +305,48 @@ a fake `codex app-server` speaking the harness's JSON-RPC protocol; production r
 not in its safe-deny list) and starts each codex thread with **no native tools** (`features.shell_tool`/`code_mode`/`unified_exec`
 false, `environments: []`, codex hooks off): every file, shell, Daftra and session tool is an OpenClaw dynamic tool that runs through
 `before_tool_call` under its plain name (`exec`, `write`, `apply_patch`, `daftra-mcp__execute_tools`, `sessions_history`), with
-`ctx.trigger`, `runId` and `sessionKey`; `gateway`, `openclaw` and `plugins` are not offered at all. **`before_agent_run` never fires on
-this harness** (only the embedded and CLI runners call it); the guard therefore also records runs from `before_prompt_build`, which
-the harness runs, awaited, before every turn, with the same context and the resume notes in `event.prompt` (a restart-resumed run is
-`trigger:"event"` with both notes). Without `tools.deny` the owner's turns get codex's native shell (`approvalPolicy: never`,
+`ctx.trigger`, `runId` and `sessionKey`; `gateway`, `openclaw` and `plugins` are not offered at all. **The codex harness does not
+run `before_agent_run`** (2026.11.10 calls it from the embedded attempt, the CLI runner and the cloud worker turn path, none of which a
+codex run takes on Railway); the guard therefore also records runs from `before_prompt_build`, which the harness runs, awaited, before
+every turn, with the same context and the resume notes in the current request (a restart-resumed run is `trigger:"event"` with both
+notes). It registers that hook at the HIGHEST priority (`GUARD_RECORD_PRIORITY`: handlers share one event, and the guard only reads),
+looks for the notes in `event.currentUserMessage` and in the prompt with its `<conversation_context>…</conversation_context>` history
+blocks removed (an old note in projected history is not this run), and records a plugin-runtime continuation ("A plugin was reloaded
+while you were working…", "The plugin runtime has been refreshed…", same runId) of a run it did not see start as **unknown** (a
+refresh can re-register the guard with an empty run map). Without `tools.deny` the owner's turns get codex's native shell (`approvalPolicy: never`,
 `danger-full-access`) and only codex's `PreToolUse` command hook reaches OpenClaw (`openclaw hooks relay`, fail-closed on timeout):
 `Bash` arrives as `exec {command}`, `apply_patch` as `apply_patch {command}` (read by both plugins as the patch).
 
+**The codex version is part of the protection (PR #63 review I1).** "No native tools at W2" holds because @openclaw/codex 2026.11.10
+does not count `plugins` among the tools whose denial it tolerates (`CODEX_TOOL_POLICY_SAFE_DENY_NAMES`, codex
+`dist/native-tool-policy.js`); a later codex version may (2026.11.12 already adds 9 names) and would then start the owner's codex
+threads WITH codex's native shell. The codex plugin lives on the volume (`/data/.openclaw/npm/projects/…`), not in the image. The
+readiness gate therefore has a fifth check, `codex_harness`: codex not installed or explicitly disabled = ok (no codex runs);
+otherwise its version must be in `CODEX_VERIFIED_VERSIONS` (`2026.11.10` only), else the gate closes with
+`codex_harness:codex_version_unverified`. A version is added there only after the codex lab (`ev/codex-s1-toolsurface-*`) shows its
+threads start without native tools under this deny. The same check closes the gate when codex apps (`codexPlugins.enabled`: also what
+scheduled codex app authority needs) or Computer Use (`computerUse.enabled`) are on: codex runs those tools itself, outside
+`before_tool_call` (scheduled runs with captured app authority get `features.apps` / `orchestrator.mcp` back inside the restricted
+surface). Evaluated and not adopted: an extra `tools.deny` entry that is not a core tool id also marks the policy restricted (core
+`toolPolicyRestrictsHarnessNativeTools`; config validation accepts it; lab `ev/codex-i1-unknown-deny-marker.txt`: with
+`["gateway","openclaw","basht_codex_native_off"]` native tools are off, with `["gateway","openclaw"]` they are on). It would make the
+native-off property independent of the codex version, but it changes D-B4-12's exact deny/rollback set and depends on another
+undocumented engine rule; the version gate fails closed for ANY codex change instead.
+
+**Not covered (PR #63 review M7):** codex conversation bindings (`/codex bind`, `/codex resume … --bind here`: the codex plugin's
+`inbound_claim` handler then runs the bound conversation's turns as NATIVE codex turns, codex `conversation-binding-*.mjs`) and Codex CLI
+node sessions run codex's own tools without these hooks. Both are owner-only (`commandAuthorized` + `canMutateCodexHost`). The W2
+statement covers OpenClaw-run agent turns, not those. No read-only 2026.11.10 command lists codex conversation bindings
+(`openclaw agents bindings` lists routing bindings, which are different): the owner confirms none was made with `/codex bind`.
+
+**Do not set `plugins.entries.basht-resume-guard.hooks.allowPromptModification=false`** (PR #63 review M6): OpenClaw then drops the
+guard's `before_prompt_build` (lab `ev/codex-0002-m6-allowPromptModification.txt`), every codex run is unknown again, and the gate
+closes with `resume_guard:guard_hook_missing`.
+
 **Production verification before W2 (each with owner approval; W2-b and W2-c in a gated restart window):**
 - **W2-a** (read-only): `openclaw plugins inspect basht-resume-guard` lists `before_agent_run`, `before_prompt_build` and `before_tool_call`; the image has the
-  allowlist (`2026-11-29 463`).
+  allowlist (`2026-11-29 463`). `openclaw plugins inspect codex --json` shows version `2026.11.10` (or codex is absent/disabled), and
+  `openclaw config get plugins.entries.codex --json` has no `codexPlugins`/`computerUse` enabled; the owner confirms no `/codex bind`.
 - **W2-b** (W2 itself): the enable procedure above, then its four checks.
 - **W2-c** (staged resumed run with a harmless sensitive tool): in a thread, ask the agent to wait about a minute (for example a short
   `exec sleep 45`, approved) and then send the owner a WhatsApp `message` "W2-c test"; restart the engine during the wait as part of
@@ -476,8 +508,9 @@ check below. A pass reads exactly this (review round 5, I2: it is **not** "the r
 |---|---|---|
 | `admin_tools_mode` | the wrapper's environment | `BASHT_AGENT_ADMIN_TOOLS` is not exactly `deny` (`admin_tools_unset`, `admin_tools_allow`); the pass then reads **nothing else** (the other checks say `not_checked`) |
 | `tools_deny` | the gateway's `config.get` RPC (read-only): `runtimeConfig` (what the gateway applies now) and its view of the file; **and** the config file as the CLI reads it now, `openclaw config get tools.deny --json` (round 5, M1: `config.get`'s file view may be cached) | `gateway`, `openclaw`, `plugins` not all denied in the runtime config (`deny_missing_runtime`), in `config.get`'s file view or in the CLI's file read (`deny_missing_file`); either file read unreadable (`config_file_unreadable`) or failing (`config_file_read_failed`); `*` or `group:automation` count |
-| `resume_guard` | (1) the gateway's `plugins.inspect` RPC: **config enablement only** (installed, enabled); (2) `openclaw plugins inspect basht-resume-guard --runtime --json`: a **separate CLI process** that loads the plugin from the configured path (its JSON says `"inspectionScope":"cli"`): loaded + activated, source, hooks, description; (3) that same JSON's `gatewayRuntime`, which the CLI fetched with the `plugins.list` RPC from the **running gateway's own plugin registry**; (4) the files on disk | not installed/enabled (`guard_disabled`, `guard_not_installed`); not `loaded`+`activated` in the CLI (`guard_not_loaded`); loaded from another file than the wrapper's own `src/plugins/basht-resume-guard.mjs` (`guard_source_mismatch`); `before_agent_run`/`before_prompt_build`/`before_tool_call` missing or not at `GUARD_PRIORITY` in the CLI load (`guard_hook_missing`, `guard_hook_priority`); its `allowlist=<names>#<sha256 12>` stamp missing or not the committed allowlist's (`guard_stamp_missing`, `guard_stamp_mismatch`; `unavailable:*` never passes); the gateway registry's state is not `active` (`guard_gateway_inactive`: `disabled`, `unloaded`, `service-failed`) or the CLI could not get it (`guard_gateway_unavailable`); the plugin file or the allowlist differs from what it was when the wrapper started (`guard_file_changed`) |
+| `resume_guard` | (1) the gateway's `plugins.inspect` RPC: **config enablement only** (installed, enabled); (2) `openclaw plugins inspect basht-resume-guard --runtime --json`: a **separate CLI process** that loads the plugin from the configured path (its JSON says `"inspectionScope":"cli"`): loaded + activated, source, hooks, description; (3) that same JSON's `gatewayRuntime`, which the CLI fetched with the `plugins.list` RPC from the **running gateway's own plugin registry**; (4) the files on disk | not installed/enabled (`guard_disabled`, `guard_not_installed`); not `loaded`+`activated` in the CLI (`guard_not_loaded`); loaded from another file than the wrapper's own `src/plugins/basht-resume-guard.mjs` (`guard_source_mismatch`); `before_agent_run`/`before_prompt_build`/`before_tool_call` missing, or not at their priority in the CLI load (`GUARD_PRIORITY`; `before_prompt_build` at `GUARD_RECORD_PRIORITY`) (`guard_hook_missing`, `guard_hook_priority`); its `allowlist=<names>#<sha256 12>` stamp missing or not the committed allowlist's (`guard_stamp_missing`, `guard_stamp_mismatch`; `unavailable:*` never passes); the gateway registry's state is not `active` (`guard_gateway_inactive`: `disabled`, `unloaded`, `service-failed`) or the CLI could not get it (`guard_gateway_unavailable`); the plugin file or the allowlist differs from what it was when the wrapper started (`guard_file_changed`) |
 | `thread_tools` | the same for `basht-thread-tools` | the same reasons with the `thread_tools_` prefix; its hook is `before_tool_call` |
+| `codex_harness` | the gateway's `plugins.inspect` RPC for `codex` (version, installed, enabled) and the applied runtime config of `config.get` (both already read by the gate: no extra CLI process) | codex installed and not explicitly disabled with a version outside `CODEX_VERIFIED_VERSIONS` (`codex_version_unverified`); the inspect call failed or was refused other than the gateway's own `Plugin "codex" not found.` (`codex_read_failed`); an answer without a plugin (`codex_live_unreadable`); no applied config (`codex_config_unreadable`, `config_read_failed`); codex apps or Computer Use enabled (`codex_apps_enabled`, `codex_computer_use_enabled`). Not installed / disabled: ok |
 
 **What this proves, and what it cannot.** The gateway's own answers are `config.get` (applied config), `plugins.inspect` (config
 enablement) and the registry state `gatewayRuntime.state` (`plugins.list`: `active` only for a plugin the gateway registry has

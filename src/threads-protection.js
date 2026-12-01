@@ -11,11 +11,14 @@
 //   resume_guard      basht-resume-guard (D-B4-9): the gateway's `plugins.inspect` RPC says installed + enabled (config enablement); the
 //                     CLI runtime inspection (`openclaw plugins inspect <id> --runtime --json`, a SEPARATE CLI process that loads the
 //                     plugin from the configured path: `inspectionScope: "cli"`) says loaded + activated from the wrapper's own file, with
-//                     before_agent_run, before_prompt_build (the codex harness, D-B4-13) and before_tool_call at GUARD_PRIORITY and the
-//                     committed allowlist's stamp; and that same output's
+//                     before_agent_run and before_tool_call at GUARD_PRIORITY, before_prompt_build (the codex harness, D-B4-13) at
+//                     GUARD_RECORD_PRIORITY, and the committed allowlist's stamp; and that same output's
 //                     `gatewayRuntime` (the CLI's `plugins.list` RPC to the RUNNING gateway: its own plugin registry) says `active`.
 //                     Plus the plugin file and the allowlist still hash as they did when the wrapper started.
 //   thread_tools      basht-thread-tools (D-B4-11): the same, with its before_tool_call hook.
+//   codex_harness     (D-B4-13, PR #63 review I1) the gateway's `plugins.inspect` RPC for "codex": not installed (the gateway answers
+//                     "not found") or disabled = ok; otherwise its version must be in CODEX_VERIFIED_VERSIONS, and codex apps / Computer
+//                     Use (tools codex runs itself, outside before_tool_call) must be off in the applied runtime config.
 // Not observable through any 2026.11.10 interface, so not checked: the hooks registered INSIDE the gateway process and the code of the
 // gateway's captured plugin copy (the gateway registry says `active`, the CLI shows what the configured file registers, the hashes
 // cover edits of the source files).
@@ -35,11 +38,20 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { adminToolsDenied, adminToolsMode, readDeny } from "./agent-admin-tools.js";
-import { GUARD_PRIORITY, PLUGIN_ID as GUARD_ID, allowlistStamp, loadReadAllowlist } from "./plugins/basht-resume-guard.mjs";
+import { GUARD_PRIORITY, GUARD_RECORD_PRIORITY, PLUGIN_ID as GUARD_ID, allowlistStamp, loadReadAllowlist } from "./plugins/basht-resume-guard.mjs";
 
 export { GUARD_ID };
 export const THREAD_TOOLS_ID = "basht-thread-tools";
-export const CHECK_IDS = Object.freeze(["admin_tools_mode", "tools_deny", "resume_guard", "thread_tools"]);
+export const CHECK_IDS = Object.freeze(["admin_tools_mode", "tools_deny", "resume_guard", "thread_tools", "codex_harness"]);
+/**
+ * PR #63 review I1 (D-B4-13): the codex app-server harness plugin (installed on the volume, not in the image) and the versions whose
+ * tool surface was verified under this deny: with `plugins` in tools.deny, @openclaw/codex 2026.11.10 marks every run's tool policy
+ * restricted (`plugins` is not in its CODEX_TOOL_POLICY_SAFE_DENY_NAMES) and so starts codex threads WITHOUT native tools (lab
+ * ev/codex-s1-toolsurface-w2). Another version may tolerate that deny and bring codex's native shell back, so any other version closes
+ * the gate until it is re-verified and added here.
+ */
+export const CODEX_PLUGIN_ID = "codex";
+export const CODEX_VERIFIED_VERSIONS = Object.freeze(["2026.11.10"]);
 export const VERIFY_EVERY_MS = 5 * 60_000;
 export const RETRY_CLOSED_MS = 60_000;
 /** A pass that has not answered by then counts as failed ("verify_timeout"); its CLI children have their own, shorter kill timeouts. */
@@ -112,6 +124,34 @@ export function checkToolsDeny(cfg, fileRead) {
 }
 
 /**
+ * The codex harness (review I1): the gateway's `plugins.inspect` answer for "codex" (or the error of that call) and the applied runtime
+ * config. Not installed (the gateway answers "not found") or explicitly disabled = no codex runs = ok. Otherwise its version must be a
+ * verified one, and the codex features that run tools INSIDE codex, outside before_tool_call, must be off: codex apps
+ * (`codexPlugins.enabled`, which scheduled app authority needs) and Computer Use (`computerUse.enabled`).
+ */
+/**
+ * The gateway's own "no such plugin" answer to `plugins.inspect` (2026.11.10, `openclaw gateway call plugins.inspect --json`):
+ * {"ok":false,"error":{"type":"gateway_request_error","code":"INVALID_REQUEST","message":"Plugin \"<id>\" not found.",…}}. Anything
+ * else (no answer, another refusal) is not "not found". The wrapper's gateway call marks its rejection with it (server.js).
+ */
+export function isPluginNotFoundAnswer(j) {
+  return !!j && typeof j === "object" && j.ok === false && j.error?.code === "INVALID_REQUEST"
+    && /^Plugin ".{1,200}" not found\.$/.test(String(j.error?.message ?? ""));
+}
+export function checkCodex(live, err, runtimeConfig) {
+  if (err) return err.notFound === true ? PASS : fail("codex_read_failed");
+  const p = live?.plugin;
+  if (!live || live.ok === false || !p || typeof p !== "object") return fail("codex_live_unreadable");
+  if (p.installed === false || p.enabled === false) return PASS;
+  if (typeof p.version !== "string" || !CODEX_VERIFIED_VERSIONS.includes(p.version)) return fail("codex_version_unverified");
+  if (!runtimeConfig || typeof runtimeConfig !== "object") return fail("codex_config_unreadable");
+  const cc = runtimeConfig.plugins?.entries?.codex?.config;
+  if (cc?.codexPlugins?.enabled === true) return fail("codex_apps_enabled");
+  if (cc?.computerUse?.enabled === true) return fail("codex_computer_use_enabled");
+  return PASS;
+}
+
+/**
  * One plugin: the live answer (`plugins.inspect`) and the runtime inspection (`plugins inspect --runtime --json`, with the gateway's
  * own registry state in `gatewayRuntime`).
  * prefix: "guard" | "thread_tools"; hooks: [name, priority|undefined][]; stamp: the description must contain "allowlist=<stamp>".
@@ -150,30 +190,32 @@ export function checkPlugin(prefix, live, runtime, { source, hooks, stamp } = {}
  * deps: { env, gatewayCall(method, params) -> JSON, runCli(args) -> {code, output}, expected }
  */
 export async function verifyProtection({ env, gatewayCall, runCli, expected = expectedProtection() }) {
-  const read = async (fn) => { try { return { v: await fn() }; } catch { return { v: null, threw: true }; } };
+  const read = async (fn) => { try { return { v: await fn() }; } catch (err) { return { v: null, threw: true, err }; } };
   const mode = adminToolsMode(env);
   // review I4: without the admin-tools deny the gate is closed whatever the rest says: read nothing else (no CLI process at all)
   if (mode !== "deny") {
     return CHECK_IDS.map((id) => (id === "admin_tools_mode" ? { id, ok: false, reason: `admin_tools_${mode ?? "unset"}` } : { id, ok: false, reason: "not_checked" }));
   }
-  const [cfg, fileDeny, gLive, gRun, tLive, tRun] = await Promise.all([
+  const [cfg, fileDeny, gLive, gRun, tLive, tRun, cLive] = await Promise.all([
     read(() => gatewayCall("config.get", {})),
     read(() => readDeny(runCli)),
     read(() => gatewayCall("plugins.inspect", { pluginId: GUARD_ID })),
     read(async () => jsonOf((await runCli(["plugins", "inspect", GUARD_ID, "--runtime", "--json"]))?.output)),
     read(() => gatewayCall("plugins.inspect", { pluginId: THREAD_TOOLS_ID })),
     read(async () => jsonOf((await runCli(["plugins", "inspect", THREAD_TOOLS_ID, "--runtime", "--json"]))?.output)),
+    read(() => gatewayCall("plugins.inspect", { pluginId: CODEX_PLUGIN_ID })),
   ]);
   const checks = {
     admin_tools_mode: PASS,
     tools_deny: cfg.threw ? fail("config_read_failed") : fileDeny.threw ? fail("config_file_read_failed") : checkToolsDeny(cfg.v, fileDeny.v),
     resume_guard: gLive.threw ? fail("guard_live_read_failed") : gRun.threw ? fail("guard_runtime_read_failed")
       : firstFail(checkPlugin("guard", gLive.v, gRun.v, { source: expected.guardSource,
-        hooks: [["before_agent_run", GUARD_PRIORITY], ["before_prompt_build", GUARD_PRIORITY], ["before_tool_call", GUARD_PRIORITY]], stamp: expected.stamp }),
+        hooks: [["before_agent_run", GUARD_PRIORITY], ["before_prompt_build", GUARD_RECORD_PRIORITY], ["before_tool_call", GUARD_PRIORITY]], stamp: expected.stamp }),
       filesUnchanged("guard", [[expected.guardSource, expected.sha?.guard], [expected.allowlistFile, expected.sha?.allowlist]])),
     thread_tools: tLive.threw ? fail("thread_tools_live_read_failed") : tRun.threw ? fail("thread_tools_runtime_read_failed")
       : firstFail(checkPlugin("thread_tools", tLive.v, tRun.v, { source: expected.threadToolsSource, hooks: [["before_tool_call"]] }),
         filesUnchanged("thread_tools", [[expected.threadToolsSource, expected.sha?.threadTools]])),
+    codex_harness: cfg.threw ? fail("config_read_failed") : checkCodex(cLive.v, cLive.threw ? (cLive.err ?? {}) : null, cfg.v?.runtimeConfig),
   };
   return CHECK_IDS.map((id) => ({ id, ok: checks[id]?.ok === true, reason: checks[id]?.ok === true ? null : (checks[id]?.reason ?? "unknown") }));
 }

@@ -448,8 +448,10 @@ test("review M-3: only the Daftra server's execute_tools is judged by the Daftra
 test("review M-4: the guard registers last (lowest priority) and pins the exact params of every Daftra decision", () => {
   const regs = [];
   plugin.register({ on: (n, fn, o) => regs.push({ n, priority: o?.priority }), logger: { info() {}, warn() {} } });
-  assert.deepEqual(regs, [{ n: "before_agent_run", priority: GUARD_PRIORITY }, { n: "before_prompt_build", priority: GUARD_PRIORITY }, { n: "before_tool_call", priority: GUARD_PRIORITY }]);
+  // PR #63 review M4: before_prompt_build at the HIGHEST priority (it only records, first, before any handler can change the shared event)
+  assert.deepEqual(regs, [{ n: "before_agent_run", priority: GUARD_PRIORITY }, { n: "before_prompt_build", priority: MOD.GUARD_RECORD_PRIORITY }, { n: "before_tool_call", priority: GUARD_PRIORITY }]);
   assert.ok(GUARD_PRIORITY <= -1_000_000);
+  assert.ok(MOD.GUARD_RECORD_PRIORITY >= 1_000_000);
   const h = harness(undefined);
   fresh(h);
   const params = { calls: [{ name: "daftra_get_income", arguments: { id: 1, nested: { a: [1, 2] } } }] };
@@ -787,4 +789,60 @@ test("D-B4-13: a native codex apply_patch ({command}) is judged as the same patc
   assert.ok(tamperCheck("apply_patch", { input: p("/data/workspace/a"), command: p("/data/.openclaw/openclaw.json") }, roots).ask, "both keys: input is the patch, command is scanned as content");
   assert.deepEqual(codexPatchParams("write", { command: "x" }), { command: "x" }, "only apply_patch is reshaped");
   assert.equal(tamperCheck("exec", { command: "openclaw config set tools.deny []" }, roots).ask !== undefined, true, "a relayed native shell command ({command}) is scanned as before");
+});
+
+// ---- PR #63 review (M2, M3, M4) ----------------------------------------------------------------------------------------------------
+const NOTE_BOTH = "Note: The previous agent run was interrupted. Review the transcript and current state, then continue the unfinished work in light of the latest user message.\n\nThe Gateway restarted while you were working. Resume your work: …";
+test("PR #63 M4: the registered before_prompt_build handler returns nothing (it never changes the prompt for the handlers after it)", () => {
+  const hooks = {};
+  plugin.register({ on: (n, fn) => { hooks[n] = fn; }, logger: { info() {}, warn() {} } });
+  const ev = { prompt: "make an invoice", messages: [] };
+  assert.equal(hooks.before_prompt_build(ev, { runId: "p1", trigger: "user", sessionKey: KEY }), undefined);
+  assert.deepEqual(ev, { prompt: "make an invoice", messages: [] }, "the shared event is untouched");
+});
+test("PR #63 M2: a plugin-runtime continuation (same runId) of a run this guard instance did not see start is UNKNOWN; one it saw keeps its record", () => {
+  const CONT = ["A plugin was reloaded while you were working. Continue the current task from the transcript; do not repeat completed actions or the original user request.",
+    "The plugin runtime has been refreshed. Continue the current task from the transcript using the updated tools. Verify the requested change; do not repeat completed actions or the original user request."];
+  for (const prompt of CONT) {
+    // re-registered guard (empty map): the continuation of a restart-resumed run must not read as fresh
+    let h = harness(undefined);
+    bpb(h, "r1", "event", prompt);
+    assert.equal(call(h, "daftra-mcp__execute_tools", WRITE, "r1", { trigger: "event" }).block, true, "event: blocked (unknown)");
+    bpb(h, "u1", "user", prompt);
+    assert.ok(call(h, "daftra-mcp__execute_tools", WRITE, "u1", { trigger: "user" }).requireApproval, "user: asks (unknown)");
+    // the same instance saw the run start: fresh stays fresh, resumed stays resumed
+    h = harness(undefined);
+    bpb(h, "f1", "user", "make an invoice"); bpb(h, "f1", "user", prompt);
+    assert.equal(callD(h, "daftra-mcp__execute_tools", WRITE, "f1", { trigger: "user" }), undefined, "a fresh run continued: still fresh");
+    bpb(h, "e1", "event", NOTE); bpb(h, "e1", "event", prompt);
+    assert.equal(call(h, "daftra-mcp__execute_tools", WRITE, "e1", { trigger: "event" }).block, true, "a resumed run continued: still resumed");
+    // a continuation that also carries a resume note is resumed
+    h = harness(undefined);
+    bpb(h, "n1", "event", `${NOTE}\n${prompt}`);
+    assert.ok(/restart/.test(call(h, "daftra-mcp__execute_tools", WRITE, "n1", { trigger: "event" }).blockReason));
+  }
+});
+test("PR #63 M3: an old note inside <conversation_context> history does not mark a fresh run; the current request's notes still do", () => {
+  const h = harness(undefined);
+  const hist = (cur) => `OpenClaw assembled context for this turn:\n<conversation_context>\n[user]\n${NOTE_BOTH}\n</conversation_context>\n\nCurrent user request:\n${cur}`;
+  h.before_prompt_build({ prompt: hist("make an invoice"), currentUserMessage: "make an invoice", messages: [] }, { runId: "h1", trigger: "user", sessionKey: KEY });
+  assert.equal(callD(h, "daftra-mcp__execute_tools", WRITE, "h1", { trigger: "user" }), undefined, "fresh owner turn: no approval");
+  h.before_prompt_build({ prompt: hist("cron job"), messages: [] }, { runId: "h2", trigger: "cron", sessionKey: KEY });
+  assert.equal(callD(h, "daftra-mcp__execute_tools", WRITE, "h2", { trigger: "cron" }), undefined, "fresh cron run (no currentUserMessage): not blocked");
+  // the real notes, as measured on the codex lab (restart: trigger event, both notes after the history block)
+  h.before_prompt_build({ prompt: hist(NOTE_BOTH), currentUserMessage: NOTE_BOTH, messages: [] }, { runId: "h3", trigger: "event", sessionKey: KEY });
+  assert.equal(call(h, "daftra-mcp__execute_tools", WRITE, "h3", { trigger: "event" }).block, true);
+  h.before_prompt_build({ prompt: hist(NOTE_BOTH), messages: [] }, { runId: "h4", trigger: "event", sessionKey: KEY });
+  assert.equal(call(h, "daftra-mcp__execute_tools", WRITE, "h4", { trigger: "event" }).block, true, "no currentUserMessage: the prompt outside the block");
+  h.before_prompt_build({ prompt: hist("make an invoice"), currentUserMessage: `Note: The previous agent run was interrupted. …\n\nmake an invoice`, messages: [] }, { runId: "h5", trigger: "user", sessionKey: KEY });
+  assert.ok(call(h, "daftra-mcp__execute_tools", WRITE, "h5", { trigger: "user" }).requireApproval, "the interrupted note in the current message: asks");
+  // an unclosed block is not stripped (fail closed); before_agent_run (claude-cli) gets the same treatment
+  h.before_prompt_build({ prompt: `<conversation_context>\n${NOTE_BOTH}\nmake an invoice`, messages: [] }, { runId: "h6", trigger: "user", sessionKey: KEY });
+  assert.ok(gated(call(h, "daftra-mcp__execute_tools", WRITE, "h6", { trigger: "user" })), "unclosed block: the note counts");
+  h.before_agent_run({ prompt: hist("make an invoice"), messages: [] }, { runId: "h7", trigger: "user", sessionKey: KEY });
+  assert.equal(callD(h, "daftra-mcp__execute_tools", WRITE, "h7", { trigger: "user" }), undefined);
+  // a note after a closing tag that the CURRENT request itself contains is still seen (only whole blocks are removed)
+  h.before_prompt_build({ prompt: `Current user request:\nsee </conversation_context>\n${NOTE_BOTH}`, messages: [] }, { runId: "h8", trigger: "event", sessionKey: KEY });
+  assert.equal(call(h, "daftra-mcp__execute_tools", WRITE, "h8", { trigger: "event" }).block, true);
+  assert.deepEqual(MOD.currentRequestTexts({ prompt: hist("x"), currentUserMessage: 7 }), [hist("x").replace(MOD.CONTEXT_BLOCK_RE, "")]);
 });
