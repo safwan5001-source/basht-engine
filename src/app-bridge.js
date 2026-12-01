@@ -600,7 +600,8 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
     if (resetState.active) return res.status(409).json({ ok: false, error: "busy" }); // «محادثة جديدة» under way (B1)
     const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
     // B7 (flag on): the legacy path never carries files (CONTRACT §0): a `files` field is refused, never silently dropped
-    if (filesFlag && req.body?.files !== undefined) return res.status(400).json({ ok: false, error: "files_not_supported" });
+    // review fix 4: with the flag off too, a non-empty `files` array is refused (a body without it is unchanged)
+    if ((filesFlag && req.body?.files !== undefined) || (Array.isArray(req.body?.files) && req.body.files.length > 0)) return res.status(400).json({ ok: false, error: "files_not_supported" });
     const pics = parseImages(req.body?.images);
     if (pics.error) return res.status(400).json({ ok: false, error: pics.error });
     if ((!message && !pics.images.length) || message.length > MAX_MESSAGE_CHARS) return res.status(400).json({ ok: false, error: "bad_request" });

@@ -112,6 +112,9 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
   const filesDir = path.join(stateDir, "app-files");
   const stagingDir = path.join(stateDir, "app-staging");
   const inFlight = new Set(); // ids of uploads being received or committed right now: the sweeper never touches them
+  // Review fix 8: ids a thread send is carrying (from its prepare until its answer): the sweeper never removes them, so a file checked
+  // (expiry included, once, at prepare) cannot vanish before it is marked sent. Counted: two holders of one id are possible.
+  const sending = new Map();
   const idemIndex = new Map(); // sha256(idem) -> id (staged or sent files that still exist)
   let usage = { count: 0, bytes: 0, staged: { count: 0, bytes: 0 } };
   let ready = false;
@@ -211,22 +214,40 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
     const fd = fs.openSync(file, WRITE_NEW, 0o600);
     inFlight.add(id);
     const hash = crypto.createHash("sha256");
-    let bytes = 0; let closed = false;
+    let bytes = 0; let closed = false; let stopping = false;
+    // Review fix (HIGH): every fs.write queued on this descriptor is tracked, and the descriptor is closed only once the last one has
+    // settled. Closing it while a write still waits in the thread pool would let the kernel hand the same fd number to another open()
+    // and the queued write would land in that unrelated file.
+    let pending = Promise.resolve();
     const close = () => { if (!closed) { closed = true; try { fs.closeSync(fd); } catch { /* closed */ } } };
+    let aborted = null;
     return {
       id,
       get bytes() { return bytes; },
-      /** Append one chunk (asynchronous; the caller pauses its stream until it resolves). */
-      async append(chunk) {
-        if (closed) throw fail("storage", { why: "closed" });
-        let off = 0;
-        while (off < chunk.length) {
-          off += await new Promise((resolve, reject) => fs.write(fd, chunk, off, chunk.length - off, null, (err, n) => (err ? reject(err) : resolve(n))));
-        }
-        hash.update(chunk); bytes += chunk.length;
+      /** Append one chunk (asynchronous; the caller pauses its stream until it resolves). Refused once finish/abort started. */
+      append(chunk) {
+        if (closed || stopping) return Promise.reject(fail("storage", { why: "closed" }));
+        const job = pending.then(async () => {
+          let off = 0;
+          while (off < chunk.length) {
+            if (stopping) throw fail("storage", { why: "aborted" }); // stop between partial writes; the fd stays open until here
+            off += await new Promise((resolve, reject) => fs.write(fd, chunk, off, chunk.length - off, null, (err, n) => (err ? reject(err) : resolve(n))));
+          }
+          hash.update(chunk); bytes += chunk.length;
+        });
+        pending = job.catch(() => {});
+        return job;
       },
-      finish() { fs.fsyncSync(fd); close(); return { id, size: bytes, sha256: hash.digest("hex") }; },
-      abort() { close(); unlinkQuiet(file); inFlight.delete(id); },
+      /** The last queued write settled (used before finish/abort; never rejects). */
+      settled: () => pending,
+      finish() { if (stopping || closed) throw fail("storage", { why: "closed" }); fs.fsyncSync(fd); close(); return { id, size: bytes, sha256: hash.digest("hex") }; },
+      /** Stop: wait for every queued write, THEN close and unlink (and only then leave the in-flight set the sweeper respects). */
+      abort() {
+        if (aborted) return aborted;
+        stopping = true;
+        aborted = pending.then(() => { close(); unlinkQuiet(file); inFlight.delete(id); });
+        return aborted;
+      },
       partPath: file,
     };
   }
@@ -383,7 +404,7 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
     const have = new Set(names);
     for (const name of names) {
       const m = STAGING_NAME_RE.exec(name);
-      if (!m || inFlight.has(m[1])) continue;
+      if (!m || inFlight.has(m[1]) || sending.has(m[1])) continue;
       const full = path.join(stagingDir, name);
       if (m[2] === "ready.sheets") {
         // an orphan sheets dir (no .ready: a commit that died half way) older than PART_TTL_MS; a live set goes with its .ready
@@ -416,7 +437,10 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
 
   const api = {
     filesDir, stagingDir, init, get, originalPath, derivedPath, beginUpload, commitStaged, byIdem, markSent, sentWith, remove, sweep,
-    startSweeper, stopSweeper, roomFor, openRead, rescan: () => { need(); rescan(); },
+    startSweeper, stopSweeper, roomFor, openRead,
+    hold(ids) { for (const id of ids) sending.set(id, (sending.get(id) ?? 0) + 1); },
+    unhold(ids) { for (const id of ids) { const n = (sending.get(id) ?? 0) - 1; if (n > 0) sending.set(id, n); else sending.delete(id); } },
+    isHeld: (id) => sending.has(id), rescan: () => { need(); rescan(); },
     usage: () => { need(); return { count: usage.count, bytes: usage.bytes, staged: { ...usage.staged } }; },
   };
   return api;

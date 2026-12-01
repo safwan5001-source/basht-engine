@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 import { KINDS, OFFICE_KINDS } from "./files-store.js";
 
 /** The engine's caps (OpenClaw 2026.11.10: DEFAULT_INPUT_FILE_MAX_CHARS, INBOUND_FILE_EXTRACTION_DEFAULT_MAX_PAGES). */
@@ -13,7 +14,10 @@ export const ENGINE_PDF_MAX_PAGES = 20;
 /** clawpdf counts more characters than the engine's page assembly (lab L3): from this many on, the text MAY be cut. */
 export const TEXT_WARN_CHARS = 55_000;
 export const WARNING_CODES = Object.freeze(["text_truncated", "pages_truncated", "rows_truncated", "sheets_truncated", "scanned_unreadable", "scanned_images_only",
-  "ocr_used", "not_utf8_text", "formulas_uncached", "hidden_content", "external_links_ignored", "dde_neutralised"]);
+  "ocr_used", "not_utf8_text", "formulas_uncached", "hidden_content", "external_links_ignored", "dde_neutralised",
+  // review fix (B7): a text document saved as UTF-16 (BOM) or Windows-1256 (Excel's Arabic CSV) is accepted and sent to the engine
+  // re-encoded as UTF-8 (the original bytes are kept for download); not a loss of coverage
+  "transcoded"]);
 const ZIP_MAX_ENTRIES = 5000; // CONTRACT §1 (the extractor applies the full zip limits)
 const OLE_MAGIC = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
 const utf16 = (s) => Buffer.from(s, "utf16le");
@@ -24,6 +28,39 @@ const refuse = (code) => ({ error: code });
 export function readAll(file) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try { return fs.readFileSync(fd); } finally { fs.closeSync(fd); }
+}
+
+/**
+ * The text of a text document and how it was encoded: a BOM decides (UTF-8, UTF-16LE/BE); else strict UTF-8; else Windows-1256 when
+ * the result is plausible Arabic text (most non-ASCII characters Arabic letters, no control characters); else {error:"unsupported_type"}.
+ * NUL bytes (outside UTF-16) are binary. Returns {text, encoding, transcoded}.
+ */
+export function decodeText(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (b.length >= 2 && b[0] === 0xff && b[1] === 0xfe) return utf16Text(b.subarray(2), "utf-16le");
+  if (b.length >= 2 && b[0] === 0xfe && b[1] === 0xff) return utf16Text(b.subarray(2), "utf-16be");
+  if (b.includes(0)) return refuse("unsupported_type");
+  try { return { text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(b), encoding: "utf-8", transcoded: false }; } catch { /* not UTF-8 */ }
+  let t;
+  try { t = new TextDecoder("windows-1256", { fatal: true }).decode(b); } catch { return refuse("unsupported_type"); }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u0080-\u009f]/.test(t)) return refuse("unsupported_type");
+  const nonAscii = [...t].filter((c) => c.charCodeAt(0) > 0x7f);
+  const arabic = nonAscii.filter((c) => /[\u0600-\u06ff]/.test(c)).length;
+  if (!arabic || arabic / nonAscii.length < 0.6) return refuse("unsupported_type");
+  return { text: t, encoding: "windows-1256", transcoded: true };
+}
+function utf16Text(body, enc) {
+  if (body.length % 2) return refuse("unsupported_type");
+  let t;
+  try { t = new TextDecoder(enc, { fatal: true }).decode(body); } catch { return refuse("unsupported_type"); }
+  if (t.includes("\u0000")) return refuse("unsupported_type");
+  return { text: t, encoding: enc, transcoded: true };
+}
+/** The bytes a native text document is SENT to the engine as: UTF-8 (transcoded when needed; the stored original is never changed). */
+export function textForSend(buf) {
+  const d = decodeText(buf);
+  if (d.error) return d;
+  return { buf: d.transcoded ? Buffer.from(d.text, "utf8") : buf, transcoded: d.transcoded };
 }
 
 /** Names in a zip's central directory (bounded), or null when there is none to read. Never decompresses anything. */
@@ -79,15 +116,17 @@ export function sniffKind(buf, hint = null) {
     if (buf.includes(utf16("Workbook")) || buf.includes(utf16("Book"))) return agree("xls");
     return refuse("unsupported_type"); // doc, ppt, msg, … (never, CONTRACT §1)
   }
-  // text: no NUL anywhere (a binary renamed .txt), not markup the contract refuses (html, svg), not rtf
-  if (buf.includes(0)) return refuse("unsupported_type");
-  const head = buf.subarray(0, 4096).toString("latin1").replace(/^﻿|^\xef\xbb\xbf/, "");
+  // text: UTF-8, or UTF-16 with a BOM, or plausible Windows-1256 Arabic (decodeText); NUL bytes elsewhere = a binary renamed .txt;
+  // not markup the contract refuses (html, svg), not rtf
+  const dec = decodeText(buf);
+  if (dec.error) return dec;
+  const head = dec.text.slice(0, 4096).replace(/^\ufeff/, "");
   if (HTML_RE.test(head) || head.startsWith("{\\rtf")) return refuse("unsupported_type");
   if (hint === "pdf" || (hint !== null && OFFICE_KINDS.includes(hint))) return refuse("unsupported_type");
   if (hint === "json") return { kind: "json" };
   if (hint) return { kind: hint };
   // no hint: well-formed JSON (an object or an array) is json, anything else is plain text
-  if (/^\s*[[{]/.test(head)) { try { JSON.parse(buf.toString("utf8").replace(/^\ufeff/, "")); return { kind: "json" }; } catch { /* text */ } }
+  if (/^\s*[[{]/.test(head)) { try { JSON.parse(dec.text.replace(/^\ufeff/, "")); return { kind: "json" }; } catch { /* text */ } }
   return { kind: "txt" };
 }
 
@@ -104,16 +143,18 @@ export function cleanExtract(raw, kind) {
 }
 
 /**
- * The text pre-check (txt/md/csv/json): UTF-8 validity, character count, JSON well-formedness. Returns {extract} or {error}.
- * A JSON hint that does not parse is refused (corrupt); text that is not valid UTF-8 is accepted with `not_utf8_text`.
+ * The text pre-check (txt/md/csv/json): encoding (decodeText), character count, JSON well-formedness. Returns {extract} or {error}.
+ * A JSON hint that does not parse is refused (corrupt); UTF-16 / Windows-1256 text is accepted with `transcoded`; anything else that
+ * is not UTF-8 is refused (unsupported_type).
  */
 export function precheckText(buf, kind) {
-  let text; let utf8 = true;
-  try { text = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch { utf8 = false; text = new TextDecoder("utf-8").decode(buf); }
-  if (kind === "json") { try { JSON.parse(text.replace(/^﻿/, "")); } catch { return refuse("corrupt"); } }
+  const d = decodeText(buf);
+  if (d.error) return d;
+  const text = d.text;
+  if (kind === "json") { try { JSON.parse(text.replace(/^\ufeff/, "")); } catch { return refuse("corrupt"); } }
   const chars = text.length;
   const warnings = [];
-  if (!utf8) warnings.push("not_utf8_text");
+  if (d.transcoded) warnings.push("transcoded");
   if (chars >= TEXT_WARN_CHARS) warnings.push("text_truncated");
   return { extract: cleanExtract({ warnings, chars, charsRead: Math.min(chars, ENGINE_MAX_CHARS) }, kind) };
 }
@@ -138,6 +179,45 @@ export async function loadClawpdf(dirs = defaultClawpdfDirs()) {
     } catch { /* next */ }
   }
   return null;
+}
+
+/** The URL of clawpdf's module entry (for the worker), or null. Nothing is imported here. */
+export function findClawpdfUrl(dirs = defaultClawpdfDirs()) {
+  try { const u = import.meta.resolve?.("clawpdf"); if (typeof u === "string" && u.startsWith("file:")) return u; } catch { /* not resolvable from here */ }
+  for (const d of dirs) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8"));
+      if (pkg?.name !== "clawpdf") continue;
+      const entry = pkg.exports?.["."]?.import ?? pkg.exports?.["."]?.default ?? pkg.module ?? pkg.main;
+      if (typeof entry !== "string" || !fs.statSync(path.join(d, entry)).isFile()) continue;
+      return pathToFileURL(path.join(d, entry)).href;
+    } catch { /* next */ }
+  }
+  return null;
+}
+
+export const PDF_PRECHECK_TIMEOUT_MS = 20_000;
+/**
+ * Review fix 9: precheckPdf in a worker thread (module `libUrl`, i.e. clawpdf), bounded: after `timeoutMs` the worker is terminated and
+ * the answer is {error:"corrupt"} (a PDF that cannot be pre-checked in time is not accepted); a worker that dies or cannot load the
+ * library: {error:"engine_unavailable"}. The bytes are copied once into the worker (transferred, not shared).
+ */
+export function precheckPdfIsolated(buf, libUrl, { timeoutMs = PDF_PRECHECK_TIMEOUT_MS } = {}) {
+  return new Promise((resolve) => {
+    const ab = new Uint8Array(buf).buffer; // a private copy, transferred to the worker
+    let done = false; let timer = null;
+    let w;
+    const finish = (r) => { if (done) return; done = true; clearTimeout(timer); w?.terminate().catch(() => {}); resolve(r); };
+    try {
+      w = new Worker(new URL("./files-precheck-worker.js", import.meta.url), { workerData: { libUrl, buf: ab }, transferList: [ab],
+        resourceLimits: { maxOldGenerationSizeMb: 256 }, stdout: true, stderr: true });
+    } catch { finish({ error: "engine_unavailable" }); return; }
+    timer = setTimeout(() => finish({ error: "corrupt", timedOut: true }), timeoutMs);
+    timer.unref?.();
+    w.once("message", (r) => finish(r && (r.extract || r.error) ? r : { error: "engine_unavailable" }));
+    w.once("error", () => finish({ error: "engine_unavailable" }));
+    w.once("exit", () => finish({ error: "engine_unavailable" }));
+  });
 }
 
 /**

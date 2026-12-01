@@ -466,6 +466,9 @@ export function registerThreadRoutes(router, ctx) {
     // B7 (BASHT_FILES=on and the files routes open): `files` = up to 3 staged file ids. With files closed the field is not read
     // (exactly as before batch 7).
     const filesOn = ctx.files?.isOpen?.() === true;
+    // Review fix 4: files asked for while they are closed (flag off, store or taint unavailable, gate closed) are REFUSED, never dropped
+    // for a text-only turn. A body without `files` (or with an empty one) is handled exactly as before.
+    if (!filesOn && Array.isArray(req.body?.files) && req.body.files.length > 0) { reply(res, 400, "bad_request", { reason: FILE_SEND_REASON, filesReason: "files_unavailable" }); return null; }
     const fl = filesOn ? parseFileIds(req.body?.files) : { ids: [] };
     // B7 integration: a file problem is `reason: "bad_request"` (definite for the API, whose closed list is final) + the precise code
     const badFiles = (code) => reply(res, 400, "bad_request", { reason: FILE_SEND_REASON, filesReason: code });
@@ -488,11 +491,13 @@ export function registerThreadRoutes(router, ctx) {
     if (!body.fileIds?.length) return body;
     const p = ctx.files.prepare(body.fileIds, K);
     if (p.error) { reply(res, p.status, p.error, { ...(p.reason ? { reason: p.reason } : {}), ...(p.filesReason ? { filesReason: p.filesReason } : {}) }); return null; }
-    if (body.imageBytes + p.bytes > ctx.files.limits.maxTotalBytes) { reply(res, 413, "too_large", { reason: "files_too_large" }); return null; }
+    const refuse = (fn) => { p.release?.(); fn(); return null; };
+    // the message total: images + files by the rule of prepare (docs/BASHT_FILES.md "Message total")
+    if (body.imageBytes + p.bytes > ctx.files.limits.maxTotalBytes) return refuse(() => reply(res, 413, "too_large", { reason: "files_too_large" }));
     const message = p.footer ? (body.message.trim() ? `${body.message}\n\n${p.footer}` : p.footer) : body.message;
-    if (message.length > MAX_MESSAGE_CHARS) { bad(res, "bad_message"); return null; }
+    if (message.length > MAX_MESSAGE_CHARS) return refuse(() => bad(res, "bad_message"));
     return { ...body, message, attachments: [...body.attachments, ...p.attachments], files: p.files,
-      settle: () => ctx.files.markSent(p.records, K) };
+      settle: () => ctx.files.markSent(p.records, K), release: p.release };
   }
 
   /**
@@ -649,9 +654,11 @@ export function registerThreadRoutes(router, ctx) {
       if (s?.archived === true) return reply(res, 409, "archived");
       const sessionSha256 = s?.sessionId ? sha256(s.sessionId) : null;
       const full = withFiles(res, body, K); if (!full) return undefined;
-      if (!(await taintBefore(res, k, K, full))) return undefined;
-      remember(K, { tid: k.tid, at: now(), sessionSha256, bodySha256: body.bodySha256 });
-      return dispatch(res, k, K, full, sessionSha256);
+      try {
+        if (!(await taintBefore(res, k, K, full))) return undefined;
+        remember(K, { tid: k.tid, at: now(), sessionSha256, bodySha256: body.bodySha256 });
+        return await dispatch(res, k, K, full, sessionSha256);
+      } finally { full.release?.(); }
     });
   });
 
@@ -703,8 +710,10 @@ export function registerThreadRoutes(router, ctx) {
       if (r.found || r.wait === "ok" || r.wait === "error") return notAllowed("already_received");
       if (createdSince) return notAllowed("session_changed");
       const full = withFiles(res, body, K); if (!full) return undefined;
-      if (!(await taintBefore(res, k, K, full))) return undefined;
-      return dispatch(res, k, K, full, current, { resent: true });
+      try {
+        if (!(await taintBefore(res, k, K, full))) return undefined;
+        return await dispatch(res, k, K, full, current, { resent: true });
+      } finally { full.release?.(); }
     });
   });
 

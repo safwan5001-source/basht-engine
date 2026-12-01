@@ -62,7 +62,7 @@ the engine's `files.v1`; the web needs the API's capability).
 ## 4. Production canary D9 (owner turn, independent conversation, on the real runtime)
 
 Benign set (every kind reaches the model and is read with correct coverage):
-- [ ] txt, md, csv (UTF-8 and Windows-1256 → `not_utf8_text`), json; pdf short; pdf > 20 pages (`pages_truncated`, footer offers
+- [ ] txt, md, csv (UTF-8; Windows-1256 and UTF-16 Arabic CSV → `transcoded`, sent as UTF-8), json; pdf short; pdf > 20 pages (`pages_truncated`, footer offers
       `basht-extract <id>`; the agent continues with `--cursor`); scanned Arabic PDF (`scanned_images_only` + OCR `ocr_used`, amounts
       marked «تحقق»); docx, xlsx (several sheets, a hidden sheet → `hidden_content`), pptx, xls.
 - [ ] Limits: 15,000,000 bytes accepted, 15,000,001 refused (`too_large`); 3 files per message; 18 MiB total refused above.

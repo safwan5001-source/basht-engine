@@ -138,7 +138,7 @@ test("sweeper: only its own names in app-staging, by age; never app-files, never
   assert.ok(fs.existsSync(live.partPath), "an upload in flight is never swept");
   assert.ok(fs.existsSync(media), "engine media untouched");
   assert.ok(s.get(sent.id), "a sent file is permanent");
-  live.abort(); assert.ok(!fs.existsSync(live.partPath));
+  await live.abort(); assert.ok(!fs.existsSync(live.partPath));
 });
 
 test("remove: original, derivative and metadata, staged or sent; idempotent; usage follows; rescan rebuilds the counters", async () => {

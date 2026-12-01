@@ -44,7 +44,7 @@ function fakeExtractor(o = {}) {
   return x;
 }
 
-async function bridge({ files = true, threads = true, gate = OPEN_GATE, extractor, pdfLib = fakePdfLib, now, signing, stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "basht-files-")), extractWaitMs, markTainted, outbox } = {}) {
+async function bridge({ files = true, threads = true, gate = OPEN_GATE, extractor, pdfLib = fakePdfLib, now, signing, stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "basht-files-")), extractWaitMs, markTainted, outbox, extraDeps = {} } = {}) {
   const link = fakeLink(); const writeLink = fakeWriteLink();
   const rawSend = writeLink.chatSend.bind(writeLink);
   writeLink.chatSend = async (p) => { const ack = await rawSend(p); const q = `agent:main:${p.sessionKey}`; link.sessions[q] ??= { key: q, sessionId: `sid-${p.sessionKey}` }; return ack; };
@@ -59,7 +59,7 @@ async function bridge({ files = true, threads = true, gate = OPEN_GATE, extracto
   const router = createAppBridge({ token: APP_TOKEN, gatewayUrl: "http://gw.invalid", gatewayToken: "synthetic-gateway-token-0123456789abcdef",
     configPath: "/nonexistent/openclaw.json", fetchImpl, gatewayCall: async () => ({ ok: true }), link, writeLink, stateDir, env, threadsGate: gate, recentAcceptMs: 0,
     ...(now ? { now } : {}), ...(signing ? { signing } : {}),
-    filesDeps: { pdfLib, sweeper: false, ...(extractor ? { extractor } : {}), ...(extractWaitMs !== undefined ? { extractWaitMs } : {}), ...(markTainted ? { markTainted } : {}), ...(outbox ? { outbox } : {}) } });
+    filesDeps: { pdfLib, sweeper: false, ...(extractor ? { extractor } : {}), ...(extractWaitMs !== undefined ? { extractWaitMs } : {}), ...(markTainted ? { markTainted } : {}), ...(outbox ? { outbox } : {}), ...extraDeps } });
   const app = express(); app.use("/app/v1", router);
   const server = http.createServer(app);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -94,12 +94,13 @@ test("flag off: /files* is 404 like an old engine, nothing advertised, no /statu
     }
     assert.equal((await b.upload(Buffer.from("x"))).status, 404);
     assert.ok(!fs.existsSync(b.staging) && !fs.existsSync(b.store), "no store is created");
-    // a thread send carrying `files` is handled exactly as before batch 7 (the field is not read)
+    // review fix 4: a thread send carrying files is REFUSED (definite), never sent text-only; without `files` nothing changes
     const r = await send(b, K1, { files: [A] });
-    assert.equal(r.status, 202); assert.equal(b.writeLink.sends[0].attachments.length, 0);
-    assert.equal(r.json.files, undefined);
-    // legacy /send ignores the field, as before
-    assert.equal((await b.call("POST", "/send", { message: "hi", files: [A] })).status, 202);
+    assert.deepEqual([r.status, r.json], [400, { ok: false, error: "bad_request", reason: "bad_request", filesReason: "files_unavailable" }]);
+    assert.equal(b.writeLink.sends.length, 0);
+    assert.equal((await send(b, K2, { files: [] })).status, 202, "an empty list is no files");
+    assert.equal((await b.call("POST", "/send", { message: "hi", files: [A] })).json.error, "files_not_supported");
+    assert.equal((await b.call("POST", "/send", { message: "hi" })).status, 202);
   } finally { await b.close(); }
 });
 
@@ -236,7 +237,7 @@ test("upload by bytes, never by name or declared type: the closed refusal list",
     }
     assert.deepEqual(fs.readdirSync(b.staging), [], "nothing of a refused upload stays");
     const cp1256 = await b.upload(Buffer.from([0xc7, 0xe1, 0xd3, 0xe1, 0xc7, 0xe3]), "?kind=csv");
-    assert.equal(cp1256.status, 201); assert.deepEqual(cp1256.json.extract.warnings, ["not_utf8_text"]);
+    assert.equal(cp1256.status, 201); assert.deepEqual(cp1256.json.extract.warnings, ["transcoded"]);
     const pdf = await b.upload(makePdf(Array.from({ length: 22 }, (_, i) => `p${i}`)));
     assert.equal(pdf.status, 201);
     assert.deepEqual([pdf.json.file.kind, pdf.json.extract.pages, pdf.json.extract.pagesRead, pdf.json.extract.warnings], ["pdf", 22, 20, ["pages_truncated"]]);
@@ -552,5 +553,86 @@ test("derived text bound (lab L10): <= 60,000 UTF-16 units incl. the BASHT line,
     assert.deepEqual(r.json.extract.warnings, ["text_truncated"]);
     const stored = fs.readFileSync(path.join(b.staging, `${r.json.file.id}.ready.md`), "utf8");
     assert.ok(stored.length <= DERIVED_MAX_CHARS && stored.endsWith("original document is longer]"));
+  } finally { await b.close(); }
+});
+
+// ---------------------------------------------------------------- review fixes (b7-engine fd42aa8) ---------------------------------
+
+test("review fix 3: 3 Office files with many warnings + an owner text of 7,000 characters: the footer stays <= 900 and the send goes out", async () => {
+  const many = ["hidden_content", "formulas_uncached", "external_links_ignored", "dde_neutralised", "sheets_truncated", "rows_truncated", "text_truncated",
+    "ocr_used", "scanned_images_only", "pages_truncated"];
+  const x = fakeExtractor({ result: ({ outDir }) => { const d = path.join(outDir, "d.md"); fs.writeFileSync(d, "# t\n"); return { ok: true, derivativePath: d, meta: { warnings: many, truncated: true, nextCursor: "x12:1234567" } }; } });
+  const b = await bridge({ extractor: x });
+  try {
+    const ids = [];
+    for (let i = 0; i < 3; i++) ids.push((await b.upload(xlsx({ [`xl/p${i}.xml`]: String(i) }))).json.file.id);
+    const owner = "ن".repeat(7000);
+    const r = await send(b, K1, { files: ids }, owner);
+    assert.equal(r.status, 202, JSON.stringify(r.json));
+    const msg = b.writeLink.sends.at(-1).message;
+    assert.ok(msg.length <= 8000, String(msg.length));
+    const footer = msg.slice(owner.length + 2);
+    assert.ok(footer.length <= 900, String(footer.length));
+    for (const id of ids) assert.ok(footer.includes(`basht-extract ${id}`));
+  } finally { await b.close(); }
+});
+
+test("review fix 4: files asked for while closed are refused definitively (flag off, gate closed, store failure, taint unavailable); no files = unchanged", async () => {
+  const closedGate = { isOpen: () => false, reason: () => "not_verified_yet", status: () => ({ state: "failed", verified: false, reason: "not_verified_yet", checks: [] }) };
+  const notADir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "basht-files-")), "state-is-a-file"); fs.writeFileSync(notADir, "x");
+  const causes = [["flag off", { files: false }], ["store failure", { stateDir: notADir }], ["taint unavailable", { extraDeps: { requireTaint: true } }]];
+  for (const [label, opts] of causes) {
+    const b = await bridge(opts);
+    try {
+      if (label !== "flag off") assert.equal((await b.call("GET", "/status")).json.files.open, false, label);
+      const r = await send(b, K1, { files: [A] });
+      assert.deepEqual([r.status, r.json], [400, { ok: false, error: "bad_request", reason: "bad_request", filesReason: "files_unavailable" }], label);
+      assert.equal(b.writeLink.sends.length, 0, label);
+      assert.equal((await send(b, K2, {}, "text only")).status, 202, `${label}: without files unchanged`);
+    } finally { await b.close(); }
+  }
+  // gate closed: /threads/* itself is closed (404 threads_unavailable) before any body is read: also a definite refusal
+  const g = await bridge({ gate: closedGate });
+  try {
+    const r = await send(g, K1, { files: [A] });
+    assert.equal(r.status, 404); assert.equal(r.json.error, "threads_unavailable");
+    assert.equal(g.writeLink.sends.length, 0);
+  } finally { await g.close(); }
+});
+
+test("review fix 5: the combined images + files total is enforced (files alone fit, an image on top does not)", async () => {
+  const b = await bridge();
+  try {
+    const ids = [];
+    for (let i = 0; i < 3; i++) ids.push((await b.upload(Buffer.alloc(6_000_000, 0x61 + i), "?kind=txt")).json.file.id);
+    const img = Buffer.concat([PNG, Buffer.alloc(1_000_000, 2)]).toString("base64"); // 18,000,000 + ~1,000,048 > 18,874,368
+    const r = await send(b, K1, { files: ids, images: [{ mime: "image/png", data: img }] });
+    assert.deepEqual([r.status, r.json.error, r.json.reason], [413, "too_large", "files_too_large"]);
+    assert.equal(b.writeLink.sends.length, 0);
+    for (const id of ids) assert.equal((await b.call("GET", `/files/${id}/meta`)).json.file.state, "staged", "a refused send leaves them staged");
+    assert.equal((await send(b, K2, { files: ids })).status, 202, "the files alone fit");
+  } finally { await b.close(); }
+});
+
+test("review (encodings): Windows-1256 and UTF-16 Arabic CSVs are accepted as transcoded, downloaded as uploaded, sent as UTF-8", async () => {
+  const b = await bridge();
+  try {
+    const ar = "الاسم,المبلغ\nمحمد,100\n";
+    const cp1256 = Buffer.from([0xc7, 0xe1, 0xc7, 0xd3, 0xe3, 0x2c, 0xc7, 0xe1, 0xe3, 0xc8, 0xe1, 0xdb, 0x0a]);
+    const u16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(ar, "utf16le")]);
+    const ids = [];
+    for (const body of [cp1256, u16]) {
+      const r = await b.upload(body, "?ext=csv");
+      assert.equal(r.status, 201, JSON.stringify(r.json));
+      assert.deepEqual([r.json.file.kind, r.json.extract.warnings], ["csv", ["transcoded"]]);
+      assert.ok((await b.call("GET", `/files/${r.json.file.id}`)).buf.equals(body), "the original bytes are kept");
+      ids.push(r.json.file.id);
+    }
+    assert.equal((await b.upload(Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]), "?ext=csv")).json.error, "unsupported_type", "Latin-1, not Arabic: refused");
+    assert.equal((await send(b, K1, { files: ids })).status, 202);
+    const atts = b.writeLink.sends.at(-1).attachments;
+    assert.equal(Buffer.from(atts[0].content, "base64").toString("utf8"), "الاسم,المبلغ\n");
+    assert.equal(Buffer.from(atts[1].content, "base64").toString("utf8"), ar);
+    assert.ok(!b.writeLink.sends.at(-1).message.includes("transcoded"), "not a coverage loss: no footer for it");
   } finally { await b.close(); }
 });

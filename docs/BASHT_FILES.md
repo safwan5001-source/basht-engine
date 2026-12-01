@@ -8,12 +8,17 @@ are listed in `docs/B7-ENG1-CONTRACT-CHANGES.md`.
 | Variable | Value | Effect |
 |---|---|---|
 | `BASHT_FILES` | `on` (exact) | the files routes exist, `files` on a thread send is read, `/status` says so |
-| `BASHT_FILES` | anything else / unset | **exactly the behaviour before B7**: `/files*` is 404 `not_found`, no capability id, no `/status` field, `files` in a send body is not read, no store is created |
+| `BASHT_FILES` | anything else / unset | the behaviour before B7: `/files*` is 404 `not_found`, no capability id, no `/status` field, no store is created; a body **without** `files` is byte-identical; a non-empty `files` array is refused (review fix 4, below) |
 
 The routes are also closed (404 `files_unavailable` + `reason`) while the independent conversations are not open (`BASHT_THREADS=on` and
 the readiness gate verified: `reason: "threads_unavailable"`), or when the state dir is missing/unusable (`no_state_dir`,
-`store_unavailable`). Files travel **only** on threads; with the flag on, legacy `POST /send` with a `files` field answers
-400 `files_not_supported` (never silently dropped).
+`store_unavailable`, `taint_unavailable`). Files travel **only** on threads; legacy `POST /send` with a `files` field (flag on), or with a
+non-empty `files` array (flag off), answers 400 `files_not_supported` (never silently dropped).
+
+**Files asked for while closed are refused, never dropped (review fix 4).** A thread send whose `files` is a non-empty array while the files
+routes are not open — flag off, store unusable, taint mark unavailable — answers 400 `{error:"bad_request", reason:"bad_request",
+filesReason:"files_unavailable"}` and writes nothing (with the readiness gate closed, every `/threads/*` is already 404 `threads_unavailable`).
+A send without `files` (or with `[]`) is handled exactly as before.
 
 No other variable. Limits are constants (below).
 
@@ -23,7 +28,9 @@ No other variable. Limits are constants (below).
 |---|---|---|
 | per file (raw) | 15,000,000 B | `POST /files` (`Content-Length`), send |
 | files per turn | 3 | send |
-| raw total per turn (files + images) | 18,874,368 B (18 MiB) | send; the write link's frame check (`maxPayload − 4096`) stays the last gate |
+| message total per turn (images + files, rule below) | 18,874,368 B (18 MiB) | send (and the API, same rule); the write link's frame check (`maxPayload − 4096`) stays the last gate |
+| footer lines of a send | ≤ 900 characters (warning lists shortened); the API reserves 1,000 of the 8,000 message characters when files are attached | send |
+| PDF pre-check | worker thread, ≤ 20 s, then `corrupt` | upload |
 | attachments per turn (images + files) | 8 | send (= write link `MAX_ATTACHMENTS`) |
 | staged lifetime | 24 h (`expired` after; swept) | store |
 | incomplete upload | 1 h (swept) | store |
@@ -40,7 +47,14 @@ No other variable. Limits are constants (below).
 pptx xls`; anything else ignored) only picks among text kinds and never overrides the bytes (B7 integration). ENG-1's strict `?kind=` hint
 is still accepted and must agree with the bytes. Refused: macro parts (`vbaProject.bin`, activeX, `_VBA_PROJECT`) → `macro_rejected`; OLE `EncryptedPackage` →
 `encrypted`; legacy doc/ppt, plain zip, xlsb, html, svg, rtf, binaries → `unsupported_type`; `..`/absolute zip names → `unsafe`. The full zip/XML
-limits are the extractor's (ENG-2). Text that is not valid UTF-8 is accepted with warning `not_utf8_text`.
+limits are the extractor's (ENG-2).
+
+**Text encodings (review fix).** A BOM decides (UTF-8, UTF-16LE, UTF-16BE); otherwise strict UTF-8; otherwise Windows-1256 when the decoded
+text is plausible Arabic (≥ 60 % of the non-ASCII characters Arabic letters, no control characters); anything else is refused
+`unsupported_type` (no more `not_utf8_text` acceptance). UTF-16 and Windows-1256 documents (Excel's Arabic CSV) get the warning
+**`transcoded`**: they are SENT to the engine as UTF-8 (`doc-<n>.<ext>`), while the original bytes are kept and downloaded unchanged.
+`transcoded` is not a loss of coverage: it never appears in a footer and does not set `truncated`; the app should show it to the owner
+("converted to UTF-8").
 
 ## Store (CONTRACT §2.1) — `src/files-store.js`
 
@@ -88,13 +102,26 @@ filename*=UTF-8''<name>` (`?name=` basename, control/bidi removed, ≤ 120), `no
 ### `Extract` (CONTRACT §2.3)
 `{kind, truncated, warnings[], pages?, pagesRead?, chars?, charsRead?, textLayer?, sheets?, rows?, slides?, nextCursor?}`; codes from the
 closed list only (anything else an extractor returns is dropped). PDF pre-check with clawpdf (the engine's own PDFium library, loaded from the
-OpenClaw installation): `pages_truncated` (> 20 pages), `text_truncated` (≥ 55,000 chars), `scanned_images_only` (no text layer). Text:
-`text_truncated` ≥ 55,000, `not_utf8_text`. Office: the extractor's meta; the bridge adds `text_truncated` if it has to cut the derivative.
+OpenClaw installation) **in a worker thread with a 20 s timeout** (review fix 9: a crafted PDF can never stall the engine's event loop; a
+pre-check that times out answers `corrupt`, a worker that dies or cannot load the library `engine_unavailable`): `pages_truncated` (> 20 pages), `text_truncated` (≥ 55,000 chars), `scanned_images_only` (no text layer). Text:
+`text_truncated` ≥ 55,000, `transcoded`. Office: the extractor's meta; the bridge adds `text_truncated` if it has to cut the derivative.
 
 ## Thread send with files
 
 `POST /threads/:tid/send {message, clientMsgId, images?, files?: [id ≤ 3]}` (and the resend, which must carry the same ids). Inside the send
-mutex: each id must exist, be `staged` and not expired (or already sent **with this clientMsgId** — a resend); total ≤ 18 MiB. Attachments
+mutex: each id must exist, be `staged` and not expired (or already sent **with this clientMsgId** — a resend); total ≤ 18 MiB. Expiry is
+checked once, there; from then until the send is answered the ids are held, and the sweeper never removes a held id (review fix 8).
+
+**Message total (the rule the API applies too, review fix 5):** the sum of the decoded image bytes, plus for each file of a NATIVE kind
+(pdf, txt, md, csv, json) its ORIGINAL stored size (also when its OCR text is what is sent, and before any UTF-8 transcoding), plus for each
+Office file (docx, xlsx, pptx, xls) the byte size of the derived text actually sent; must be ≤ 18,874,368. Above it: 413 `too_large`
+`files_too_large`, nothing written, files stay `staged`. (A transcoded text can be up to ~2× its original in UTF-8: the write link's frame
+check remains the final gate, 413 `frame_too_large`.)
+
+**Footer cap (review fix 3):** all footer lines together are ≤ 900 characters. When longer, every line's warning list is shortened with the
+same cap, from the full list down to none (`*_truncated` codes first, the rest counted as `+N`); the coverage word and the `basht-extract`
+command are always kept. The API refuses owner text above 8,000 − 1,000 characters when files are attached, so owner text + `\n\n` +
+footer always fits the write link's 8,000. Attachments
 after the images: native kinds `{type:"file", mimeType, fileName:"doc-<n>.<ext>", content}`, Office (and OCR'd PDF) `doc-<n>.md`
 (`text/markdown`) from the derivative. Footer lines after the owner's words (B7 integration, ENG-2's wording: never a filesystem path,
 never the owner's file name; `footerLine()` in `src/app-bridge-files.js`):
@@ -128,7 +155,33 @@ extractor). `files = {open, reason?, usage:{count, bytes}}`.
 | `extractor` | ENG-2 `src/office-extract.js` | `({path, kind, outDir}) → {ok, derivativePath?, meta: Extract, error?}` or `{extract, capabilities() → {office, ocr}}`; `kind` ∈ docx/xlsx/pptx/xls, and `pdf` for OCR of a scanned PDF when `ocr` is true; writes only in `outDir` (bridge-made temp dir, removed after) | none: Office refused `unsupported_type`, not advertised |
 | `markTainted` | ENG-3 | `(qualifiedSessionKey, {reason:"files", untilMs})`, awaited BEFORE chat.send of a turn with files (window 2 h), again at the run's end with end + 15 min; a throw refuses the send | no-op |
 | `outbox` | ENG-3 | `{extractOutboxFiles(text) → {text, files:[{ref(32 hex), name, mime, size}]}, openOutboxFile(ref) → Promise<{fh, size, mime, name} \| {error}>}`; used for thread assistant rows (history, live text) and `/threads/:tid/media` (ref must be named by that message) | none |
-| `pdfLib` | — | clawpdf module or loader | resolved from the OpenClaw install |
+| `pdfLib` | — | a module URL (worker, the production path), or a module object / loader (in-process, tests only) | clawpdf's URL resolved from the OpenClaw install, run in a worker |
+| `pdfTimeoutMs` | — | the worker's pre-check bound | 20,000 |
+
+## Error table (exact, closed; every answer below is DEFINITE: nothing was stored or sent)
+
+| Route | Status | `error` | `reason` / extra |
+|---|---|---|---|
+| `POST /files` | 411 | `bad_request` | `length_required` |
+| `POST /files` | 400 | `bad_request` | `bad_idem`, `bad_digest`, `digest_mismatch`, `incomplete` (client cut the body) |
+| `POST /files` | 400 | `empty` | |
+| `POST /files` | 409 | `conflict` | `idem_reused` |
+| `POST /files` | 413 | `too_large` | |
+| `POST /files` | 415 | `unsupported_type` | |
+| `POST /files` | 422 | `macro_rejected`, `encrypted`, `corrupt`, `unsafe` | |
+| `POST /files` | 429 | `busy` | `retryAfterMs`, `retryAfter` (s) |
+| `POST /files` | 429 | `rate_limited` | |
+| `POST /files` | 503 | `engine_unavailable` | |
+| `POST /files` | 507 | `quota`, `storage` | |
+| `POST /files` | 401 | `bad_signature` / `unauthorized` | |
+| `/files*` | 404 | `files_unavailable` | `reason`: `threads_unavailable`, `no_state_dir`, `store_unavailable`, `taint_unavailable` |
+| `GET/DELETE /files/:id` | 400 | `bad_request` | `bad_id` |
+| `GET /files/:id[/meta]` | 404 | `not_found` | |
+| thread send/resend | 400 | `bad_request` | `reason:"bad_request"` + `filesReason`: `files_unavailable`, `bad_files`, `too_many_files`, `file_not_found`, `file_expired`, `file_not_staged`, `too_many_attachments`, `engine_attachment` |
+| thread send/resend | 400 | `bad_request` | `bad_message` (owner text + footer > 8,000) |
+| thread send/resend | 413 | `too_large` | `files_too_large`, `file_too_large`, `frame_too_large`, `image_too_large` |
+| thread send/resend | 503 | `not_written` | `taint_failed`, `engine_storage` |
+| legacy `/send` | 400 | `files_not_supported` | |
 
 ## Logs
 

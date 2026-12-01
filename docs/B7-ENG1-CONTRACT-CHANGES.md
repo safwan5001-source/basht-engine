@@ -16,8 +16,10 @@ Each item: what was built, why. None is imposed on another package silently; ite
    busy/rate_limited 429 (`busy` carries `retryAfter` in **seconds**), quota/storage 507, engine_unavailable 503. `expiresAt` is ms epoch.
 7. **`?kind=` hint.** Bytes cannot tell txt/md/csv apart: the API may pass `?kind=` (from the extension it saw); it only chooses among text
    kinds and must agree with the bytes otherwise (a mismatch is `unsupported_type`). Without it: json if it parses, else txt. **API**.
-8. **Text kinds that are not UTF-8** (e.g. Windows-1256 CSV) are accepted with `not_utf8_text` (the engine reads them anyway) rather than
-   refused; NUL bytes are refused as binary.
+8. **Text kinds that are not UTF-8** (review fix, supersedes the first version): UTF-16 with a BOM and plausible Windows-1256 Arabic are
+   accepted with the NEW warning code `transcoded` (not in CONTRACT §2.3's list) and sent to the engine as UTF-8; the original bytes are
+   kept. Any other non-UTF-8 text is refused `unsupported_type`; NUL bytes outside UTF-16 are binary. `not_utf8_text` is no longer emitted
+   by the bridge. **API/WEB**: show `transcoded` ("converted to UTF-8"); it is not a coverage loss.
 9. **Text warning threshold.** 55,000 characters for text kinds as for PDF (§2.3 states it for PDF), so the warning is conservative.
 10. **PDF without the pre-check library.** If clawpdf cannot be loaded from the OpenClaw installation, PDF uploads answer 503
     `engine_unavailable` and `pdf` is left out of `attachments.files.kinds`, rather than accepting a PDF whose truncation cannot be told
@@ -45,3 +47,7 @@ Each item: what was built, why. None is imposed on another package silently; ite
     (503 `not_written` `taint_failed`, definite). **ENG-3**: the guard must treat a present mark as tainted until `untilMs`.
 20. **Engine-side quota.** No hard cap on the permanent store (§5: the owner deletes); staged bytes ≤ 1 GiB (`quota`) and ≥ 512 MiB free on
     the volume (`storage`). Daily quota stays at the API.
+21. **Review fixes (b7-engine fd42aa8).** Files asked for while closed (flag off included) are refused (400 `bad_request`,
+    `filesReason: files_unavailable`; legacy `/send` 400 `files_not_supported`) instead of being ignored. The footer is capped at 900
+    characters (the API reserves 1,000 of 8,000). The message total counts native kinds by original size and Office by derived size
+    (docs/BASHT_FILES.md "Message total"). The PDF pre-check runs in a worker with a 20 s bound (timeout → `corrupt`).
