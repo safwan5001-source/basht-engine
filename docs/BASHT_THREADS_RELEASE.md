@@ -779,7 +779,9 @@ every gateway start. A variable change is a redeploy, so the §11 gate applies (
   or an unexpected value writes nothing; a failed write or an invalid config puts back exactly the prior values. Log lines:
   `[protection-plugins] on: applied (…)` or `already in place`, then `[agent-admin-tools] deny: …`.
 - **Off (rollback):** `BASHT_PROTECTION_PLUGINS=off` and `BASHT_AGENT_ADMIN_TOOLS=allow` (the exact D-B4-12 rollback), redeploy.
-  The entries get `enabled:false`; the load paths stay (BUG-3). Afterwards the variables can be removed (unset = no change).
+  The entries get `enabled:false`, and a listed plugin file with no entry (which OpenClaw loads and enables by default) gets
+  `{"enabled":false}`; the load paths stay (BUG-3). A disable that fails does not undo the others (`off: INCOMPLETE …` in the log).
+  Afterwards the variables can be removed (unset = no change).
 - **W2-P checks on the real runtime (each must hold, else Off):** the gateway lists 24 plugins with `basht-resume-guard` and
   `basht-thread-tools`; `agent-admin-tools status` `adminToolsDenied:true`; no `Daftra read allowlist unavailable`; the owner's
   ordinary turns on the configured model (codex) answer with no approval prompt; coding in the workspace (write/edit/apply_patch/exec)

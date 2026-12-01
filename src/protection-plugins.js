@@ -6,11 +6,12 @@
 //   "on"   plugins.load.paths gains the two plugin files (merged, other entries kept, order kept), and the entries are set to
 //          basht-resume-guard {"enabled":true,"hooks":{"allowConversationAccess":true}} and basht-thread-tools {"enabled":true};
 //          then `openclaw config validate`. Every value is read first; a value already right is not written.
-//   "off"  each entry that exists and is not disabled gets `enabled: false` (the load paths stay: removing a path while its entry
-//          exists makes the config invalid, BUG-3). Nothing else changes.
+//   "off"  each entry that exists and is not disabled gets `enabled: false`; a listed plugin file with NO entry (loaded and enabled
+//          by default) gets {"enabled":false}. The load paths stay (removing a path while its entry exists is BUG-3). A disable that
+//          fails does not undo the others (the rollback never re-enables anything).
 // Failure handling: a read that fails, or a value that is not what the procedure expects, stops BEFORE any write. A failed write or
 // an invalid config after "on" puts back every value this run changed, in reverse order (exact prior values; a key that was unset
-// is unset again), and logs it. Never throws: the gateway always starts.
+// is unset again; the paths are left if an entry could not be put back), and logs it. Never throws: the gateway always starts.
 import { parseConfigGet } from "./agent-admin-tools.js";
 
 export const PROTECTION_PLUGINS_ENV = "BASHT_PROTECTION_PLUGINS";
@@ -82,11 +83,21 @@ export function planProtection(mode, current, appDir = "/app") {
     return { writes };
   }
   if (mode === "off") {
-    for (const id of Object.keys(ENTRY_VALUES)) {
+    // review: a load path with NO entry is loaded AND enabled by default (OpenClaw 2026.11.10), so "off" also reads the paths and
+    // gives each listed plugin file without an entry an explicit {"enabled":false}
+    const p = current[LOAD_PATHS];
+    if (!p || p.state === "error") return { stop: `${LOAD_PATHS} could not be read (${p?.why ?? "no answer"})` };
+    const listed = p.state === "unset" ? [] : p.value;
+    if (!isStringList(listed)) return { stop: `${LOAD_PATHS} is not a JSON array of strings` };
+    const files = pluginFiles(appDir);
+    for (const [i, id] of Object.keys(ENTRY_VALUES).entries()) {
       const key = `plugins.entries.${id}`;
       const e = current[key];
       if (!e || e.state === "error") return { stop: `${key} could not be read (${e?.why ?? "no answer"})` };
-      if (e.state === "unset") continue;
+      if (e.state === "unset") {
+        if (listed.includes(files[i])) writes.push({ path: key, value: { enabled: false }, prior: e });
+        continue;
+      }
       if (!isPlainObject(e.value)) return { stop: `${key} is not a JSON object` };
       if (e.value.enabled === false) continue;
       writes.push({ path: `${key}.enabled`, value: false, prior: e.value.enabled === undefined ? { state: "unset" } : { state: "value", value: e.value.enabled } });
@@ -96,10 +107,12 @@ export function planProtection(mode, current, appDir = "/app") {
   return { writes: [] };
 }
 
-/** Put back what this run changed, newest first. Returns the paths that could not be restored. */
+/** Put back what this run changed, newest first. Returns the paths that could not be restored. Once an entry could not be put back,
+ * the load paths are left as they are (an entry without its path is the invalid shape BUG-3 describes). */
 async function restore(run, done, log) {
   const failed = [];
   for (const w of [...done].reverse()) {
+    if (w.path === LOAD_PATHS && failed.length) { failed.push(`${w.path} (left: an entry could not be put back)`); continue; }
     const r = w.prior.state === "unset" ? await unset(run, w.path) : await setJson(run, w.path, w.prior.value);
     if (r?.code !== 0) failed.push(w.path);
   }
@@ -118,8 +131,9 @@ export async function applyProtectionPlugins(run, env = process.env, log = conso
     return { mode: null, changed: false, written: [] };
   }
   const done = [];
+  const failedOff = [];
   try {
-    const keys = mode === "on" ? [LOAD_PATHS, ...Object.keys(ENTRY_VALUES).map((id) => `plugins.entries.${id}`)] : Object.keys(ENTRY_VALUES).map((id) => `plugins.entries.${id}`);
+    const keys = [LOAD_PATHS, ...Object.keys(ENTRY_VALUES).map((id) => `plugins.entries.${id}`)];
     const current = {};
     for (const k of keys) current[k] = await read(run, k);
     const plan = planProtection(mode, current, appDir);
@@ -128,6 +142,8 @@ export async function applyProtectionPlugins(run, env = process.env, log = conso
     for (const w of plan.writes) {
       const r = await setJson(run, w.path, w.value);
       if (r?.code !== 0) {
+        // "off" is the rollback: a disable already done is kept (never re-enabled), the rest is still attempted
+        if (mode === "off") { failedOff.push(w.path); continue; }
         log.warn?.("protection-plugins", `${mode}: config set ${w.path} failed (exit=${r?.code}); putting back ${done.length} earlier change(s)`);
         await restore(run, done, log);
         return { mode, changed: false, written: [], error: `config set ${w.path} exit ${r?.code}` };
@@ -143,6 +159,10 @@ export async function applyProtectionPlugins(run, env = process.env, log = conso
       }
     }
     const written = done.map((w) => w.path);
+    if (failedOff.length) {
+      log.warn?.("protection-plugins", `off: INCOMPLETE, could not write ${failedOff.join(", ")} (done: ${written.join(", ") || "none"})`);
+      return { mode, changed: written.length > 0, written, error: `config set failed: ${failedOff.join(", ")}` };
+    }
     log.info?.("protection-plugins", `${mode}: applied (${written.join(", ")})`);
     return { mode, changed: true, written };
   } catch (err) {

@@ -89,16 +89,20 @@ test("on: a failed write or an invalid config puts back EXACTLY what was there (
   }
 });
 
-test("off: disables existing enabled entries only; paths stay (BUG-3); absent entries and already-disabled ones are left alone", async () => {
+test("off: disables enabled entries; a LISTED plugin file with no entry (enabled by default) gets {enabled:false}; paths stay (BUG-3)", async () => {
   const f = fakeClaw({ plugins: { load: { paths: [G, T] }, entries: { [GUARD_ID]: { enabled: true, hooks: { allowConversationAccess: true } } } } });
-  const r = await applyProtectionPlugins(f.run, { BASHT_PROTECTION_PLUGINS: "off" }, quiet);
-  assert.deepEqual(r.written, [`plugins.entries.${GUARD_ID}.enabled`]);
+  const r = await applyProtectionPlugins(f.run, { BASHT_PROTECTION_PLUGINS: "off" }, quiet, { appDir: "/app" });
+  assert.deepEqual(r.written, [`plugins.entries.${GUARD_ID}.enabled`, `plugins.entries.${THREAD_TOOLS_ID}`]);
   assert.equal(f.cfg.plugins.entries[GUARD_ID].enabled, false);
   assert.deepEqual(f.cfg.plugins.entries[GUARD_ID].hooks, { allowConversationAccess: true });
-  assert.equal(f.cfg.plugins.entries[THREAD_TOOLS_ID], undefined);
+  assert.deepEqual(f.cfg.plugins.entries[THREAD_TOOLS_ID], { enabled: false });
   assert.deepEqual(f.cfg.plugins.load.paths, [G, T]);
+  // a file that is NOT listed and has no entry is not loaded: nothing to write
+  const g = fakeClaw({ plugins: { load: { paths: ["/data/x.mjs"] } } });
+  assert.equal((await applyProtectionPlugins(g.run, { BASHT_PROTECTION_PLUGINS: "off" }, quiet, { appDir: "/app" })).changed, false);
+  assert.equal(g.writes().length, 0);
   const again = fakeClaw(f.cfg);
-  assert.equal((await applyProtectionPlugins(again.run, { BASHT_PROTECTION_PLUGINS: "off" }, quiet)).changed, false);
+  assert.equal((await applyProtectionPlugins(again.run, { BASHT_PROTECTION_PLUGINS: "off" }, quiet, { appDir: "/app" })).changed, false);
   assert.equal(again.writes().length, 0);
 });
 
@@ -109,6 +113,7 @@ test("off then on round-trips to the enabled state; planProtection is pure", () 
   assert.equal(p.writes.length, 3);
   assert.deepEqual(cur, snapshot);
   assert.deepEqual(planProtection("off", cur).writes, []);
+  assert.ok(planProtection("off", { ...cur, [LOAD_PATHS]: { state: "error", why: "x" } }).stop, "off stops on an unreadable paths list too");
   assert.deepEqual(planProtection(null, cur).writes, []);
 });
 
@@ -135,4 +140,21 @@ test("readConfig: 'unset' only for OpenClaw's answer about THIS path; another pa
   assert.equal((await readConfig(async () => UNSET("plugins.load.pathsX"), "plugins.load.paths")).state, "error");
   assert.equal((await readConfig(async () => ({ code: 1, output: "gateway unreachable" }), "plugins.load.paths")).state, "error");
   assert.deepEqual(await readConfig(async () => ({ code: 0, output: "warn: x\n[\"/a\"]" }), "plugins.load.paths"), { state: "value", value: ["/a"] });
+});
+
+test("off is the rollback: a failed disable never re-enables the one already done; the result says INCOMPLETE", async () => {
+  const f = fakeClaw({ plugins: { load: { paths: [G, T] }, entries: { [GUARD_ID]: { enabled: true }, [THREAD_TOOLS_ID]: { enabled: true } } } },
+    { failSet: `plugins.entries.${GUARD_ID}.enabled` });
+  const r = await applyProtectionPlugins(f.run, { BASHT_PROTECTION_PLUGINS: "off" }, quiet, { appDir: "/app" });
+  assert.match(r.error, /config set failed/);
+  assert.deepEqual(r.written, [`plugins.entries.${THREAD_TOOLS_ID}.enabled`]);
+  assert.equal(f.cfg.plugins.entries[THREAD_TOOLS_ID].enabled, false);
+});
+
+test("restore: when an entry cannot be put back, the load paths are left (no entry without its path, BUG-3)", async () => {
+  const f = fakeClaw({ plugins: {} }, { failValidate: true });
+  const run = async (args) => (args[1] === "unset" && String(args[2]).startsWith("plugins.entries.") ? { code: 1, output: "locked" } : f.run(args));
+  const r = await applyProtectionPlugins(run, { BASHT_PROTECTION_PLUGINS: "on" }, quiet, { appDir: "/app" });
+  assert.equal(r.changed, false);
+  assert.deepEqual(f.cfg.plugins.load.paths, [G, T], "paths kept because the entries are still there");
 });
