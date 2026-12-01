@@ -14,6 +14,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DOC_NAME_RE, FOOTER_RE } from "./app-bridge-files.js";
 
 export const MAX_IMAGES = 8; // engine: DEFAULT_OPENAI_MAX_IMAGE_PARTS
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // engine: DEFAULT_INPUT_IMAGE_MAX_BYTES (decoded)
@@ -296,6 +297,31 @@ function inlineUsable(data, mime) {
   return bytesMatch(mime, headBytes(data));
 }
 
+/** B7: the generated name of a document the owner sent (doc-<n>.<ext>): the engine's recorded fileName, else its stored id's prefix. */
+function docName(src, docNames) {
+  const n = docNames.get(sameFileKey(src));
+  if (n) return n;
+  const b = baseName(src);
+  const m = /^(doc-[1-3])---[0-9a-f-]{36}\.(pdf|txt|md|csv|json)$/.exec(b);
+  return m ? `${m[1]}.${m[2]}` : b;
+}
+/** B7: documents an `attachment` block may be served as (artifacts.download; the bytes are checked against the type when served). */
+export const DOC_ARTIFACT_MIMES = new Set(["application/pdf", "text/plain", "text/markdown", "text/csv", "application/json",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation"]);
+/** One `attachment` block (lab L7: {artifactId, url, kind, label, mimeType, sizeBytes}) as a media item, or null when it has no artifact id. */
+function attachmentBlock(att, ci) {
+  if (!att || typeof att !== "object" || typeof att.artifactId !== "string" || !att.artifactId || att.artifactId.length > 2048) return { kind: "file", missing: ci, mime: null, name: "file", size: null, avail: false };
+  const declared = typeof att.mimeType === "string" ? att.mimeType.toLowerCase().split(";")[0].trim() : "";
+  const mime = knownMime(declared);
+  const image = mime !== null && INLINE_MIMES.has(mime);
+  const label = typeof att.label === "string" ? baseName(att.label) : "";
+  const ext = mime ? MIME_EXT[mime] : "";
+  const name = label && path.extname(label).toLowerCase() === ext ? label : `file${ext}`;
+  return { kind: image ? "image" : "file", artifact: att.artifactId, doc: !image, mime, name, size: Number.isSafeInteger(att.sizeBytes) && att.sizeBytes >= 0 ? att.sizeBytes : null,
+    avail: mime !== null && (image || DOC_ARTIFACT_MIMES.has(mime)) };
+}
+
 /**
  * Media items of one transcript message, in display order. Each entry keeps its private `source` (artifact id, block index or file
  * reference); the public view (`publicMedia`) drops it. `text` comes back without the MEDIA: lines / attachment markers.
@@ -309,11 +335,16 @@ function inlineUsable(data, mime) {
  * An image block never makes the message disappear: it always yields one item, `avail: false` when its bytes cannot be served.
  * A file reference that names the same upload as an image block is that block's file, not a second image.
  */
-export function extractMedia(m, key, text = textOf(m)) {
+export function extractMedia(m, key, text = textOf(m), { files = false } = {}) {
   const id = typeof m?.__openclaw?.id === "string" ? m.__openclaw.id : "";
   const content = Array.isArray(m?.content) ? m.content : [];
   const blocks = [];
   content.forEach((p, ci) => {
+    // B7 (BASHT_FILES=on only; lab L1-g2/L7): a file the ENGINE delivered with a reply is an `attachment` block (served through
+    // artifacts.download by its artifact id; the engine's own URL is never shown), and a file it could not deliver is an
+    // `attachment_error` block: listed as unavailable, never dropped
+    if (files && p?.type === "attachment") { const b = attachmentBlock(p.attachment, ci); if (b) blocks.push(b); return; }
+    if (files && p?.type === "attachment_error") { blocks.push({ kind: "file", missing: ci, mime: null, name: "file", size: null, avail: false }); return; }
     if (p?.type !== "image") return;
     // declared type: `mimeType`, else the provider shape's `source.media_type`, else png. Only allowlisted types are ever published.
     const declared = [p.mimeType, p.source?.media_type].find((v) => typeof v === "string" && v.length > 0 && v.length < 100);
@@ -337,26 +368,30 @@ export function extractMedia(m, key, text = textOf(m)) {
   });
 
   let rest = text;
-  const files = [];
-  if (m?.role === "assistant") { const s = splitMediaLines(rest); rest = s.text; files.push(...s.sources); }
-  const a = splitAttachedMarkers(rest); rest = a.text; files.push(...a.sources);
+  const fileSrcs = [];
+  if (m?.role === "assistant") { const s = splitMediaLines(rest); rest = s.text; fileSrcs.push(...s.sources); }
+  const a = splitAttachedMarkers(rest); rest = a.text; fileSrcs.push(...a.sources);
+  // B7: the bridge's own footer lines for the model (doc-<n> coverage) are not the owner's words
+  if (files && m?.role === "user") rest = rest.replace(FOOTER_RE, "");
   // what the engine recorded for the stored uploads of this message (a marker may be missing; these are projected to media://inbound/<id>)
   const facts = m?.role === "user" && Array.isArray(m?.__openclaw?.media) ? m.__openclaw.media : [];
   const hints = new Map(); // same-file key -> the content type the engine recorded for it
+  const docNames = new Map(); // B7: same-file key -> the generated name the bridge gave it (doc-<n>.<ext>)
   for (const f of facts) {
     const src = [f?.path, f?.url].find((v) => typeof v === "string" && /^media:\/\/inbound\/[^/\\]+$/i.test(v));
     if (!src) continue;
-    files.push(src);
+    fileSrcs.push(src);
     if (typeof f.contentType === "string") hints.set(sameFileKey(src), f.contentType.toLowerCase());
+    if (files && typeof f.fileName === "string" && DOC_NAME_RE.test(f.fileName)) docNames.set(sameFileKey(src), f.fileName);
   }
   const seenFiles = new Set();
-  const refs = files.filter((src) => { const k = sameFileKey(src); if (seenFiles.has(k)) return false; seenFiles.add(k); return true; }).map((src) => {
+  const refs = fileSrcs.filter((src) => { const k = sameFileKey(src); if (seenFiles.has(k)) return false; seenFiles.add(k); return true; }).map((src) => {
     if (/^https:\/\//i.test(src)) return { kind: "link", url: src.slice(0, 2048), name: baseName(src.split("?")[0]) };
     const t = typeOf(src);
     // an id without an extension: the content type the engine recorded for it decides (inline-viewable image types only; the bytes
     // are still checked against it when served)
     const hint = t ? null : (INLINE_MIMES.has(hints.get(sameFileKey(src))) ? hints.get(sameFileKey(src)) : null);
-    const name = baseName(src);
+    const name = files && m?.role === "user" ? docName(src, docNames) : baseName(src);
     const recorded = hints.get(sameFileKey(src));
     return { kind: t ? (t[1] ? "image" : "file") : hint ? "image" : "file", pictured: !!(t?.[0].startsWith("image/") || recorded?.startsWith("image/")), file: src, mime: t?.[0] ?? hint, ...(hint ? { hint } : {}),
       name: hint && !path.extname(name) ? `${name}${MIME_EXT[hint]}` : name, size: null };
@@ -657,7 +692,7 @@ export function mediaHandler(ctx, keyOf = (req) => String(req.query.key ?? "")) 
         // transcript row, not here): re-derive the refs from that message itself
         found = await ctx.findMessage(key, msg);
         if (!found) return gone();
-        const { media } = extractMedia(found, key);
+        const { media } = extractMedia(found, key, undefined, { files: ctx.filesOn?.() === true });
         const item = media.find((it) => it.ref === ref);
         if (!item) return gone();
         hit = { key, messageId: msg, item };
@@ -675,6 +710,15 @@ export function mediaHandler(ctx, keyOf = (req) => String(req.query.key ?? "")) 
         const d = await ctx.gatewayCall("artifacts.download", { sessionKey: key, artifactId: it.artifact });
         const mime = String(d?.artifact?.mimeType ?? "").toLowerCase();
         const data = d?.encoding === "base64" && typeof d.data === "string" ? Buffer.from(d.data, "base64") : null;
+        if (it.doc) {
+          // B7: a document the engine delivered. Only its base64 form is served here (the engine's url-mode download is the
+          // outgoing-delivery work of a later batch: until then such a file answers not_found, never a redirect to the engine)
+          if (!data) return gone();
+          if (!DOC_ARTIFACT_MIMES.has(mime) || mime !== it.mime) return res.status(415).json({ ok: false, error: "unsupported" });
+          if (data.length > MAX_MEDIA_BYTES) return res.status(413).json({ ok: false, error: "too_large" });
+          if (!bytesMatch(mime, data.subarray(0, 4096)) || headHoldsSecret(`x${MIME_EXT[mime]}`, data.subarray(0, SECRET_SCAN_BYTES))) return res.status(415).json({ ok: false, error: "unsupported" });
+          return send(res, mime, it.name, data.length, (out) => out.end(data));
+        }
         if (!data || !knownMime(mime) || !mime.startsWith("image/")) return res.status(415).json({ ok: false, error: "unsupported" });
         if (data.length > MAX_MEDIA_BYTES) return res.status(413).json({ ok: false, error: "too_large" });
         if (!bytesMatch(mime, data.subarray(0, 64))) return res.status(415).json({ ok: false, error: "unsupported" });
