@@ -51,6 +51,30 @@ check "state dir exists with mode 700 owned by broker" '[ "$(docker exec "$NAME"
 check "container logs state that writes are disabled and never contain the fake secrets" 'logs="$(docker logs "$NAME" 2>&1)"; echo "$logs" | grep -qi "writes are DISABLED" && ! echo "$logs" | grep -q -e "$SECRET_A" -e "$SECRET_T" -e "$SECRET_P" -e "$SECRET_S" -e "$SECRET_K"'
 check "public responses never contain the fake secrets" '! { body http://127.0.0.1:$PUB/; body http://127.0.0.1:$PUB/console; body http://127.0.0.1:$PUB/healthz; } | grep -q -e "$SECRET_A" -e "$SECRET_T" -e "$SECRET_P" -e "$SECRET_S" -e "$SECRET_K"'
 check "image does not contain OpenClaw, Chromium, Python, curl or git" 'docker run --rm --entrypoint sh "$IMAGE" -c "! command -v openclaw && ! command -v chromium && ! command -v python3 && ! command -v curl && ! command -v git && ! command -v gcc" >/dev/null 2>&1'
+# DEC-41 / K8 (visual gate + attachment staging tools), proven INSIDE the built image, as the unprivileged broker user
+check "visual tools run as the broker user (convert, pdfinfo, unzip)" 'docker exec -u 10001 "$NAME" sh -c "convert -version >/dev/null && pdfinfo -v >/dev/null 2>&1 && unzip -v >/dev/null"'
+check "the restrictive ImageMagick policy ships in the image" 'docker exec -u 10001 "$NAME" test -s /app/hq/magick-policy/policy.xml'
+# SVG, MVG, MSL and @file must be refused with ImageMagick's own "security policy" message (proof the allowlist is what stops them, not a
+# missing delegate). url: and ephemeral: are not in the coder allowlist at all, so they are unknown formats: they must fail and emit nothing.
+read -r -d '' POLICY_PROBE <<'PROBE_EOF' || true
+refused() { "$@" 2>&1 >/dev/null | grep -q "security policy"; }
+unknown() { out="$("$@" 2>/dev/null)"; rc=$?; [ "$rc" -ne 0 ] && [ -z "$out" ]; }
+svg='<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>'
+printf %s "$svg" | refused convert svg:- png:- &&
+printf %s "push graphic-context" | refused convert mvg:- png:- &&
+printf %s "<image/>" | refused convert msl:- png:- &&
+refused convert @/etc/passwd png:- &&
+unknown convert url:http://127.0.0.1:9/x.png png:- &&
+unknown convert ephemeral:/etc/passwd png:-
+PROBE_EOF
+policy_probe() { printf %s "$POLICY_PROBE" | docker exec -i -u 10001 -e MAGICK_CONFIGURE_PATH=/app/hq/magick-policy "$NAME" sh -s; }
+check "policy in force in the image: SVG / MVG / MSL / @file refused by the policy, url: and ephemeral: refused" 'policy_probe'
+check "the visual gate really decodes a PNG inside the image (node + convert under the policy)" 'docker exec -u 10001 "$NAME" node -e "
+  import(\"/app/hq/hq-visual-gate.mjs\").then(async (g) => { const cp = require(\"node:child_process\");
+    const png = cp.execFileSync(\"convert\", [\"-size\", \"4x4\", \"xc:red\", \"png:-\"]);
+    const d = await g.decode(png); process.exit(d.width === 4 && d.height === 4 && d.rgba.length === 64 ? 0 : 1); }).catch(() => process.exit(1))"'
+check "image carries no Ghostscript, SVG renderer or Inkscape (extra decoders stay out)" '! docker run --rm --entrypoint sh "$IMAGE" -c "command -v gs || command -v rsvg-convert || command -v inkscape || ls /usr/lib/*/ImageMagick-*/modules-*/coders/ 2>/dev/null | grep -qiE \"(svg|ps|pdf|msl|url)\.so\"" >/dev/null 2>&1'
+echo "# image size (bytes): $(docker image inspect "$IMAGE" --format '{{.Size}}')"
 check "image has no baked-in secrets (docker inspect env)" '! docker inspect "$IMAGE" --format "{{json .Config.Env}}" | grep -qiE "SECRET|TOKEN|PASSWORD|APPROVAL|OPERATOR|DAFTRA_(API|WRITE)"'
 check "image ships no test files" '! docker run --rm --entrypoint sh "$IMAGE" -c "ls /app/scripts" | grep -qE "\.test\.mjs|test-helper"'
 check "container still running (no crash loop)" '[ "$(docker inspect -f "{{.State.Running}}" "$NAME")" = true ]'

@@ -102,6 +102,24 @@ test('main exec sandbox (DEC-05): shipped inert, users created, no baked SSH key
 });
 
 // ---------------------------------------------------------------- broker image
+test('Dockerfile.broker: the apt package set is a deliberate allowlist (DEC-41 / K8): visual-gate decoders only, no recommends, no extra coders', () => {
+  const t = dockerfileLines('Dockerfile.broker').join('\n');
+  const m = /apt-get install -y --no-install-recommends\s+([\s\S]*?)&&\s*rm -rf \/var\/lib\/apt\/lists/.exec(t.replace(/\\\n/g, ' '));
+  assert.ok(m, 'the single apt-get install must use --no-install-recommends');
+  const pkgs = m[1].split(/\s+/).filter(Boolean).sort();
+  assert.deepEqual(pkgs, ['ca-certificates', 'gosu', 'imagemagick', 'poppler-utils', 'tini', 'unzip'],
+    'any other package in the broker image needs its own review (surface, size, decoders): update this list deliberately');
+  for (const banned of [/ghostscript|\bgs\b/i, /librsvg|rsvg/i, /inkscape/i, /libmagickcore-[\w.-]*extra/i, /imagemagick-[\w.-]*doc/i, /\bsudo\b/])
+    assert.ok(!banned.test(t), 'Dockerfile.broker must not contain ' + banned);
+  assert.match(t, /^COPY broker\/hq\/lib \.\/hq$/m, 'the visual gate and its ImageMagick policy ship with the HQ extension');
+  assert.ok(existsSync(join(root, 'broker/hq/lib/magick-policy/policy.xml')), 'the restrictive ImageMagick policy must exist');
+  const pol = read('broker/hq/lib/magick-policy/policy.xml');
+  assert.match(pol, /<policy domain="coder" rights="none" pattern="\*"\/>/, 'policy: every coder denied by default');
+  assert.match(pol, /<policy domain="delegate" rights="none" pattern="\*"\/>/, 'policy: no delegates');
+  assert.match(pol, /<policy domain="path" rights="none" pattern="@\*"\/>/, 'policy: no @file indirection');
+  assert.ok(!/pattern="\{[^}]*(SVG|MVG|MSL|URL|HTTP|HTTPS|PS|EPS|PDF|XPS|EPHEMERAL)/i.test(pol), 'policy: no script / vector / remote coder is allowed');
+});
+
 test('Dockerfile.broker: minimal, pinned, non-root drop, healthcheck, only the skill scripts', () => {
   const lines = dockerfileLines('Dockerfile.broker'); const t = lines.join('\n');
   const from = lines.filter((l) => /^FROM\b/.test(l));
