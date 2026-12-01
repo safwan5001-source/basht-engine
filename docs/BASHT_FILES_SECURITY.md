@@ -194,7 +194,7 @@ meta). Output: one JSON line with ids only. Exit 0 match, 1 differences, 2 bad u
   a deploy: `BASHT_FILES=off` stops new marks and the hook signal; existing marks expire within 2 h (or delete `<stateDir>/app-taint/`;
   a missing dir reads clean).
 - Outbox: do not inject `filesDeps.outbox` (markers then show as text).
-- Sweeper: unset `BASHT_STAGED_SWEEP` (deleted staged copies are not restorable; the originals in `<state>/media/inbound` are untouched).
+- Sweeper: `BASHT_STAGED_SWEEP=off` (with `BASHT_FILES=on` unset means dry-run; deleted staged copies are not restorable; the originals in `<state>/media/inbound` are untouched).
 - Persona: the B7 section is create-if-absent in new workspaces; an existing workspace's AGENTS.md is never rewritten (edit by hand).
 
 ## 11. Decisions (coordinator / owner, 2026-12-01)
