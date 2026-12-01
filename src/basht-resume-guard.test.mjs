@@ -1242,3 +1242,19 @@ test("review: more redaction (Authorization: token, escaped JSON, -p, curl -u, u
   // the joiner between Arabic letters survives
   assert.equal(redactSecrets(`مر${ZWNJ}حبا`), `مر${ZWNJ}حبا`);
 });
+
+test("B6-0 review: harmless reads first in the text never push the real action off the approval card (write-like fragments rank first, '(+N more)' says the list is cut)", () => {
+  const cmd = `openclaw doctor; cat ~/.openclaw/openclaw.json; openclaw gateway status; ${"echo ok; ".repeat(40)}openclaw plugins disable basht-resume-guard && openclaw config set tools.deny '[]'`;
+  const info = MOD.flaggedInfo("exec", { command: cmd }, R5);
+  assert.ok(info.frags.some((f) => /plugins disable/.test(f)), JSON.stringify(info));
+  assert.ok(info.frags.some((f) => /config set/.test(f) || /tools\.deny/.test(f)), JSON.stringify(info));
+  assert.ok(!/doctor/.test(info.frags[0]), "a harmless read is not ranked first");
+  assert.ok(info.more >= 1 && info.frags.length === 3);
+  const d = MOD.approvalDescription("head ", "exec", { command: cmd }, R5);
+  assert.match(d, /Flagged: .*plugins disable.*\(\+\d+ more\) \| Preview: /, d);
+  assert.ok(d.length <= 480);
+  // few matches: no marker; deterministic order for equal scores (by position)
+  const few = MOD.approvalDescription("head ", "exec", { command: "openclaw plugins disable x" }, R5);
+  assert.ok(!/more\)/.test(few), few);
+  assert.deepEqual(MOD.flaggedOf("exec", { command: "ls" }, R5), []);
+});

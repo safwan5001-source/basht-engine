@@ -629,30 +629,43 @@ const EXTRA_WORDS_RE = /^(?:\s{1,8}[^\s;&|<>()\x60"']{1,40}){0,2}/;
  * so they are not redacted; the flags between "openclaw" and its subcommand (which may carry a value) are shown as "…", and the two
  * words after the subcommand go through the redaction. Never throws.
  */
-export function flaggedOf(toolName, params, roots = ROOTS) {
+const WRITE_VERB_RE = /\b(?:disable|enable|install|uninstall|set|unset|patch|apply|delete|rm|remove|reload|restart|update|reset|edit|add|write|store|import|rotate)\b/i;
+const NAME_PRIORITY_RE = /tools\.deny|basht-|agent-admin|allowlist|plugins\.(?:entries|load)|config\.(?:set|patch|apply|unset)|plugins\.(?:enable|disable|install|uninstall|reload)|secrets\./i;
+/**
+ * The fragments that made a call a tamper attempt, for the approval card, ranked so a write-like action is never pushed off the
+ * card by harmless reads that came first in the text: score 3 an `openclaw <subcommand>` with a write verb after it, 2 a protection
+ * name or RPC, 1 any other `openclaw <subcommand>`, 0 a path-ish name (openclaw.json, .openclaw/, `doctor`). Best first, ties by
+ * position; at most 3 are returned and `more` counts the distinct fragments that did not fit. Never throws.
+ */
+export function flaggedInfo(toolName, params, roots = ROOTS) {
   try {
     const n = baseToolName(typeof toolName === "string" ? toolName : "");
     const p = codexPatchParams(n, params);
     let strings = [];
     if (FILE_TOOL_RE.test(n)) { try { strings = stringsOf(contentOf(n, p, roots)); } catch { strings = stringsOf(p); } } else if (EXEC_TOOL_RE.test(n)) strings = stringsOf(p);
-    const out = [];
+    const cands = [];
+    let seq = 0;
     for (const s of strings) {
-      for (const h of tamperMatches(s, 3)) {
-        let frag;
+      for (const h of tamperMatches(s, 16)) {
+        let frag; let score;
         if (h.cli) {
           const extra = EXTRA_WORDS_RE.exec(s.slice(h.end, h.end + 120))?.[0] ?? "";
           frag = `openclaw ${h.chain ? "… " : ""}${h.kw}${redactDetailed(oneLine(extra)).text ? ` ${redactDetailed(oneLine(extra)).text}` : ""}`;
-        } else frag = h.name;
+          score = WRITE_VERB_RE.test(`${h.kw} ${extra}`) ? 3 : /^doctor$/i.test(h.kw) ? 0 : 1;
+        } else { frag = h.name; score = NAME_PRIORITY_RE.test(h.name) ? 2 : 0; }
         frag = oneLine(frag);
         if (frag.length > 60) frag = `${cutSafe(frag, 59)}…`;
-        if (!frag || out.some((o) => o.includes(frag) || frag.includes(o))) continue;
-        out.push(frag);
-        if (out.length >= 3) return out;
+        if (!frag || cands.some((o) => o.frag.includes(frag) || frag.includes(o.frag))) continue;
+        cands.push({ frag, score, seq: seq++ });
+        if (cands.length >= 64) break;
       }
+      if (cands.length >= 64) break;
     }
-    return out;
-  } catch { return []; }
+    cands.sort((a, b) => b.score - a.score || a.seq - b.seq);
+    return { frags: cands.slice(0, 3).map((c) => c.frag), more: Math.max(0, cands.length - 3) };
+  } catch { return { frags: [], more: 0 }; }
 }
+export function flaggedOf(toolName, params, roots = ROOTS) { return flaggedInfo(toolName, params, roots).frags; }
 /**
  * A short human-readable preview of one tool call for the owner's approval card: exec-like tools show the command (windowed around its
  * first tamper match when it is long); file tools the resolved target path(s) (as OpenClaw resolves them) and the first ~80 characters
@@ -703,8 +716,8 @@ export function previewOf(toolName, params, { roots = ROOTS, max = PREVIEW_MAX }
  */
 export function approvalDescription(head, toolName, params, roots = ROOTS) {
   try {
-    const flagged = flaggedOf(toolName, params, roots);
-    const tail = (f) => (f.length ? `Flagged: ${f.join("; ")} | Preview: ` : "Preview: ");
+    const { frags: flagged, more } = flaggedInfo(toolName, params, roots);
+    const tail = (f) => (f.length ? `Flagged: ${f.join("; ")}${more > 0 || f.length < flagged.length ? ` (+${more + flagged.length - f.length} more)` : ""} | Preview: ` : "Preview: ");
     let f = flagged;
     while (f.length > 1 && DESC_MAX - head.length - tail(f).length < 60) f = f.slice(0, -1);
     const preview = previewOf(toolName, params, { roots, max: Math.min(PREVIEW_MAX, DESC_MAX - head.length - tail(f).length) });
