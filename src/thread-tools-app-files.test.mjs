@@ -79,3 +79,12 @@ test("a symlinked app-files (pointing at the state dir) gives no carve-out at al
   const got = decide(l, [["read", { path: path.join(l.state, "app-files", "openclaw.json") }], ["ls", { path: path.join(l.state, "app-files") }]]);
   assert.deepEqual(got, ["block", "block"]);
 });
+
+test("review F9: app-files symlinked to ANOTHER real app-files-like directory (inside the state dir) gives no carve-out either", () => {
+  const l = layout({ appFilesSymlink: false });
+  const af = path.join(l.state, "app-files");
+  fs.renameSync(af, path.join(l.state, "credentials", "app-files"));
+  fs.symlinkSync(path.join(l.state, "credentials", "app-files"), af);
+  const got = decide(l, [["read", { path: `${af}/${ID}.pdf` }], ["ls", { path: af }]]);
+  assert.deepEqual(got, ["block", "block"]);
+});

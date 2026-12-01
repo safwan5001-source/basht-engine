@@ -129,3 +129,16 @@ test("at most OUTBOX_MAX_FILES accepted per message; parseOutboxPath is pure", (
   assert.deepEqual(r.rejected.map((x) => x.error), ["too_many", "too_many"]);
   assert.deepEqual(parseOutboxPath("outbox/2026-12/a.PDF"), { segs: ["outbox", "2026-12", "a.PDF"], name: "a.PDF", ext: "pdf" });
 });
+
+test("review F9: the open-time parent re-check — a listed file whose directory became a symlink (same file, same identity) is not served", async () => {
+  const { w, m } = ws();
+  const ob = createOutbox({ workspaceRoot: w });
+  put(m, "a.pdf", PDF);
+  const ref = ob.extractOutboxFiles("[[file: outbox/2026-12/a.pdf]]").files[0].ref;
+  // the same inode, one link, same size and mtime: only the path to it changed (outbox/2026-12 is now a symlink to outbox/moved)
+  fs.renameSync(m, path.join(w, "outbox", "moved"));
+  fs.symlinkSync(path.join(w, "outbox", "moved"), m);
+  assert.deepEqual(await ob.openOutboxFile(ref), { error: "not_found" });
+  // and a fresh listing through the symlinked directory is refused too
+  assert.equal(judgeOutboxFile("outbox/2026-12/a.pdf", { workspaceRoot: w }).error, "symlink");
+});

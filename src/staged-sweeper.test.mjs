@@ -106,3 +106,46 @@ test("the runner: off unless BASHT_STAGED_SWEEP is on/dry-run; first pass after 
   s.stop(); timers[1].fn();
   assert.equal(timers.length, 2, "nothing scheduled after stop()");
 });
+
+test("review F9: the owner (uid) check — a staged dir owned by another user is kept", () => {
+  const { w, inbound } = ws();
+  const d = staged(inbound);
+  const me = process.getuid?.() ?? 0;
+  const r = sweepStagedCopies({ workspaceDir: w, now: LATER, uid: me + 1 });
+  assert.equal(r.removed, 0); assert.deepEqual(r.skipped, { owner: 1 }); assert.ok(fs.existsSync(d));
+  assert.equal(sweepStagedCopies({ workspaceDir: w, now: LATER, uid: me }).removed, 1);
+});
+
+test("review F9: the ctime check — a file whose mtime was set back but was changed recently (ctime) is young", () => {
+  const { w, inbound } = ws();
+  const d = staged(inbound);
+  const old = new Date(Date.now() - 30 * DAY);
+  for (const n of fs.readdirSync(d)) fs.utimesSync(path.join(d, n), old, old);
+  fs.utimesSync(d, old, old);
+  // now: 3 days later. mtimes say 33 days old; ctimes (set by utimes itself) say 3 days: kept
+  const r = sweepStagedCopies({ workspaceDir: w, now: Date.now() + 3 * DAY });
+  assert.equal(r.removed, 0); assert.deepEqual(r.skipped, { young: 1 }); assert.ok(fs.existsSync(d));
+});
+
+test("review F9: the re-check right before deleting — a dir swapped for a symlink after judging is not followed", () => {
+  const { root, w, inbound } = ws();
+  const d = staged(inbound);
+  const victim = path.join(root, "victim"); fs.mkdirSync(victim);
+  fs.writeFileSync(path.join(victim, ".gitignore"), "keep"); fs.writeFileSync(path.join(victim, "input-doc-1---x.txt"), "keep");
+  const r = sweepStagedCopies({ workspaceDir: w, now: LATER, beforeDelete: (dir) => { fs.rmSync(dir, { recursive: true }); fs.symlinkSync(victim, dir); } });
+  assert.equal(r.removed, 0); assert.deepEqual(r.skipped, { symlink: 1 });
+  assert.deepEqual(fs.readdirSync(victim).sort(), [".gitignore", "input-doc-1---x.txt"], "the victim's files are untouched");
+  assert.ok(fs.lstatSync(d).isSymbolicLink());
+});
+
+test("review F9: inbound realpath equality — a workspace path that climbs out of a symlink (`link/..`) is refused", () => {
+  const { root } = ws();
+  // lexically <root>/media/inbound is a real directory, but the workspace the path names is really <root>/elsewhere
+  const inbound = path.join(root, "media", "inbound"); fs.mkdirSync(inbound, { recursive: true });
+  const d = staged(inbound);
+  fs.mkdirSync(path.join(root, "elsewhere", "deep"), { recursive: true });
+  fs.symlinkSync(path.join(root, "elsewhere", "deep"), path.join(root, "link"));
+  const r = sweepStagedCopies({ workspaceDir: `${root}/link/..`, now: LATER });
+  assert.equal(r.unavailable, true); assert.ok(fs.existsSync(d));
+  assert.equal(sweepStagedCopies({ workspaceDir: root, now: LATER }).removed, 1, "the real workspace path works");
+});

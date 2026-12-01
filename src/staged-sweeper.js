@@ -41,8 +41,10 @@ function inboundOf(workspaceDir) {
     if (typeof workspaceDir !== "string" || !path.isAbsolute(workspaceDir)) return null;
     const media = path.join(workspaceDir, "media"), inbound = path.join(media, "inbound");
     for (const d of [media, inbound]) { const st = fs.lstatSync(d); if (!st.isDirectory() || st.isSymbolicLink()) return null; }
-    const real = fs.realpathSync(inbound);
-    return real === path.join(fs.realpathSync(workspaceDir), "media", "inbound") ? real : null;
+    // the KERNEL's view (realpath(3)): Node's JS realpath normalises "x/link/.." lexically first, the kernel follows the link; a
+    // workspace path whose two readings differ is refused (review F9)
+    const real = fs.realpathSync.native(inbound);
+    return real === path.join(fs.realpathSync.native(workspaceDir), "media", "inbound") ? real : null;
   } catch { return null; }
 }
 
@@ -85,7 +87,7 @@ export function judgeStagedDir(dir, { now = Date.now(), maxAgeMs = STAGED_MAX_AG
  * One pass. Returns counts only: {mode, scanned, eligible, removed, failed, skipped:{why:n}, unavailable}.
  * @param {{workspaceDir:string, dryRun?:boolean, now?:number, maxAgeMs?:number, log?:(line:string)=>void}} o
  */
-export function sweepStagedCopies({ workspaceDir, dryRun = false, now = Date.now(), maxAgeMs = STAGED_MAX_AGE_MS, log } = {}) {
+export function sweepStagedCopies({ workspaceDir, dryRun = false, now = Date.now(), maxAgeMs = STAGED_MAX_AGE_MS, log, uid = process.getuid?.(), beforeDelete } = {}) {
   const out = { mode: dryRun ? "dry-run" : "on", scanned: 0, eligible: 0, removed: 0, failed: 0, skipped: {}, unavailable: false };
   const skip = (why) => { out.skipped[why] = (out.skipped[why] ?? 0) + 1; };
   if (!(Number.isFinite(maxAgeMs) && maxAgeMs >= 24 * 60 * 60_000)) maxAgeMs = STAGED_MAX_AGE_MS; // never younger than one day
@@ -99,11 +101,12 @@ export function sweepStagedCopies({ workspaceDir, dryRun = false, now = Date.now
     out.scanned += 1;
     if (!STAGED_NAME_RE.test(name)) { skip("name"); continue; }
     const dir = path.join(inbound, name);
-    const j = judgeStagedDir(dir, { now, maxAgeMs });
+    const j = judgeStagedDir(dir, { now, maxAgeMs, uid });
     if (!j.ok) { skip(j.why); continue; }
     out.eligible += 1;
     if (dryRun) continue;
     try {
+      beforeDelete?.(dir); // tests only: the window between judging and deleting
       // the dir is checked again right before (a swap for a symlink after judging is refused here)
       const st = fs.lstatSync(dir);
       if (!st.isDirectory() || st.isSymbolicLink()) { skip("symlink"); continue; }
