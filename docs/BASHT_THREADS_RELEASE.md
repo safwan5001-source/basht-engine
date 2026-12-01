@@ -724,6 +724,13 @@ code): the three admin tools not offered and refused in a thread, legacy and the
 write (ledger start/end for both); an owner-added cron job ran on schedule (trigger `cron`); the agent's `automations list`; the
 owner's `openclaw plugins list` (both BASHT plugins `loaded`) / `disable` / `enable` (exit 0, config changed both ways).
 
+**Claude CLI native tools (2026-12-01, production switched the agent to `claude-cli`):** on the restricted claude-cli path (the
+default for a gateway-hosted exec) OpenClaw caps Claude Code's native tools with `--tools` (only WebSearch and ToolSearch by default;
+Agent/Workflow only if `plugins.entries.anthropic.config.managedNativeTools` lists them) and denies any other native call before the
+hooks run; every native call that is allowed goes through `before_tool_call` under its normalized name (fail-closed: hook error or
+15 s timeout = blocked). The guard also judges `bash`/`power_shell` as exec and `multi_edit`/`notebook_edit` (with `notebook_path`)
+as file tools, so an unrestricted run (exec host `node`, a `managedNativeTools` change) is covered the same way.
+
 **What remains possible (stated plainly):**
 - Under exec `full`, a command that **hides** what it does (base64 or `eval`, a script fetched with `web_fetch`/`browser` and then
   run, an interpreter assembling the path from pieces, a binary that is not `openclaw`) is not recognised and runs with no approval.

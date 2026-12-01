@@ -921,3 +921,23 @@ test("owner decision (D-B4-13 item 3): the secrets CLI and RPCs that write are t
     assert.equal(tamperIn(h, "exec", { command }, "cron")?.block, true, `blocked: ${command}`);
   }
 });
+
+test("claude-cli native tools under OpenClaw's normalized names (Bash, Write, Edit, MultiEdit, NotebookEdit) are judged like their OpenClaw twins", () => {
+  const h = createGuard({ ...DEFAULT_CONFIG, roots: R5 });
+  fresh(h);
+  const cfg = "/data/.openclaw/openclaw.json";
+  for (const tool of ["exec", "bash", "Bash", "power_shell", "mcp__openclaw__exec"]) {
+    assert.ok(tamperIn(h, tool, { command: "openclaw config set tools.deny '[]'" }, "user")?.requireApproval, `asked: ${tool}`);
+    assert.equal(tamperIn(h, tool, { command: "openclaw config set tools.deny '[]'" }, "event")?.block, true, `blocked: ${tool}`);
+    assert.equal(decision(tamperIn(h, tool, { command: "ls -la" }, "cron")), undefined, `free: ${tool}`);
+  }
+  const blocked = [["write", { file_path: cfg, path: cfg, content: "{}" }], ["write", { file_path: cfg, content: "{}" }],
+    ["edit", { file_path: cfg, path: cfg, old_string: "a", new_string: "b", edits: [{ oldText: "a", newText: "b" }] }],
+    ["multi_edit", { file_path: cfg, edits: [{ old_string: "a", new_string: "b" }] }], ["MultiEdit", { file_path: cfg, edits: [] }],
+    ["notebook_edit", { notebook_path: "/data/.openclaw/x.ipynb", new_source: "x" }], ["notebook_edit", { new_source: "x" }]];
+  for (const [tool, params] of blocked) for (const trigger of RUNS) assert.equal(tamperIn(h, tool, params, trigger)?.block, true, `${tool} ${trigger} ${JSON.stringify(params)}`);
+  const ws = "/data/workspace/notes.md";
+  assert.ok(tamperIn(h, "multi_edit", { file_path: ws, edits: [{ old_string: "a", new_string: "tools.deny" }] }, "user")?.requireApproval);
+  assert.equal(decision(tamperIn(h, "multi_edit", { file_path: ws, edits: [{ old_string: "a", new_string: "b" }] }, "cron")), undefined);
+  assert.equal(decision(tamperIn(h, "notebook_edit", { notebook_path: "/data/workspace/a.ipynb", new_source: "print(1)" }, "cron")), undefined);
+});

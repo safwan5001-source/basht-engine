@@ -275,8 +275,11 @@ export function targetClass(target, roots = protectedRoots(), cwds = []) {
 }
 /** Is this target path protected? (see targetClass; an unreadable target is protected) */
 export const isProtectedPath = (target, roots = protectedRoots(), cwds = []) => targetClass(target, roots, cwds) === "protected";
-export const FILE_TOOL_RE = /^(?:write|edit|apply_patch)$/;
-export const EXEC_TOOL_RE = /^(?:exec|process|terminal)$/;
+// Claude CLI native tools reach before_tool_call under normalizeCliToolName() (Bash -> exec, Write -> write, Edit -> edit,
+// MultiEdit -> multi_edit, NotebookEdit -> notebook_edit, PowerShell -> power_shell). On the restricted claude-cli path none of them is
+// offered (OpenClaw caps --tools), but an unrestricted run (exec host "node", a managedNativeTools change) could offer them: covered.
+export const FILE_TOOL_RE = /^(?:write|edit|apply_patch|multi_?edit|notebook_?edit)$/;
+export const EXEC_TOOL_RE = /^(?:exec|process|terminal|bash|power_?shell)$/;
 /** The OpenClaw admin CLI, the gateway config RPCs, and the protection files, named anywhere in a command or a file's content. */
 // M4: `openclaw plugins list|inspect|info` and `openclaw skills list|info` are read-only (dist plugins-cli: list --json/--enabled/
 // --verbose, inspect|info [id] --all/--runtime/--json; skills-cli: list --json/--eligible/--verbose/--agent, info <name> --json/--agent)
@@ -377,7 +380,7 @@ export function parsePatch(text) {
  */
 export const PATH_KEYS = Object.freeze(["path", "paths", "file", "file_path", "filePath", "filepath", "from", "to", "targetPath", "target_path",
   "targetFile", "target_file", "sourcePath", "source_path", "destinationPath", "destination_path", "oldPath", "old_path", "newPath", "new_path",
-  "outputPath", "output_path", "inputPath", "input_path"]);
+  "outputPath", "output_path", "inputPath", "input_path", "notebook_path", "notebookPath"]);
 export const CWD_KEYS = Object.freeze(["cwd", "workdir"]);
 const PATH_KEY_SET = new Set(PATH_KEYS);
 /** The file paths a write/edit/apply_patch call targets, or null when they cannot be read (a parse error included). */
