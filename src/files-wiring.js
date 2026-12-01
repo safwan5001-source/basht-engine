@@ -8,6 +8,7 @@
 //               Python ($OFFICE_PYTHON, default /opt/basht-office/bin/python) and the extractor files exist; ocr = office + tesseract
 //               with Arabic and English data. Checked on every /status and upload (cheap stat calls), so an image without the layer
 //               simply does not advertise files.office.v1 / files.ocr.v1. Rejected files: <stateDir>/app-quarantine (reason only).
+//   app-taint   <stateDir>/app-taint is created (0700) here at start (review F8: the guard reads a missing dir as tainted while on).
 //   markTainted ENG-3's taint mark (src/app-taint.js) on the state dir the guard reads; `requireTaint` makes the bridge refuse to open
 //               files without it (fail closed: a file turn must never run without the guard knowing it is untrusted).
 //   outbox      ENG-3's outgoing files (src/outbox-files.js) under <workspace>/outbox.
@@ -17,7 +18,7 @@
 // openclaw-staged-* copies (src/staged-sweeper.js) per BASHT_STAGED_SWEEP: unset/"dry-run"/anything else = dry-run (counts only),
 // "on" = deletes (older than 7 days, every check of staged-sweeper.js), "off" = not started. Logs carry counts only.
 import { filesEnabled } from "./app-bridge-files.js";
-import { createTaintMarker } from "./app-taint.js";
+import { createTaintMarker, ensureTaintDir } from "./app-taint.js";
 import { createOfficeExtractor } from "./office-extract.js";
 import { createOutbox } from "./outbox-files.js";
 import { startStagedSweeper } from "./staged-sweeper.js";
@@ -35,6 +36,9 @@ export function filesStagedSweepMode(env = process.env) {
  */
 export function createFilesDeps({ env = process.env, stateDir, workspaceDir, extractor } = {}) {
   if (!filesEnabled(env)) return {};
+  // review F8: the taint dir exists from the start (0700), so the guard can read a MISSING dir as tainted (someone removed it to open
+  // the gate). A failure here is not fatal: the guard then treats every app session as tainted (fail closed) until it exists.
+  try { ensureTaintDir(stateDir); } catch { /* fail closed in the guard */ }
   let ex = extractor;
   if (ex === undefined) {
     const office = createOfficeExtractor({ stateDir, ...(env?.OFFICE_PYTHON?.trim() ? { python: env.OFFICE_PYTHON.trim() } : {}) });

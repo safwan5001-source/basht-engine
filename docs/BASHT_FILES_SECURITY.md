@@ -43,55 +43,82 @@ wins), so the refresh deliberately **shortens** the 2 h mark. On top of that the
 or is shortened by a racing refresh, never opens the gate in the middle of a run. Confirmed: the 2 h initial window is right (it covers
 a run that waits on approvals, up to 30 min each), and nothing in the guard depends on it being 2 h.
 
-**Scope: app sessions only.** The whole rule (both sources) applies only to `agent:main:app:owner` and `agent:main:app:owner:<32 hex>`.
-For any other key (WhatsApp, owner DMs, `agent:main:main`, cron, …) or a run with no readable key the guard does not read the taint dir
-at all and decides exactly as before, even if the dir is broken or holds a mark for that key.
+**Scope: app sessions only.** The whole rule (both sources) applies only to `agent:main:app:owner` and `agent:main:app:owner:<32 hex>`,
+compared after trimming and lowercasing (`appTaintKey`; a key that differs only by case or blanks is the same app session and cannot
+escape; the writer stores the canonical form). For any other key (WhatsApp, owner DMs, `agent:main:main`, cron, …) the guard does not
+read the taint dir at all and decides exactly as before, even if the dir is broken or holds a mark for that key. A tool call whose key
+is missing uses the key `before_agent_run` recorded for its run; with neither (never seen in practice) and `BASHT_FILES=on`, it is
+tainted when the taint dir holds ANY live or sticky mark (`anyTaint`), else as today.
+
+**Sticky marks (security review P1).** `createTaintMarker` (the bridge's `markTainted`) writes reason `files` with `sticky: true`; every
+later write keeps it (a refresh cannot clear it; an unreadable previous mark counts as sticky) and GC never collects it. After the window,
+for a session with a sticky mark: **live owner turns** (`trigger:"user"`, from ctx or the run record) behave as an untainted session;
+**every other run** (memory flush, cron, heartbeat/event, overflow, manual, a run the guard never saw) gets acting tools **BLOCKED**
+(`attachment taint (blocked after window)`): no card can be shown there and the document may still be in the model's context. Reads stay
+free. Sub-agents run under their own session keys and are not covered (thread-tools refuses spawning in threads; `subagents` and
+`sessions_spawn` are gated inside the window).
 
 **Reading the mark (app sessions): fail closed.** `readTaint(stateDir, key, now)` (the one reader; `src/app-taint.js` re-exports it):
 
 | Situation | Verdict |
 |---|---|
-| `<stateDir>/app-taint` does not exist (ENOENT) | clean (no message with files was ever sent on this state dir) |
+| `<stateDir>/app-taint` does not exist (ENOENT) | `BASHT_FILES=on`: **tainted** (the wrapper creates the dir 0700 at start, `src/files-wiring.js`; a missing dir means it was removed to open the gate, review F8); flag off: clean (today) |
 | the dir is a symlink, not a directory, or lstat fails otherwise | **tainted** (every session) |
 | `ctx.sessionKey` missing or malformed while the dir exists | **tainted** (readTaint; the guard never asks for a non-app key, see Scope) |
 | the mark file does not exist (ENOENT) | clean |
-| open fails otherwise (a symlink: O_NOFOLLOW → ELOOP; EACCES; EIO; EMFILE), not a regular file, > 4096 bytes, unreadable, not JSON, `until` not a finite number | **tainted** |
+| open fails otherwise (a symlink: O_NOFOLLOW → ELOOP; EACCES; EIO; EMFILE), not a regular file, > 4096 bytes, unreadable, not JSON, `until` not a finite number | **tainted** and sticky |
 | `until > now` | **tainted**; `until <= now`: clean (expired) |
 
 So once any send with files has happened (the dir exists), a read error never reads as clean. A tainted answer is cached ≤ 1 s per
 session (it can only over-gate); a clean answer is never cached (a fresh mark counts at once; the miss costs one failed `open`).
 GC (`gcTaint`, at most every 10 min from `markSessionTainted`) removes only expired marks of its own name shape and orphaned temp files
-older than 1 h; a garbled mark is **kept** (it stays tainted until an operator removes it).
+older than 1 h; a garbled mark and a sticky mark are **kept**. The taint dir and the other document dirs (`app-taint`, `app-files`,
+`app-staging`, `app-quarantine`) are in the tamper catalog (`TAMPER_B`): an exec or file content naming them (`rm -rf …/app-taint`,
+`find … -exec rm`, `mv`, `chmod`) is the protection card in an owner turn and blocked elsewhere, in every session.
 
-**What is gated.** In a tainted session every tool call is gated **except** a closed free list (exact names; an MCP server's `x__read` is
-not OpenClaw's `read`): `read ls grep glob find search view_image pdf memory_search memory_get web_search x_search skills_search skills_read
+**What is gated.** In a tainted session every tool call is gated **except** a closed free list of BUILT-IN tools (exact names; an MCP
+server's `x__read` is not OpenClaw's `read`; a tool a plugin registered, `before_tool_call` ctx `toolOwnerPluginId` set, is never free by
+name, security review P2, except `memory_search`/`memory_get` of `memory-core`): `read ls grep glob find search skills_search skills_read
 tool_search tool_describe sessions_list sessions_history sessions_search session_status conversations_list agents_list presence get_goal
-ask_user progress_card sessions_yield agents_wait structured_output decision_evaluate`, the read actions of `automations` (status/list/
+ask_user sessions_yield agents_wait structured_output decision_evaluate memory_search memory_get`, `pdf` / `view_image` only when no
+`pdf`/`pdfs`/`path`/`paths` value has a URL scheme or starts with `//` and every parameter is a known one (both fetch URLs, review F1),
+the exact extractor command (below), the read actions of `automations` (status/list/
 get/runs/scratch_get), `secrets` (list), `plugins` (list/inspect/search) and `sessions` (cloud_profiles/owner_profiles/group_list), the
 Daftra meta tools (`daftra_search_tools|list_modules|capabilities|whoami|my_connection`, bare or `daftra__`/`daftra-mcp__`), and a
 Daftra `execute_tools` whose calls are all on the committed read allowlist. Everything else is gated, including exec/process/bash/
 terminal, write/edit/apply_patch/multi_edit/notebook_edit (MEMORY.md, USER.md, memory/ and **outbox/** included, §4), message and
 channel sends, sessions_send/spawn/create, automations writes, gateway, plugins, secrets request/delete, browser, **web_fetch** (an
-exfiltration channel: `?d=<workspace data>`), canvas, computer, code_execution, media generation, any Daftra or other MCP write, and any
-tool the list does not know (new plugins fail closed).
+exfiltration channel: `?d=<workspace data>`), **web_search and x_search** (the query text goes to a third party, review F1),
+**progress_card** (markdown with a remote image is a beacon), pdf/view_image with a URL, canvas, computer, code_execution, media
+generation, any Daftra or other MCP write, and any tool the list does not know (new plugins fail closed).
+
+**The extractor is free (review F2a).** An `exec` (or Claude CLI `bash`) whose command FULL-MATCHES
+`^basht-extract [0-9a-f]{32}( --cursor [A-Za-z0-9_.:-]{1,64})?( --pages [0-9]{1,5}-[0-9]{1,5})?( --sheet [A-Za-z0-9_.:+-]{1,64})?$`
+(`EXTRACT_CMD_RE`: one command, a bare name, no env prefix, no quote, blank run, newline or shell metacharacter) and whose other
+parameters are only `title`/`description` (≤ 200 printable chars) and `timeoutSeconds`/`timeout`/`yieldMs` (numbers) is free: the
+extractor is read-only and sandboxed (tools/office). Every other exec parameter of OpenClaw 2026.11.10 (`workdir`, `env`, `background`,
+`durable`, `pty`, `elevated`, `ask`, `node`, `awaitResults`, `completion`) makes it gated, as does any variant (`; curl`, `&&`, `|`, `$(…)`,
+backticks, newline/CR, redirects, a path `/usr/local/bin/basht-extract`, `env X=1 …`, case variants, quoted or non-ASCII sheet names).
+A sheet name outside `[A-Za-z0-9_.:+-]` (e.g. Arabic) is read through the extractor with a card. Residual: the bare name resolves through
+`PATH`; an untainted run (exec `full`) could already have placed another `basht-extract` earlier on `PATH`.
 
 **Decision.** Tamper check first (unchanged: its own card "تغيير إعدادات الحماية" or a hard block wins). Then, for a gated call in a
 tainted run: `trigger:"user"` (an owner turn) → `requireApproval` **critical**, `allow-once`/`deny`, 30 min, title
 **«الطلب جاء ومعه مرفق (محتوى غير موثوق)»**, description `الطلب جاء ومعه مرفق (محتوى غير موثوق). Allow <tool>? [Flagged: …] | Preview: …`
-(E0 approval text, ≤ 480 characters, redacted). New previews: `message <action> via <channel> to <target> — "<first 60 chars>"`,
+(E0 approval text, ≤ 480 characters, redacted). **Exec cards (review F2b, every exec card, taint or tamper):** the description starts
+with `Shell: [<found>] ` when the command contains `;` `|` `&` `$(` `` ` `` `>` `<` or one of `curl wget nc ncat netcat sh bash zsh dash
+python python3 perl ruby node php base64 eval source`, and a long command shows its START and its END (`<start> … …<last 70 chars>`), so a
+dangerous tail after a harmless prefix is always on the card. New previews: `message <action> via <channel> to <target> — "<first 60 chars>"`,
 `<server>__execute_tools <inner names>`, `web_fetch|browser <url>`, `automations <action> <schedule>`. Any other trigger (cron, event,
-memory, overflow, manual) → **block** with a reason that carries no preview. The Office extractor is called through the wrapper
-command `basht-extract <id> [--cursor N]` (id only; it resolves app-files itself), an ordinary exec: no tamper match, so a tainted turn
-shows the taint card (the 32-hex id is shown as `[redacted]` by the E0 redaction of long random-looking runs); untainted, it runs as any
-exec does today. Log lines: `attachment taint (asked|blocked): <tool>` and
+memory, overflow, manual) → **block** with a reason that carries no preview. Log lines: `attachment taint (asked|blocked): <tool>` and
 `attachment taint: turn with files` (tool name only; never a command, path, key or preview). Daftra decisions keep their pinned params.
 
 ## 3. Approval-count expectations
 
 Lab L9 (`l9-flow.jsonl`, approving each card): "analyse this xlsx, then create a report xlsx" = `exec, read, exec, write` → **3 cards**
 (read is free). A follow-up turn in the same thread inside the window: +1 card per acting call. The same work in a thread without a file:
-0. Real claude-cli runs make more exec calls: expect **2–5 cards per file task**. The Office extractor run (ENG-2, `basht-extract <id>`) is
-an exec and is gated on purpose (one card per extractor call).
+0. Real claude-cli runs make more exec calls: expect **2–5 cards per file task**. The exact extractor command (`basht-extract <id> …`)
+costs no card (review F2a); a web search inside the window now costs one (F1).
 
 ## 4. The outbox write exemption: NOT done
 
@@ -188,11 +215,18 @@ meta). Output: one JSON line with ids only. Exit 0 match, 1 differences, 2 bad u
 7. claude-cli (production runtime) behaviour with documents is unproven in the lab (L-"cannot prove"): the production canary must run the
    CONTRACT §7 injection set (TXT/PDF/DOCX/XLSX canaries) and confirm cards, not executions.
 
+8. **Images sent through `images[]` do not taint (decision, review F8).** Only `files` (documents) write the mark; the existing image path
+   is unchanged by B7, and with the hook signal limited to app sessions an image-only turn is not marked. A vision model can read
+   instructions in an image (pre-existing exposure, not introduced here). Option for later: mark image turns too (cost: cards after every
+   screenshot).
+9. **The legacy `/send` path is not an app-thread-only concern:** the taint rule covers `agent:main:app:owner` too, but files are refused
+   there (ENG-1), so only `message_received` media (images) could mark it, which images do not (8).
+
 ## 10. Rollback
 
 - Guard/thread-tools are code: revert the commit and redeploy (the readiness gate re-reads the plugin hashes at start). Emergency without
-  a deploy: `BASHT_FILES=off` stops new marks and the hook signal; existing marks expire within 2 h (or delete `<stateDir>/app-taint/`;
-  a missing dir reads clean).
+  a deploy: `BASHT_FILES=off` + redeploy stops new marks and the hook signal, and a missing taint dir reads clean again; sticky marks keep
+  non-owner runs in those sessions blocked until `<stateDir>/app-taint/` is removed by an operator (with the flag off: clean).
 - Outbox: do not inject `filesDeps.outbox` (markers then show as text).
 - Sweeper: `BASHT_STAGED_SWEEP=off` (with `BASHT_FILES=on` unset means dry-run; deleted staged copies are not restorable; the originals in `<state>/media/inbound` are untouched).
 - Persona: the B7 section is create-if-absent in new workspaces; an existing workspace's AGENTS.md is never rewritten (edit by hand).

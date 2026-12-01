@@ -363,3 +363,18 @@ test("end to end (real extractor): upload a DOCX through POST /files, send it, t
     assert.deepEqual(JSON.parse(nf.stdout.trim().split("\n").at(-1)), { ok: false, id: ID, error: "not_found" });
   } finally { await b.close(); }
 });
+
+test("review F8: BASHT_FILES=on creates <stateDir>/app-taint (0700) at wiring time; off touches nothing", () => {
+  const on = fs.mkdtempSync(path.join(os.tmpdir(), "wiring-taint-"));
+  createFilesDeps({ env: { BASHT_FILES: "on", BASHT_THREADS: "on" }, stateDir: on, workspaceDir: path.join(on, "ws"), extractor: null });
+  const st = fs.lstatSync(path.join(on, "app-taint"));
+  assert.ok(st.isDirectory() && !st.isSymbolicLink()); assert.equal(st.mode & 0o777, 0o700);
+  const off = fs.mkdtempSync(path.join(os.tmpdir(), "wiring-taint-"));
+  createFilesDeps({ env: {}, stateDir: off, workspaceDir: path.join(off, "ws") });
+  assert.ok(!fs.existsSync(path.join(off, "app-taint")));
+  // a symlink planted at the name is refused (not followed) and does not throw out of the wiring
+  const bad = fs.mkdtempSync(path.join(os.tmpdir(), "wiring-taint-"));
+  fs.symlinkSync(os.tmpdir(), path.join(bad, "app-taint"));
+  assert.doesNotThrow(() => createFilesDeps({ env: { BASHT_FILES: "on", BASHT_THREADS: "on" }, stateDir: bad, workspaceDir: path.join(bad, "ws"), extractor: null }));
+  assert.ok(fs.lstatSync(path.join(bad, "app-taint")).isSymbolicLink());
+});

@@ -131,9 +131,10 @@ function appFilesRoots() {
   for (const d of STATE_DIRS) {
     try {
       const dir = `${d}/${APP_FILES_DIR_NAME}`;
-      if (!fs.lstatSync(dir).isDirectory()) continue;
+      // ONE check (review F9): the real path of app-files must be exactly <real state dir>/app-files and a directory. A symlinked
+      // app-files (to the state dir, to anything) resolves elsewhere and gives no carve-out.
       const realState = fs.realpathSync(d), realDir = fs.realpathSync(dir);
-      if (realDir !== `${realState}/${APP_FILES_DIR_NAME}`) continue;
+      if (realDir !== `${realState}/${APP_FILES_DIR_NAME}` || !fs.statSync(realDir).isDirectory()) continue;
       out.push([path.posix.normalize(dir), realDir]);
     } catch { /* absent or unreadable: no carve-out */ }
   }

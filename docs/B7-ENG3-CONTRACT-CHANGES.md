@@ -19,3 +19,8 @@
 8. **Staged sweeper** is opt-in by `BASHT_STAGED_SWEEP` (`dry-run` | `on`), not by `BASHT_FILES`; not wired into `server.js` (the wrapper
    line is documented).
 9. **verify-files** lives in `scripts/`; its tests are `src/verify-files.test.mjs` (the npm test glob does not run `scripts/*.test.mjs`).
+10. **Security review fixes (b7-fix-guard):** web_search, x_search, progress_card and URL-taking pdf/view_image are gated under taint;
+    the exact `basht-extract` command is free; exec cards show `Shell: […]` and the command's start and end; with `BASHT_FILES=on` a
+    missing `app-taint` dir is tainted (the wrapper creates it) and the app-* dirs are in the tamper catalog; files marks are sticky
+    (non-owner runs blocked after the window); plugin-owned tools never ride the free list; app keys are canonicalised (trim + lowercase);
+    a call without a key uses its run's recorded key. Images in `images[]` do not taint (documented residual).
