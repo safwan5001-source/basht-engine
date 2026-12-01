@@ -102,7 +102,7 @@ test("status: search.scope.v2 is advertised with the thread routes (just before 
     const f = (await on.call("GET", "/status")).json.features;
     assert.deepEqual([...SEARCH_SCOPE_FEATURES], ["search.scope.v2"]);
     assert.ok(f.includes("search.scope.v2"));
-    assert.deepEqual(f.slice(-4), ["search.scope.v2", ...THREAD_FEATURES], "the thread ids stay last");
+    assert.deepEqual(f.slice(-5), ["search.scope.v2", "history.around.v1", ...THREAD_FEATURES], "the thread ids stay last (history.around.v1, E2, sits between)");
     assert.equal(new Set(f).size, f.length);
     assert.ok(!(await off.call("GET", "/status")).json.features.includes("search.scope.v2"), "no thread routes: no capability");
     assert.equal((await off.search({ q: "x", tids: [A] })).status, 404);

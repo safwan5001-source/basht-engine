@@ -2,6 +2,7 @@
 // ONLY while BASHT_THREADS=on (src/thread-keys.js). With the flag off none of this exists: /threads/* is 404 like an old engine.
 //
 //   GET  /threads/:tid/history?limit=&before=           rows of one conversation (chat.history over the link, qualified key)
+//   GET  /threads/:tid/history?around=<id>&limit=       B6 (history.around.v1): a window of rows centred on one message; cursors earlier/later
 //   GET  /threads/:tid/media?msg=&ref=                   one image/file of one message of that conversation
 //   POST /threads/:tid/send {message, images?, clientMsgId}               one owner turn via chat.send on the WRITE link
 //   GET  /threads/:tid/sends/:clientMsgId?since=         read-only reconciliation: was "<K>:user" received? agent.wait K
@@ -34,6 +35,8 @@ export const RECONCILE_MAX_PAGES = 10;
  */
 export const RECONCILE_SKEW_MS = 15 * 60_000;
 export const HISTORY_MAX_LIMIT = 100; // the advertised maximum of GET /threads/:tid/history
+export const AROUND_MIN_LIMIT = 3; // a window needs a row on each side of the anchor, or `later` could point at the anchor itself
+export const AROUND_DEFAULT_LIMIT = 25; // B6: rows of a ?around= window when no limit is given
 export const ALREADY_SENT = "already_sent"; // NOT a definite refusal: the id was used before and may well have been sent
 export const NEVER_RESEND = Object.freeze(["conflict", "command_not_allowed", "bad_request", "too_large"]);
 const CAP_READ_TIMEOUT_MS = 4_000;
@@ -572,10 +575,14 @@ export function registerThreadRoutes(router, ctx) {
     const k = keysOf(req, res); if (!k) return;
     const limit = Math.min(Math.max(intOr(req.query.limit, 50), 1), HISTORY_MAX_LIMIT);
     const before = req.query.before === undefined ? null : String(req.query.before);
+    const around = req.query.around === undefined ? null : String(req.query.around);
+    if (around !== null && before !== null) return bad(res, "around_and_before"); // one anchor at a time
     const legacyPaging = k.tid === "legacy" && ctx.legacyHistory; // the legacy conversation crosses its resets (Codex f0b6276)
     if (before !== null && !(legacyPaging ? LEGACY_CURSOR_RE : MESSAGE_ID_RE).test(before)) return bad(res, "bad_cursor");
+    if (around !== null && !MESSAGE_ID_RE.test(around)) return bad(res, "bad_cursor"); // a plain message id (no reset-ledger cursor)
     if (!link?.isUp?.()) return linkDown(res);
     try {
+      if (around !== null) return res.json(await aroundWindow(k, around, Math.min(Math.max(intOr(req.query.limit, AROUND_DEFAULT_LIMIT), AROUND_MIN_LIMIT), HISTORY_MAX_LIMIT), legacyPaging));
       if (legacyPaging && before !== null) {
         // the legacy /history?before= translation, unchanged: the reset-ledger cursor ("<resetId>" | "<messageId>.<resetId>" | id)
         // and anchoredPage(), which continues into the conversation before the previous reset this bridge made
@@ -597,6 +604,38 @@ export function registerThreadRoutes(router, ctx) {
       res.json({ ok: true, thread: k.tid, messages, earlier, found });
     } catch (err) { failRead(res, err, "history"); }
   });
+
+  /**
+   * B6 (history.around.v1): up to `n` rows centred on message `id` (n/2 before, n/2 after) from ONE anchored chat.history read, so a
+   * search hit in the old part of a conversation opens at its message in one request. The same row mapping as paging back.
+   *   earlier  id of the oldest row of the window when older rows exist (pass it as `before`), else null
+   *   later    id of the newest row of the window when newer rows exist (pass it as `around`: the window it returns overlaps by one
+   *            row and the caller drops repeats by id), null at the newest end
+   *   found    false (and no rows) when the id is not a row of this conversation
+   * The engine says whether the window starts/ends at the transcript's edge (anchor.hasOlder / anchor.hasNewer); an older engine
+   * that does not is read conservatively: more rows on a side exist when the read had at least a page's worth on that side.
+   * The legacy conversation reuses anchoredPage() (reset-aware, a fixed window).
+   */
+  async function aroundWindow(k, id, n, legacyPaging) {
+    if (legacyPaging && ctx.legacyHistory.around) {
+      const p = await ctx.legacyHistory.around(id);
+      return { ok: true, thread: k.tid, messages: ctx.mapRows(k.qualified, p.messages), earlier: p.earlier, later: p.later ?? null, found: p.found };
+    }
+    const r = await link.request("chat.history", { sessionKey: k.qualified, limit: Math.min(2 * n + 1, CHAT_HISTORY_MAX), messageId: id }, { timeoutMs: READ_TIMEOUT_MS });
+    const raw = Array.isArray(r?.messages) ? r.messages : [];
+    const at = raw.findIndex((m) => m?.__openclaw?.id === id);
+    if (at < 0) return { ok: true, thread: k.tid, messages: [], earlier: null, later: null, found: false };
+    const nBefore = Math.floor(n / 2); const nAfter = n - 1 - nBefore;
+    const from = Math.max(0, at - nBefore); const to = Math.min(raw.length, at + nAfter + 1);
+    const rows = raw.slice(from, to);
+    const ids = rows.map((m) => m?.__openclaw?.id).filter((x) => typeof x === "string" && MESSAGE_ID_RE.test(x));
+    const olderLeft = typeof r?.anchor?.hasOlder === "boolean" ? r.anchor.hasOlder : at >= Math.max(nBefore, 1);
+    const newerLeft = typeof r?.anchor?.hasNewer === "boolean" ? r.anchor.hasNewer : raw.length - 1 - at >= Math.max(nAfter, 1);
+    // trimmed rows are rows too: the engine's own edge flags only speak for what it did NOT send
+    const earlier = (from > 0 || olderLeft) && ids.length ? ids[0] : null;
+    const later = (to < raw.length || newerLeft) && ids.length ? ids.at(-1) : null;
+    return { ok: true, thread: k.tid, messages: ctx.mapRows(k.qualified, rows), earlier, later, found: true };
+  }
 
   const media = mediaHandler({ ...ctx.media, readable: () => true,
     findMessage: async (key, messageId) => {

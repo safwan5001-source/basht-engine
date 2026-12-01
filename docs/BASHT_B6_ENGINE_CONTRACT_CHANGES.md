@@ -21,3 +21,13 @@
    the gathered results are returned with `truncated: true`; an error only when nothing could be read.
 8. **Redaction hardening (review):** input capped at 4096 chars; paths after any non-word character; `name: value`, Authorization
    schemes and Arabic names; pure-hex threshold 24; assignment scanning is token-based and every other regex is bounded (linear).
+
+# E2 (B6 `around` for thread history)
+
+9. **`history.around.v1`** is advertised right after `search.scope.v2` and before the thread ids (thread routes mounted only);
+   `GET /threads/:tid/history?around=<messageId>[&limit=]` answers a centred window with `earlier` and a new `later`. `around` +
+   `before` is 400. `later` is passed back as `around` (the next window overlaps; the caller drops repeats by id) rather than as a new
+   parameter, so the route has one anchor parameter per direction and no new engine call. The legacy tid reuses `anchoredPage(..., "around")`,
+   which now also returns `later` in that mode (additive; legacy `GET /history?around=` does not expose it).
+10. **Unverified against a live OpenClaw:** the window shape (rows on both sides of the anchor) is the one the legacy `around` already
+    assumes; `anchor.hasNewer` is read when present, otherwise inferred from a full side. Check once on a real engine before the API flag.

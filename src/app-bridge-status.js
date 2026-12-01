@@ -22,6 +22,11 @@ export const EXTRA_FEATURES = Object.freeze([
  *   search.scope.v2  POST /threads/search {q, tids[], include?: ("whatsapp_owner"|"main")[]}: results carry `source` and `tid|null`
  */
 export const SEARCH_SCOPE_FEATURES = Object.freeze(["search.scope.v2"]);
+/**
+ * B6 (E2): same placement rule as SEARCH_SCOPE_FEATURES (thread routes mounted), listed right after it.
+ *   history.around.v1  GET /threads/:tid/history?around=<messageId>[&limit=]: a window centred on one message; answer adds `later`
+ */
+export const HISTORY_AROUND_FEATURES = Object.freeze(["history.around.v1"]);
 
 const GUARD_ID = "basht-resume-guard";
 /**

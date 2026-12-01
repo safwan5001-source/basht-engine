@@ -56,7 +56,7 @@ import { createLiveRoutes } from "./app-bridge-live.js";
 import { FEATURES, REASONS, normalizeSpeechProviderId, readVoiceGuard, speakStatus } from "./app-bridge-voice.js";
 import { createSigningVerifier } from "./app-bridge-signing.js";
 import { createRunsProbe } from "./app-bridge-runs.js";
-import { EXTRA_FEATURES, SEARCH_SCOPE_FEATURES, attachmentLimits, resumeGuardConfigured, wrapperCommit } from "./app-bridge-status.js";
+import { EXTRA_FEATURES, HISTORY_AROUND_FEATURES, SEARCH_SCOPE_FEATURES, attachmentLimits, resumeGuardConfigured, wrapperCommit } from "./app-bridge-status.js";
 import { createAppControl } from "./app-control.js";
 import { SEND_BODY_LIMIT, cleanLiveText, createRefCache, checkMediaFile, extractMedia, mediaRoots, parseImages, publicMedia, registerMediaRoute, turnContent } from "./app-bridge-media.js";
 import { CURSOR_RE, STEPS_EVERY_MS, anchoredPage, cleanSnippet, createResetLedger, isResetRow, registerConvoRoutes, rowId, stepsFrom } from "./app-bridge-convo.js";
@@ -451,7 +451,7 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
     res.json({
       ok: true, appSession: APP_SESSION_KEY, link: link ? link.status() : { state: "off" },
       // FEATURES is the shared voice contract with the app (src/fixtures/voice-contract.json); EXTRA_FEATURES are the non-voice ids after it
-      features: [...FEATURES, ...EXTRA_FEATURES, ...(threadsOpen() ? [...SEARCH_SCOPE_FEATURES, ...THREAD_FEATURES] : [])],
+      features: [...FEATURES, ...EXTRA_FEATURES, ...(threadsOpen() ? [...SEARCH_SCOPE_FEATURES, ...HISTORY_AROUND_FEATURES, ...THREAD_FEATURES] : [])],
       wrapper: { commit: wrapperCommit(env) }, // 12 hex characters of the build's commit, or null; nothing else from the environment
       attachments: attachmentLimits(), // the limits /send and /media enforce (bytes), from the real constants
       voice: { ...speakStatus(guard, { linkUp: link?.isUp?.() === true, toolPath: !!speechDir }), warnings: guard.warnings },
@@ -1046,6 +1046,7 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
       // the legacy conversation's paging across resets: the same ledger cursor and anchoredPage() as legacy /history (Codex f0b6276)
       legacyHistory: {
         page: (cursor) => (gatewayCall ? anchoredPage(convoCtx, APP_SESSION_KEY, cursor, "before") : Promise.reject(Object.assign(new Error("no gatewayCall"), { code: "link_down" }))),
+        around: (id) => (gatewayCall ? anchoredPage(convoCtx, APP_SESSION_KEY, id, "around") : Promise.reject(Object.assign(new Error("no gatewayCall"), { code: "link_down" }))),
         earlierOf: (rows) => {
           const first = rows.find((m) => m && (m.role === "user" || m.role === "assistant" || isResetRow(m)));
           return first && isResetRow(first) && ledger.anchorFor(rowId(first)) ? rowId(first) : null;
