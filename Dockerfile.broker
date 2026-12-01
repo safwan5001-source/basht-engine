@@ -33,6 +33,10 @@ RUN apt-get update \
 # Unprivileged runtime user (the entrypoint starts as root only to prepare the volume, then drops to it).
 RUN groupadd --system --gid 10001 broker \
   && useradd --system --uid 10001 --gid broker --no-create-home --shell /usr/sbin/nologin broker
+# Second review, finding 3: the hostile-file parsers (ImageMagick, poppler, unzip) run in a SEPARATE uid with no secret and no access to the
+# broker's state or process (hq-parse-worker.mjs, started by the entrypoint when BASHT HQ is enabled).
+RUN groupadd --system --gid 10002 broker-parse \
+  && useradd --system --uid 10002 --gid broker-parse --no-create-home --shell /usr/sbin/nologin broker-parse
 
 WORKDIR /app
 # Only the skill scripts (tests are excluded by .dockerignore).
@@ -47,6 +51,8 @@ COPY --chmod=755 broker-entrypoint.sh /usr/local/bin/broker-entrypoint.sh
 ENV PORT=8080
 ENV BROKER_PRIVATE_PORT=8081
 ENV BROKER_STATE_DIR=/broker-data
+# BASHT HQ (inert unless BROKER_HQ_ENABLED=1): the isolated file parser is MANDATORY there; the entrypoint sets BROKER_HQ_PARSE_SOCKET.
+ENV BROKER_HQ_PARSE_REQUIRED=1
 EXPOSE 8080
 
 # Health probe via node (no curl in the image). Hits the public listener only.

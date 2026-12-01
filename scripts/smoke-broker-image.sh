@@ -12,7 +12,8 @@ FAILS=0; N=0
 ok()  { N=$((N+1)); echo "ok $N - $1"; }
 bad() { N=$((N+1)); FAILS=$((FAILS+1)); echo "not ok $N - $1"; }
 check() { if eval "$2"; then ok "$1"; else bad "$1  [$2]"; fi; }
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+NAME2="$NAME-hq"
+cleanup() { docker rm -f "$NAME" "$NAME2" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 PUB=18080; PRIV=18081
@@ -95,6 +96,29 @@ echo "# image size (bytes): $(docker image inspect "$IMAGE" --format '{{.Size}}'
 check "image has no baked-in secrets (docker inspect env)" '! docker inspect "$IMAGE" --format "{{json .Config.Env}}" | grep -qiE "SECRET|TOKEN|PASSWORD|APPROVAL|OPERATOR|DAFTRA_(API|WRITE)"'
 check "image ships no test files" '! docker run --rm --entrypoint sh "$IMAGE" -c "ls /app/scripts" | grep -qE "\.test\.mjs|test-helper"'
 check "container still running (no crash loop)" '[ "$(docker inspect -f "{{.State.Running}}" "$NAME")" = true ]'
+
+# Second independent review, finding 3: with BASHT HQ enabled the file parsers run in a SEPARATE uid (broker-parse, 10002) behind a unix socket. A second
+# container with HQ switched on (fake secrets, no published ports) proves it INSIDE the built image: who runs the worker, what it can see, what it cannot.
+HQ_ENV=(-e "BROKER_HQ_ENABLED=1" -e "BROKER_HQ_GATEWAYS=TD-A" -e "BROKER_HQ_GATEWAY_SECRET_TD_A=smoke-gateway-secret-0123456789-0123456789-abcd"
+        -e "BROKER_HQ_TENANT_ID=smoke" -e "BROKER_HQ_CONTROL_PLANE_URL=http://127.0.0.1:9" -e "BROKER_HQ_CP_SECRET=smoke-cp-secret-0123456789-0123456789-abcdefgh")
+docker run -d --name "$NAME2" "${FAKE_ENV[@]}" "${HQ_ENV[@]}" "$IMAGE" >/dev/null || { echo "not ok - HQ container failed to start"; exit 1; }
+for _ in $(seq 1 40); do docker exec "$NAME2" test -S /run/hq-parse/parse.sock 2>/dev/null && break; sleep 0.5; done
+pid_of() { docker exec "$NAME2" sh -c 'for p in /proc/[0-9]*; do if tr "\000" " " < "$p/cmdline" 2>/dev/null | grep -q "$1"; then echo "${p#/proc/}"; fi; done | head -1' sh "$1"; }
+uid_of_pid() { docker exec "$NAME2" awk '/^Uid:/{print $2}' "/proc/$1/status"; }
+WPID="$(pid_of '[h]q-parse-worker.mjs')"; BPID="$(pid_of '[d]aftra-broker-service.mjs')"
+export WPID BPID
+check "HQ enabled: the parse worker is running as uid 10002 (broker-parse), the broker service as 10001" '[ -n "$WPID" ] && [ -n "$BPID" ] && [ "$(uid_of_pid "$WPID")" = 10002 ] && [ "$(uid_of_pid "$BPID")" = 10001 ]'
+check "the worker socket is group-broker, mode 660 (the broker can use it, nobody else can)" '[ "$(docker exec "$NAME2" stat -c "%a %U %G" /run/hq-parse/parse.sock)" = "660 broker-parse broker" ]'
+check "the worker has NO secret in its environment (scrubbed with env -i)" '! docker exec "$NAME2" sh -c "tr \"\\000\" \"\\n\" < /proc/$WPID/environ" 2>/dev/null | grep -qiE "SECRET|TOKEN|PASSWORD|DAFTRA|BROKER_|OPERATOR"'
+check "the broker really parses THROUGH the worker inside the image (decode a PNG with the worker runner as uid 10001)" 'docker exec -u 10001 "$NAME2" node -e "
+  Promise.all([import(\"/app/hq/hq-tools.mjs\"), import(\"/app/hq/hq-parse-client.mjs\"), import(\"/app/hq/hq-visual-gate.mjs\")]).then(async ([t, c, g]) => {
+    t.setToolRunner(c.createWorkerRunner({ socketPath: \"/run/hq-parse/parse.sock\" }));
+    const png = require(\"node:child_process\").execFileSync(\"convert\", [\"-size\", \"4x4\", \"xc:red\", \"png:-\"]);
+    const d = await g.decode(png); process.exit(d.width === 4 && t.toolRunnerInfo().mode === \"worker\" ? 0 : 1); }).catch(() => process.exit(1))"'
+# what a compromised parser (running as 10002) could try: the broker's environment (keys) and its private state
+check "as the worker uid (10002): the broker's /proc environment is NOT readable" '! docker exec -u 10002 "$NAME2" sh -c "cat /proc/$BPID/environ >/dev/null" 2>/dev/null'
+check "as the worker uid (10002): the broker's state directory is NOT readable or listable" '! docker exec -u 10002 "$NAME2" sh -c "ls /broker-data >/dev/null" 2>/dev/null'
+check "HQ container still running and the HQ-disabled container never started a worker" '[ "$(docker inspect -f "{{.State.Running}}" "$NAME2")" = true ] && ! docker exec "$NAME" test -e /run/hq-parse/parse.sock'
 
 echo "1..$N"; echo "# fails $FAILS"
 [ "$FAILS" -eq 0 ]

@@ -125,6 +125,19 @@ test('Dockerfile.broker: the apt package set is a deliberate allowlist (DEC-41 /
   assert.deepEqual(allow[0], ['GIF', 'GRAY', 'INFO', 'JPEG', 'JPG', 'NULL', 'PNG', 'RGB', 'RGBA', 'WEBP'], 'policy: coder allowlist changed');
 });
 
+test('Dockerfile.broker + entrypoint: the file parsers run in their own uid with a scrubbed environment (second review, finding 3)', () => {
+  const d = dockerfileLines('Dockerfile.broker').join('\n'); const e = code('broker-entrypoint.sh');
+  assert.match(d, /groupadd --system --gid 10002 broker-parse/); assert.match(d, /useradd --system --uid 10002 --gid broker-parse .* broker-parse/);
+  assert.match(d, /ENV BROKER_HQ_PARSE_REQUIRED=1/, 'the isolated parser is mandatory whenever HQ is enabled');
+  assert.match(e, /BROKER_HQ_ENABLED/); assert.match(e, /gosu "\$PARSE_USER:\$PARSE_USER" env -i /, 'worker starts with a scrubbed environment (env -i), never the broker environment');
+  assert.doesNotMatch(e, /env -i[^\n]*(SECRET|TOKEN|PASSWORD|DAFTRA|OPERATOR)/, 'no secret is handed to the worker');
+  assert.match(e, /install -d -o "\$PARSE_USER" -g "\$RUN_USER" -m 2770/, 'socket dir: worker-owned, group broker');
+  assert.match(e, /BROKER_HQ_PARSE_REQUIRED[^\n]*die/, 'unprivileged start with the parser required fails closed');
+  // the worker never runs as root and the broker code has no direct parser exec left
+  assert.match(read('broker/hq/lib/hq-parse-worker.mjs'), /refusing to run as root/);
+  for (const f of ['broker/hq/lib/hq-visual-gate.mjs', 'broker/hq/lib/hq-attachments.mjs']) assert.doesNotMatch(code(f), /child_process/, f + ' must not exec parsers itself');
+});
+
 test('Dockerfile.broker: minimal, pinned, non-root drop, healthcheck, only the skill scripts', () => {
   const lines = dockerfileLines('Dockerfile.broker'); const t = lines.join('\n');
   const from = lines.filter((l) => /^FROM\b/.test(l));

@@ -16,7 +16,7 @@
 //       text    .txt / .csv / .md: valid UTF-8, no NUL; CSV cells starting with = + - @ are refused (formula injection)
 //       SVG     refused wherever it appears in the first 4 KiB, whatever the name (V-11)
 //   * temp:     parser temp copies are removed after every call (refused ones included)
-import { execFile, spawn } from 'node:child_process';
+import { runTool } from './hq-tools.mjs';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, rmSync, mkdirSync } from 'node:fs';
 import { basename, extname, join, resolve, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -35,27 +35,17 @@ const TYPES = {
   text: { mime: 'text/plain; charset=utf-8', exts: ['.txt'] }, csv: { mime: 'text/csv; charset=utf-8', exts: ['.csv'] },
   markdown: { mime: 'text/markdown; charset=utf-8', exts: ['.md'] },
 };
-const CHILD_ENV = { PATH: '/usr/bin:/bin:/usr/local/bin', HOME: '/nonexistent', LC_ALL: 'C' };
-
 const refuse = (code, message, detail) => new GateRefused(code, message, detail);
 
-function run(cmd, args, timeout = 20_000) {
-  return new Promise((res) => {
-    execFile(cmd, args, { timeout, maxBuffer: 1 << 20, killSignal: 'SIGKILL', env: CHILD_ENV },
-      (err, stdout, stderr) => res({ code: err ? (typeof err.code === 'number' ? err.code : -1) : 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }));
-  });
-}
-
-/** Stream a child's stdout, counting bytes; kill it past `cap`. Resolves { code, bytes, over }. */
-function countOutput(cmd, args, cap, timeout = 30_000) {
-  return new Promise((res) => {
-    const child = spawn(cmd, args, { env: CHILD_ENV, stdio: ['ignore', 'pipe', 'ignore'] });
-    let bytes = 0; let over = false;
-    const t = setTimeout(() => child.kill('SIGKILL'), timeout);
-    child.stdout.on('data', (d) => { bytes += d.length; if (bytes > cap && !over) { over = true; child.kill('SIGKILL'); } });
-    child.on('close', (code) => { clearTimeout(t); res({ code, bytes, over }); });
-    child.on('error', () => { clearTimeout(t); res({ code: -1, bytes, over }); });
-  });
+/** Run a parser tool through the isolated runner (hq-tools.mjs). Files are shipped to the worker; $DIR is its private directory. */
+async function tool(cmd, args, { files = [], outputs = [], timeoutMs = 20_000, stdoutMode = 'buffer', stdoutCap = 1 << 20 } = {}) {
+  try {
+    const r = await runTool({ cmd, args, files, outputs, timeoutMs, stdoutMode, stdoutCap });
+    return { code: r.code, stdout: String(r.stdout ?? ''), bytes: r.bytes, over: r.over, outputs: r.outputs ?? {} };
+  } catch (e) {
+    if (e?.code === 'PARSER_UNAVAILABLE') throw refuse('PARSER_UNAVAILABLE', 'the isolated parser is not available; nothing was processed');
+    throw refuse('TOOL_FAILED', 'the file could not be processed safely');
+  }
 }
 
 const insideRoot = (real, roots) => roots.some((r) => { let rr; try { rr = realpathSync(resolve(r)); } catch { return false; } return real === rr || real.startsWith(rr + sep); });
@@ -136,47 +126,38 @@ export function inspectZip(buf) {
   return { entries, declared, names: [...names] };
 }
 
-async function sanitizePdf(tmpDir, buf) {
+async function sanitizePdf(buf) {
   if (!buf.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw refuse('PDF_INVALID', 'no PDF header at the start of the file');
-  const inP = join(tmpDir, 'in-' + randomBytes(8).toString('hex') + '.pdf'); const outP = inP.replace('/in-', '/out-');
-  writeFileSync(inP, buf, { mode: 0o600, flag: 'wx' });
-  try {
-    const r = await run('pdfinfo', [inP]);
-    if (r.code !== 0) throw refuse('PDF_INVALID', 'pdfinfo could not parse the PDF');
-    const enc = /^Encrypted:\s+(\S+)/m.exec(r.stdout)?.[1]; const pages = Number(/^Pages:\s+(\d+)/m.exec(r.stdout)?.[1]);
-    if (enc && enc !== 'no') throw refuse('PDF_ENCRYPTED', 'encrypted PDFs are not accepted');
-    if (!(pages >= 1) || pages > PDF_MAX_PAGES) throw refuse('PDF_PAGES', `page count must be 1..${PDF_MAX_PAGES}`);
-    // document-level JavaScript: pdfinfo reports `JavaScript: yes`, and `pdfinfo -js` prints only the scripts (empty when none).
-    // (Neither sees every /OpenAction or annotation script: the re-render below is the control that removes those.)
-    const js = await run('pdfinfo', ['-js', inP]);
-    if (/^JavaScript:\s+yes/m.test(r.stdout) || js.stdout.trim() !== '') throw refuse('PDF_ACTIVE_CONTENT', 'the PDF carries JavaScript');
-    if (/\/(JavaScript|JS|Launch|EmbeddedFile|RichMedia|XFA|SubmitForm|ImportData|GoToR)\b/.test(buf.toString('latin1'))) throw refuse('PDF_ACTIVE_CONTENT', 'the PDF carries scripts, actions or embedded files');
-    // H2: whatever the parser above missed (object streams, #xx names, unlisted actions), the delivered copy is RE-RENDERED
-    const rr = await run('pdftocairo', ['-pdf', inP, outP], 60_000);
-    if (rr.code !== 0) throw refuse('PDF_INVALID', 'the PDF could not be re-rendered safely');
-    const { readFileSync } = await import('node:fs');
-    const clean = readFileSync(outP);
-    const check = await run('pdfinfo', [outP]);
-    if (check.code !== 0 || Number(/^Pages:\s+(\d+)/m.exec(check.stdout)?.[1]) !== pages) throw refuse('PDF_INVALID', 're-rendered PDF failed verification');
-    return { clean, pages };
-  } finally { rmSync(inP, { force: true }); rmSync(outP, { force: true }); }
+  const r = await tool('pdfinfo', ['$DIR/in.pdf'], { files: [{ name: 'in.pdf', bytes: buf }] });
+  if (r.code !== 0) throw refuse('PDF_INVALID', 'pdfinfo could not parse the PDF');
+  const enc = /^Encrypted:\s+(\S+)/m.exec(r.stdout)?.[1]; const pages = Number(/^Pages:\s+(\d+)/m.exec(r.stdout)?.[1]);
+  if (enc && enc !== 'no') throw refuse('PDF_ENCRYPTED', 'encrypted PDFs are not accepted');
+  if (!(pages >= 1) || pages > PDF_MAX_PAGES) throw refuse('PDF_PAGES', `page count must be 1..${PDF_MAX_PAGES}`);
+  // document-level JavaScript: pdfinfo reports `JavaScript: yes`, and `pdfinfo -js` prints only the scripts (empty when none).
+  // (Neither sees every /OpenAction or annotation script: the re-render below is the control that removes those.)
+  const js = await tool('pdfinfo', ['-js', '$DIR/in.pdf'], { files: [{ name: 'in.pdf', bytes: buf }] });
+  if (/^JavaScript:\s+yes/m.test(r.stdout) || js.stdout.trim() !== '') throw refuse('PDF_ACTIVE_CONTENT', 'the PDF carries JavaScript');
+  if (/\/(JavaScript|JS|Launch|EmbeddedFile|RichMedia|XFA|SubmitForm|ImportData|GoToR)\b/.test(buf.toString('latin1'))) throw refuse('PDF_ACTIVE_CONTENT', 'the PDF carries scripts, actions or embedded files');
+  // H2: whatever the parser above missed (object streams, #xx names, unlisted actions), the delivered copy is RE-RENDERED
+  const rr = await tool('pdftocairo', ['-pdf', '$DIR/in.pdf', '$DIR/out.pdf'], { files: [{ name: 'in.pdf', bytes: buf }], outputs: ['out.pdf'], timeoutMs: 60_000 });
+  const clean = rr.outputs['out.pdf'];
+  if (rr.code !== 0 || !clean || clean.length === 0) throw refuse('PDF_INVALID', 'the PDF could not be re-rendered safely');
+  const check = await tool('pdfinfo', ['$DIR/out.pdf'], { files: [{ name: 'out.pdf', bytes: clean }] });
+  if (check.code !== 0 || Number(/^Pages:\s+(\d+)/m.exec(check.stdout)?.[1]) !== pages) throw refuse('PDF_INVALID', 're-rendered PDF failed verification');
+  return { clean, pages };
 }
 
-async function checkZip(tmpDir, buf) {
+async function checkZip(buf) {
   const z = inspectZip(buf);
-  const p = join(tmpDir, 'z-' + randomBytes(8).toString('hex') + '.zip');
-  writeFileSync(p, buf, { mode: 0o600, flag: 'wx' });
-  try {
-    const t = await run('unzip', ['-tqq', p]);
-    if (t.code !== 0) throw refuse('ZIP_CORRUPT', 'CRC / structure check failed (corrupt or truncated archive)');
-    // H3: the TRUE uncompressed size, by inflating (streamed and capped), never the sizes the archive declares
-    const c = await countOutput('unzip', ['-p', '-qq', p], ZIP.maxTotal);
-    if (c.over) throw refuse('ZIP_BOMB', 'uncompressed size over the cap');
-    if (c.code !== 0) throw refuse('ZIP_CORRUPT', 'the archive could not be inflated');
-    if (c.bytes !== z.declared) throw refuse('ZIP_INCONSISTENT', 'declared sizes do not match the inflated content');
-    if (c.bytes > buf.length * ZIP.maxRatio) throw refuse('ZIP_BOMB', 'compression ratio over the cap');
-    return { entries: z.entries, uncompressed: c.bytes };
-  } finally { rmSync(p, { force: true }); }
+  const t = await tool('unzip', ['-tqq', '$DIR/z.zip'], { files: [{ name: 'z.zip', bytes: buf }] });
+  if (t.code !== 0) throw refuse('ZIP_CORRUPT', 'CRC / structure check failed (corrupt or truncated archive)');
+  // H3: the TRUE uncompressed size, by inflating (streamed and capped), never the sizes the archive declares
+  const c = await tool('unzip', ['-p', '-qq', '$DIR/z.zip'], { files: [{ name: 'z.zip', bytes: buf }], stdoutMode: 'count', stdoutCap: ZIP.maxTotal, timeoutMs: 30_000 });
+  if (c.over) throw refuse('ZIP_BOMB', 'uncompressed size over the cap');
+  if (c.code !== 0) throw refuse('ZIP_CORRUPT', 'the archive could not be inflated');
+  if (c.bytes !== z.declared) throw refuse('ZIP_INCONSISTENT', 'declared sizes do not match the inflated content');
+  if (c.bytes > buf.length * ZIP.maxRatio) throw refuse('ZIP_BOMB', 'compression ratio over the cap');
+  return { entries: z.entries, uncompressed: c.bytes };
 }
 
 function textKind(ext) { return ext === '.csv' ? 'csv' : ext === '.md' ? 'markdown' : ext === '.txt' ? 'text' : null; }
@@ -205,8 +186,7 @@ export async function stageBytes({ buf, name, store, tmpDir, quotaBytes = null }
   if (!kind) kind = textKind(ext);
   if (!kind) throw refuse('UNSUPPORTED_TYPE', 'type not recognised from content');
   if (!TYPES[kind].exts.includes(ext)) throw refuse('EXTENSION_MISMATCH', `content is ${kind} but the name ends with ${ext || '(none)'}`);
-  mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-  sweepStore(tmpDir);                                                                   // temp copies a killed run left behind
+  if (tmpDir) { mkdirSync(tmpDir, { recursive: true, mode: 0o700 }); sweepStore(tmpDir); }   // parser temp copies now live in the worker's private dirs; sweep legacy leftovers
   const extra = {}; let out = buf; let mimeKind = kind;
   if (['png', 'jpeg', 'webp', 'gif'].includes(kind)) {
     const d = await decode(buf, 'attachment');
@@ -214,9 +194,9 @@ export async function stageBytes({ buf, name, store, tmpDir, quotaBytes = null }
     else { out = await canonicalPng(d.rgba, d.width, d.height); mimeKind = 'png'; if (ext !== '.png') { display = display.slice(0, -ext.length) + '.png'; ext = '.png'; } }
     Object.assign(extra, { width: d.width, height: d.height, reencoded: true });
   } else if (kind === 'pdf') {
-    const r = await sanitizePdf(tmpDir, buf); out = r.clean; Object.assign(extra, { pages: r.pages, rerendered: true });
+    const r = await sanitizePdf(buf); out = r.clean; Object.assign(extra, { pages: r.pages, rerendered: true });
   } else if (kind === 'zip') {
-    Object.assign(extra, await checkZip(tmpDir, buf));
+    Object.assign(extra, await checkZip(buf));
   } else {
     try { new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { throw refuse('TEXT_INVALID', 'not valid UTF-8'); }
     if (buf.includes(0)) throw refuse('TEXT_INVALID', 'NUL byte in text');

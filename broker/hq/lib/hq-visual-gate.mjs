@@ -16,13 +16,12 @@
 // The gate is deterministic and CANNOT judge semantics (brief compliance, Arabic text correctness, taste): that is miyar's independent
 // review (track V4). Its verdict is a precondition for miyar's review and the owner's approval, never a substitute for them.
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { runTool, POLICY_DIR as TOOL_POLICY_DIR } from './hq-tools.mjs';
 import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync, lstatSync, renameSync, chmodSync, existsSync, readdirSync, rmSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join, resolve } from 'node:path';
 
 export const GATE_VERSION = 'hq-visual-gate/1';
-const POLICY_DIR = join(dirname(fileURLToPath(import.meta.url)), 'magick-policy');
+const POLICY_DIR = TOOL_POLICY_DIR;                       // the coder allowlist now lives with the tool runner (hq-tools.mjs)
 const MAX_BYTES = 40 * 1024 * 1024;
 const MAX_PIXELS = 25_000_000;
 const TIMEOUT_MS = 20_000;
@@ -44,14 +43,16 @@ export function sniff(buf) {
   return null;
 }
 
-function magick(args, input, { maxBuffer = 4 * MAX_PIXELS + 1024 } = {}) {
-  return new Promise((resolveP, reject) => {
-    const child = execFile('convert', args, { encoding: 'buffer', timeout: TIMEOUT_MS, maxBuffer, killSignal: 'SIGKILL',
-      env: { PATH: '/usr/bin:/bin', MAGICK_CONFIGURE_PATH: POLICY_DIR, MAGICK_THREAD_LIMIT: '2', HOME: '/nonexistent' } },
-    (err, stdout) => (err ? reject(new GateRefused('DECODE_FAILED', 'the image could not be decoded safely', { tool: 'convert' })) : resolveP(stdout)));
-    child.stdin.on('error', () => {});
-    child.stdin.end(input);
-  });
+async function magick(args, input, { maxBuffer = 4 * MAX_PIXELS + 1024 } = {}) {
+  // second review (finding 3): ImageMagick runs in the parse worker (its own uid, no secrets) when one is configured; see hq-tools.mjs
+  let r;
+  try { r = await runTool({ cmd: 'convert', args, stdin: input, stdoutMode: 'buffer', stdoutCap: maxBuffer, timeoutMs: TIMEOUT_MS }); }
+  catch (e) {
+    if (e?.code === 'PARSER_UNAVAILABLE') throw new GateRefused('PARSER_UNAVAILABLE', 'the isolated parser is not available; nothing was processed', { tool: 'convert' });
+    throw new GateRefused('DECODE_FAILED', 'the image could not be decoded safely', { tool: 'convert' });
+  }
+  if (r.code !== 0) throw new GateRefused('DECODE_FAILED', 'the image could not be decoded safely', { tool: 'convert' });
+  return r.stdout;
 }
 
 /** Decode `buf` (pinned coder) to { format, width, height, frames, lossless, rgba }. Refuses anything outside the caps. */

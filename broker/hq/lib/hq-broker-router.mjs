@@ -76,6 +76,8 @@ import { createPreflightCache, createBindingCache } from './hq-preflight.mjs';
 import { createAgentPolicy, DAFTRA_CMD_TOOLS, EFFECTFUL_RISKS, WEB_FETCH_TOOLS, VISUAL_TOOLS, STAGE_TOOLS } from './hq-agent-policy.mjs';
 import { gate as visualGate, seal, GateRefused } from './hq-visual-gate.mjs';
 import { stageBytes } from './hq-attachments.mjs';
+import { setToolRunner } from './hq-tools.mjs';
+import { createWorkerRunner } from './hq-parse-client.mjs';
 import { createControlPlaneClient, OVERSIGHT_AGENTS, BROKER_PRINCIPAL } from './hq-cp-client.mjs';
 import { createExecutionGuard, createProposalContextStore, ExecutionRefused } from './hq-execution.mjs';
 import { createSearchService, createRateLimiter, searchProviderFromEnv, SearchRefused, SEARCH_TOOLS } from './hq-search.mjs';
@@ -146,7 +148,13 @@ export function hqConfigFromEnv(env = process.env) {
   const fingerprints = fpRaw === 'off' ? 'off' : 'enforce';
   if (fpRaw !== undefined && fpRaw !== '' && !['enforce', 'off'].includes(fpRaw)) warnings.push('BROKER_HQ_FINGERPRINTS is not enforce|off: using enforce');
   const search = { perMinute: posInt(env.BROKER_HQ_SEARCH_PER_MINUTE, 10), perDay: posInt(env.BROKER_HQ_SEARCH_PER_DAY, 200) };
-  return { enabled, role, attestation, legacyHolds, correlation, keys, allowlists, egressAgents, fetchCap, canaries, customerNames, tenantId, egressGrants, fingerprints, search, issues, warnings };
+  // second review, finding 3: file parsers run in a separate uid behind a unix socket (set by broker-entrypoint.sh). REQUIRED=1 (the image default)
+  // makes a missing socket a readiness issue and an unreachable worker a refusal; unset = in-process (tests, development only).
+  const parseSocket = env.BROKER_HQ_PARSE_SOCKET ? String(env.BROKER_HQ_PARSE_SOCKET) : null;
+  const parseRequired = env.BROKER_HQ_PARSE_REQUIRED === '1';
+  if (parseSocket && !parseSocket.startsWith('/')) issues.push('BROKER_HQ_PARSE_SOCKET must be an absolute path');
+  if (enabled && parseRequired && !parseSocket) issues.push('BROKER_HQ_PARSE_REQUIRED=1 but BROKER_HQ_PARSE_SOCKET is not set (the isolated file parser is mandatory)');
+  return { enabled, role, attestation, legacyHolds, correlation, parseSocket, parseRequired, keys, allowlists, egressAgents, fetchCap, canaries, customerNames, tenantId, egressGrants, fingerprints, search, issues, warnings };
 }
 
 /**
@@ -205,6 +213,7 @@ export function createHqRouter(options = {}) {
   const preflight = createPreflightCache({ cp, now, log, tenantFor: () => cfg.tenantId ?? undefined });
   const bindings = createBindingCache({ cp, now });
   const requireBinding = env.BROKER_HQ_REQUIRE_SESSION_BINDING !== '0';
+  if (cfg.enabled && cfg.parseSocket) setToolRunner(createWorkerRunner({ socketPath: cfg.parseSocket }));   // finding 3: parsers run in the isolated worker
   const ready = issues.length === 0;
   const guard = executor ? createExecutionGuard({ cp, tenantId: cfg.tenantId, contexts, preflight, legacyHolds: cfg.legacyHolds, fingerprints: cfg.fingerprints, audit }) : null;
 
@@ -435,7 +444,7 @@ export function createHqRouter(options = {}) {
     let report;
     try { report = await visualGate({ original: b64(body.original_b64, 'original', cap), candidate: b64(body.candidate_b64, 'candidate', cap), masks: body.masks, asset,
       minChangedPixels: Number.isInteger(body.min_changed_pixels) && body.min_changed_pixels > 0 ? body.min_changed_pixels : 1 }); }
-    catch (e) { if (e instanceof GateRefused) throw new HqRefused(422, e.code, e.message); throw e; }
+    catch (e) { if (e instanceof GateRefused) throw new HqRefused(e.code === 'PARSER_UNAVAILABLE' ? 503 : 422, e.code, e.message); throw e; }
     // review H1: the sealed (= delivered) bytes are the canonical PNG of exactly the checked pixels, never the producer's file
     let sealed = null;
     if (report.pass) {
@@ -456,7 +465,7 @@ export function createHqRouter(options = {}) {
     await checkControls({ agentId: claims.agent, scope, effectful: true });
     let m;
     try { m = await stageBytes({ buf: b64(body?.content_b64, 'content', 25 * 1024 * 1024), name: String(body?.name ?? ''), store: sealedDir, tmpDir: stageTmp, quotaBytes: SEALED_QUOTA }); }
-    catch (e) { if (e instanceof GateRefused) throw new HqRefused(422, e.code, e.message); throw e; }
+    catch (e) { if (e instanceof GateRefused) throw new HqRefused(e.code === 'PARSER_UNAVAILABLE' ? 503 : 422, e.code, e.message); throw e; }
     audit('hq_attachment_staged', { agent: claims.agent, task: scope.task ?? null, sha256: m.sha256, kind: m.kind, bytes: m.bytes });
     return m;
   }
