@@ -26,7 +26,8 @@ export const R1_ROUTES = Object.freeze([
 // Marked PROPOSED until the control plane's coordination doc lists them; hq-p2-integration.test.mjs exercises them.
 // They mirror the CP's P2 Track C router.py / business.py / usage.py / egress.py (uncommitted in the CP worktree at the time of writing).
 export const PROPOSED_ROUTES = Object.freeze(['POST /business/fingerprints/check', 'POST /business/fingerprints/reserve', 'POST /business/fingerprints/resolve',
-  'POST /egress/grants/check', 'POST /egress/grants/request', 'POST /usage/model-events', 'POST /budget/precheck', 'POST /budget/release']);
+  'POST /egress/grants/check', 'POST /egress/grants/request', 'POST /usage/model-events', 'POST /budget/precheck', 'POST /budget/release',
+  'POST /egress/search/consume']);
 const ALL_ROUTES = [...R1_ROUTES, ...PROPOSED_ROUTES];
 const OVERSIGHT_ROUTES = R1_ROUTES.filter((r) => / \/(oversight|audit)\//.test(r));
 const OWNER_ONLY = new Set(['POST /sessions/bind', 'POST /sessions/unbind', 'POST /effects/reconcile', 'POST /effects/sweep', 'POST /kill-switch', 'POST /budgets', 'POST /agents/readiness', 'POST /tenants',
@@ -34,7 +35,8 @@ const OWNER_ONLY = new Set(['POST /sessions/bind', 'POST /sessions/unbind', 'POS
 // auth.py BROKER_ROUTES (§7.3)
 export const BROKER_ROUTES = Object.freeze(['POST /sessions/binding', 'POST /preflight', 'POST /effects/reserve', 'POST /effects/in_flight', 'POST /effects/confirm', 'POST /effects/unknown',
   'POST /effects/fail', 'POST /effects/retry', 'POST /effects/get', 'POST /approvals/consume', 'POST /usage', 'POST /broker/events',
-  'POST /business/fingerprints/check', 'POST /business/fingerprints/reserve', 'POST /business/fingerprints/resolve', 'POST /egress/grants/check']);
+  'POST /business/fingerprints/check', 'POST /business/fingerprints/reserve', 'POST /business/fingerprints/resolve', 'POST /egress/grants/check',
+  'POST /egress/search/consume']);
 
 const HOST_SESSION_KEY = /^[A-Za-z0-9:_.-]{1,200}$/;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_.:|-]{0,127}$/;
@@ -66,6 +68,7 @@ const MODELS = {
     agent_id: opt(P.AGENT), gateway: opt(/^(TD-A|TD-B)$/), run_id: opt(RUN_ID), tool_call_id: opt(RUN_ID), session_key: opt(HOST_SESSION_KEY), session_key_digest: opt(/^[0-9a-f]{32}$/),
     tenant_id: opt(P.TENANT), task_id: opt(P.UUID), duration_ms: { num: true, min: 0, max: 86_400_000 }, at: opt(/^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$/) },
   'POST /egress/grants/check': { ...SK, agent_id: str(P.AGENT), domain: str(/^[^:/@?#*\\ ]{4,253}$/) },
+  'POST /egress/search/consume': { agent_id: str(P.AGENT), query_chars: { num: true, min: 1, max: 2000 } },
   'POST /egress/grants/request': { ...SK, agent_id: str(P.AGENT), domain: str(/^[^:/@?#*\\ ]{4,253}$/), include_subdomains: { bool: true }, reason: str(/^[\s\S]{1,300}$/), ttl_seconds: { num: true, min: 60, max: 604800 }, tenant_id: opt(P.TENANT), task_id: opt(P.UUID) },
   'POST /budget/precheck': { agent_id: str(P.AGENT), provider: str(/^[a-z][a-z0-9_.-]{1,31}$/), model: str(/^[A-Za-z0-9][A-Za-z0-9_.:\/@-]{0,99}$/), est_input_tokens: { num: true, min: 0 }, est_output_tokens: { num: true, min: 0 }, est_cache_read_tokens: { num: true, min: 0 }, est_cache_write_tokens: { num: true, min: 0 } },
   'POST /budget/release': { reservation_id: str(P.UUID) },
@@ -347,6 +350,15 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
       return g ? { agent_id: b.agent_id, domain: host, allowed: true, via: 'grant', grant_id: g.grant_id, valid_until: new Date(g.valid_until * 1000).toISOString(), task_id: g.task_id }
         : { agent_id: b.agent_id, domain: host, allowed: false, via: null, reason: 'no_category_or_live_grant' };
     },
+    'POST /egress/search/consume': (p, b) => {                      // CP egress.py search_consume() (HQ 0009)
+      if (!p.broker) throw new HQError(403, 'broker_only');
+      if (p.agent !== b.agent_id) throw new HQError(403, 'search_of_another_agent');
+      st.searchUsage ??= new Map(); const u = st.searchUsage.get(b.agent_id) ?? { queries: 0, query_chars: 0, refused: 0 };
+      const mq = st.searchLimits?.queries ?? 150; const mc = st.searchLimits?.chars ?? 12000;
+      const allowed = u.queries + 1 <= mq && u.query_chars + b.query_chars <= mc;
+      if (allowed) { u.queries += 1; u.query_chars += b.query_chars; } else u.refused += 1;
+      st.searchUsage.set(b.agent_id, u); return { allowed, queries: u.queries, query_chars: u.query_chars, max_queries: mq, max_chars: mc, day: new Date(nowS() * 1000).toISOString().slice(0, 10) };
+    },
     'POST /egress/grants/request': (p, b) => {
       if (p.broker) throw new HQError(403, 'broker_route_forbidden');
       if (p.agent !== b.agent_id) throw new HQError(403, 'egress_request_of_another_agent');
@@ -448,6 +460,8 @@ export async function startMockControlPlane({ keys, nowS = () => Math.floor(Date
       budgetDeny: (agent) => st.budgetDeny.add(agent),
       budgetAllow: (agent) => st.budgetDeny.delete(agent),
       /** POST /egress/grants/request + /decide approve (owner) */
+      setSearchLimits: (queries, chars) => { st.searchLimits = { queries, chars }; },
+      searchUsage: (agent) => st.searchUsage?.get(agent) ?? null,
       grantEgress: ({ agent_id, domain, include_subdomains = true, tenant_id = null, task_id = null, ttl = 3600 }) => { const g = { grant_id: randomUUID(), agent_id, domain, include_subdomains, tenant_id, task_id: task_id?.toLowerCase() ?? null, valid_until: nowS() + ttl, active: true }; st.egressGrants.push(g); return g; },
       revokeEgress: (grant_id) => { for (const g of st.egressGrants) if (!grant_id || g.grant_id === grant_id) g.active = false; },
       /** POST /business/overrides (owner): single use, bound to (tenant, kind, fingerprint, payload_digest[, task]) */

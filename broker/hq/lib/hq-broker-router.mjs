@@ -236,7 +236,9 @@ export function createHqRouter(options = {}) {
     }
   }
   const search = createSearchService({ provider: options.searchProvider !== undefined ? options.searchProvider : safeProvider(), egress, grants: cfg.egressGrants && cp ? (a, h, s) => grantFor(a, h, s) : null,
-    limiter: createRateLimiter({ perMinute: cfg.search.perMinute, perDay: cfg.search.perDay, now }), audit });
+    limiter: createRateLimiter({ perMinute: cfg.search.perMinute, perDay: cfg.search.perDay, now }), audit,
+    // P2-R M7: the CP's persistent daily meter (HQ 0009) whenever the control plane is configured; the in-memory limiter stays as a burst guard
+    meter: cp ? (agent, chars) => cp.searchConsume(agent, { query_chars: chars }) : null });
   function safeProvider() { try { return searchProviderFromEnv(env, { fetcher: rawFetch }); } catch (e) { cfg.warnings.push('search provider is not usable (' + e.message + '): /v1/hq/web_search is off'); return null; } }
 
   async function verifyIdentity(req, path, rawBody, tools) {

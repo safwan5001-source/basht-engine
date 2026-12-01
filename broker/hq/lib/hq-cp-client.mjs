@@ -35,7 +35,9 @@ export const OVERSIGHT_AGENTS = Object.freeze(['miyar', 'haseen']);
 export const BROKER_ROUTES = Object.freeze(['/sessions/binding', '/preflight', '/effects/reserve', '/effects/in_flight', '/effects/confirm', '/effects/unknown',
   '/effects/fail', '/effects/retry', '/effects/get', '/approvals/consume', '/usage', '/broker/events',
   // P2 (CP Track C auth.py BROKER_ROUTES: hq_business_check / _legacy_reserve / _legacy_resolve, hq_egress_check)
-  '/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve', '/egress/grants/check']);
+  '/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve', '/egress/grants/check',
+  // Phase 3 (P2-R M7, CP auth.py hq_search_consume): the persistent search meter
+  '/egress/search/consume']);
 // P2 routes the engine calls, as implemented by the CP's Track C (services/api/app/hq/router.py + business.py / usage.py / egress.py /
 // knowledge_import.py; uncommitted in the CP worktree at the time of writing — re-check against its coordination doc §8 when it lands).
 export const P2_ROUTES = Object.freeze(['/business/fingerprints/check', '/business/fingerprints/reserve', '/business/fingerprints/resolve',
@@ -186,6 +188,8 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     //   {agent_id, run_kind: interactive|task|background} -> {action: allow|throttle|defer|deny, class, pool, reason, pools}
     quotaSignal: (agent, body, o) => request('POST', '/quota/signal', defined({ agent_id: agent, ...body }), as(agent, o)),
     quotaRoute: (agent, { run_kind }, o) => request('POST', '/quota/route', { agent_id: agent, run_kind }, as(agent, o)),
+    // persistent search meter (CP egress.py, HQ 0009; BROKER principal only): {agent_id, query_chars} -> {allowed, queries, max_queries, ...}
+    searchConsume: (agent, { query_chars }, o) => request('POST', '/egress/search/consume', { agent_id: agent, query_chars }, as(agent, o)),
   };
 }
 
