@@ -347,6 +347,39 @@
           }
         }
       },
+      "quotaGuard": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Phase 3 DEC-29: quota sentinel. Failed runs' redacted error excerpts -> POST /quota/signal (all agents, observation); before_agent_run -> POST /quota/route. New agents enforce; BASHT interactive is never called or blocked; BASHT background runs observe by default (enforce = owner decision). Fails open (availability control).",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "newAgents": {
+            "type": "string",
+            "enum": [
+              "enforce",
+              "observe",
+              "off"
+            ],
+            "default": "enforce"
+          },
+          "mainBackground": {
+            "type": "string",
+            "enum": [
+              "enforce",
+              "observe",
+              "off"
+            ],
+            "default": "observe"
+          },
+          "signals": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
       "memoryGuard": {
         "type": "object",
         "additionalProperties": false,

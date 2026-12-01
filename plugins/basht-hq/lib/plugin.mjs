@@ -13,6 +13,7 @@ import { registerCpTools, CP_TOOL_NAMES } from './cp-tools.mjs';
 import { createRunGuard } from './run-guard.mjs';
 import { createUsageMeter, createReservations } from './usage-meter.mjs';
 import { createRunCeiling, RUN_CEILING_DEFAULTS } from './run-ceiling.mjs';
+import { createQuotaGuard } from './quota-guard.mjs';
 import { createMemoryGuard, newAgentWorkspacesFromConfig } from './memory-guard.mjs';
 import { createPreflightCache, createBindingCache } from './vendor/hq-preflight.mjs';
 import { createControlPlaneClient } from './vendor/hq-cp-client.mjs';
@@ -44,6 +45,8 @@ export const DEFAULTS = Object.freeze({
   usageMeter: { enabled: true, includeMain: true },
   // P2-R H2: per-run ceiling (calls / provider-reported tokens) enforced at before_tool_call; main off (Basht unchanged)
   runCeiling: { ...RUN_CEILING_DEFAULTS },
+  // Phase 3 DEC-29: quota sentinel signals (all agents, observation) + routing (new agents enforce; main background observe)
+  quotaGuard: { enabled: true, newAgents: 'enforce', mainBackground: 'observe', signals: true },
   // P2 item 3: quarantine dreaming / memory artifacts in the NEW agents' workspaces (never main); agents default = config entries
   memoryGuard: { enabled: true, intervalMs: 60_000, agents: null, quarantineDir: null, allowMemoryMd: {} },
 });
@@ -55,6 +58,7 @@ export function resolveConfig(raw = {}) {
   c.runGuard = { ...DEFAULTS.runGuard, ...(raw?.runGuard ?? {}), budget: { ...DEFAULTS.runGuard.budget, ...(raw?.runGuard?.budget ?? {}) } };
   c.usageMeter = { ...DEFAULTS.usageMeter, ...(raw?.usageMeter ?? {}) };
   c.runCeiling = { ...DEFAULTS.runCeiling, ...(raw?.runCeiling ?? {}) };
+  c.quotaGuard = { ...DEFAULTS.quotaGuard, ...(raw?.quotaGuard ?? {}) };
   c.memoryGuard = { ...DEFAULTS.memoryGuard, ...(raw?.memoryGuard ?? {}) };
   const warnings = [];
   if (!['observe', 'enforce'].includes(c.mode)) { if (raw?.mode !== undefined) warnings.push('mode is not observe|enforce: ENFORCING'); c.mode = 'enforce'; }   // fail closed (R4 M9)
@@ -98,6 +102,8 @@ export function registerBashtHq(api, { env = process.env, fetcher, now = Date.no
   const usage = cfg.usageMeter.enabled === false ? null : createUsageMeter({ cp, reservations, mainAgentId: cfg.mainAgentId, includeMain: cfg.usageMeter.includeMain !== false, gateway: cfg.gateway, log: logLine, now });
   const runCeiling = createRunCeiling(cfg.runCeiling, { mainAgentId: cfg.mainAgentId, log: logLine });
   for (const w of runCeiling.warnings) warn({ evt: 'hq_config_invalid', what: w });
+  const quotaGuard = cfg.quotaGuard.enabled === false ? null : createQuotaGuard({ cp, mainAgentId: cfg.mainAgentId, mode: cfg.quotaGuard, log: logLine });
+  if (cfg.quotaGuard.mainBackground === 'enforce') warn({ evt: 'hq_owner_decision', what: 'quotaGuard.mainBackground=enforce: BASHT background runs (skill-workshop, cron, dreaming) yield under quota pressure (DEC-23/24)' });
   let memoryGuard = null;
   if (cfg.memoryGuard.enabled !== false) {
     const agents = cfg.memoryGuard.agents ?? newAgentWorkspacesFromConfig(api.config, { mainAgentId: cfg.mainAgentId });
@@ -117,8 +123,10 @@ export function registerBashtHq(api, { env = process.env, fetcher, now = Date.no
   api.on('before_tool_call', runCeiling.beforeToolCall, { priority: 110 });   // P2-R H2 (runs first: higher priority): runs over their ceiling stop calling tools
   api.on('after_tool_call', exporter.handler);
   api.on('before_agent_run', runGuard.hook, { priority: 100 });
+  if (quotaGuard) api.on('before_agent_run', quotaGuard.hook, { priority: 90 });
   if (usage) api.on('llm_output', usage.handler);
   api.on('llm_output', runCeiling.onLlmOutput);
+  if (quotaGuard) { api.on('llm_output', quotaGuard.onLlmOutput); api.on('agent_end', quotaGuard.onAgentEnd); }
   api.on('agent_end', runGuard.onAgentEnd);
   api.on('agent_end', runCeiling.onAgentEnd);
   api.on('gateway_start', () => { memoryGuard?.start(); });
@@ -126,6 +134,6 @@ export function registerBashtHq(api, { env = process.env, fetcher, now = Date.no
   registerBrokerTools(api, { gatewayId: cfg.gateway, secretEnv: cfg.secretEnv, brokerTokenEnv: cfg.brokerTokenEnv, brokerUrl: cfg.brokerUrl, allowLoopback: cfg.allowLoopback, defaultTenantId: cfg.defaultTenantId, env, fetcher, now });
   registerCpTools(api, { cp, egress, mainAgentId: cfg.mainAgentId });
   logLine({ evt: 'hq_registered', mode: cfg.mode, observe_agents: cfg.observeAgents, control_plane: Boolean(cp), broker: Boolean(cfg.brokerUrl), tools: PLUGIN_TOOL_NAMES,
-    native_web_search_new_agents: denyNativeWebSearch ? 'denied' : 'allowed-with-dlp', run_guard: runGuard.modes, usage_meter: Boolean(usage), run_ceiling: { mode: runCeiling.limits.mode, main: runCeiling.limits.main }, memory_guard: memoryGuard ? memoryGuard.targets.map((t) => t.agent) : null });
-  return { cfg, policy, preflight, bindings, exporter, egress, cp, runGuard, usage, runCeiling, memoryGuard };
+    native_web_search_new_agents: denyNativeWebSearch ? 'denied' : 'allowed-with-dlp', run_guard: runGuard.modes, usage_meter: Boolean(usage), run_ceiling: { mode: runCeiling.limits.mode, main: runCeiling.limits.main }, quota_guard: quotaGuard ? quotaGuard.modes : null, memory_guard: memoryGuard ? memoryGuard.targets.map((t) => t.agent) : null });
+  return { cfg, policy, preflight, bindings, exporter, egress, cp, runGuard, usage, runCeiling, quotaGuard, memoryGuard };
 }

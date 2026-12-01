@@ -181,6 +181,11 @@ export function createControlPlaneClient({ baseUrl, gateway = 'TD-A', secretEnv 
     //   -> { decision, reasons, reservation_id, expires_at?, alert_level?, estimated_cost_usd, ... };  release {reservation_id} if no call happened
     budgetPrecheck: (agent, body, o) => request('POST', '/budget/precheck', defined({ agent_id: agent, ...body }), as(agent, o)),
     budgetRelease: (agent, { reservation_id }, o) => request('POST', '/budget/release', { reservation_id }, as(agent, o)),
+    // quota sentinel (CP quota.py, HQ 0008): a failed run's redacted error excerpt (classified by the CP) or a probe result,
+    //   {agent_id, kind: error|probe_ok|probe_fail, provider?, pool_id?, run_kind?, excerpt?}; and the per-run class decision
+    //   {agent_id, run_kind: interactive|task|background} -> {action: allow|throttle|defer|deny, class, pool, reason, pools}
+    quotaSignal: (agent, body, o) => request('POST', '/quota/signal', defined({ agent_id: agent, ...body }), as(agent, o)),
+    quotaRoute: (agent, { run_kind }, o) => request('POST', '/quota/route', { agent_id: agent, run_kind }, as(agent, o)),
   };
 }
 
