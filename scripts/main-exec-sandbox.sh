@@ -246,7 +246,7 @@ start_sshd() {
   if [ -s "$RUN_DIR/sshd/sshd.pid" ] && kill -0 "$(cat "$RUN_DIR/sshd/sshd.pid")" 2>/dev/null; then kill "$(cat "$RUN_DIR/sshd/sshd.pid")" || true; sleep 0.5; fi
   rm -f "$RUN_DIR/sshd/sshd.pid"
   "$SSHD" -f "$RUN_DIR/sshd/sshd_config" -E "$RUN_DIR/sshd/sshd.log"
-  local i; for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$RUN_DIR/sshd/sshd.pid" ] && break; sleep 0.2; done
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$RUN_DIR/sshd/sshd.pid" ] && break; sleep 0.2; done   # up to ~2 s for sshd to write its pid
   [ -s "$RUN_DIR/sshd/sshd.pid" ] || die "sshd did not start (see $RUN_DIR/sshd/sshd.log)"
 }
 

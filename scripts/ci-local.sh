@@ -52,6 +52,18 @@ if docker info >/dev/null 2>&1; then
 else
   skip "backup tests (src/backup*.test.mjs)" "need a Docker daemon for process inspection: run in GitHub Actions or 'bash scripts/run-backup-tests.sh'"
 fi
+# The visual gate (broker/hq/lib/hq-visual-gate.mjs) and attachment staging (hq-attachments.mjs) decode and re-render files with
+# ImageMagick, poppler and zip tools, and fail CLOSED without them. Their tests need the same tools, so a missing one is a hard
+# FAIL with the install hint here (never a skip): a CI that silently skipped the visual security tests would prove nothing.
+check_visual_tools() {
+  local t missing=()
+  for t in convert pdfinfo pdftocairo zip unzip mkfifo; do command -v "$t" >/dev/null 2>&1 || missing+=("$t"); done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "missing tools: ${missing[*]}"; echo "install (Debian/Ubuntu): sudo apt-get install -y imagemagick poppler-utils zip unzip"; return 1
+  fi
+  convert -version | head -1
+}
+step "visual tools present (ImageMagick, poppler, zip): required, never skipped" check_visual_tools
 # BASHT HQ prototype (inert: plugin not installed by any boot path; broker extension in broker/hq, loaded only with BROKER_HQ_ENABLED=1)
 step "basht-hq plugin + HQ broker extension (offline)" node --test plugins/basht-hq/test/*.test.mjs broker/hq/test/*.test.mjs
 step "packaging + security invariants" node --test scripts/check-dockerfiles.mjs scripts/test-entrypoint.mjs scripts/check-security-invariants.mjs

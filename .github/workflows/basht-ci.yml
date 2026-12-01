@@ -35,8 +35,8 @@ jobs:
           python-version: '3.12'
       - name: Reader libraries for export validation (test-time only)
         run: python3 -m pip install --disable-pip-version-check openpyxl python-docx
-      - name: Install shellcheck
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Install shellcheck and the visual-gate tools (test-time; the broker image gets them in its own review, DEC-41)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck imagemagick poppler-utils zip unzip
       - name: BASHT CI (offline suite + pinned OpenClaw checks)
         run: bash scripts/ci-local.sh --with-openclaw
       - name: Summary

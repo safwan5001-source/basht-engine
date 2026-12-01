@@ -3,12 +3,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { chmodSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync, statSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gate, seal, readSealed, sha256, decode, GateRefused } from '../lib/hq-visual-gate.mjs';
 import { stage, inspectZip } from '../lib/hq-attachments.mjs';
 
+const require_ = createRequire(import.meta.url);
 const dir = mkdtempSync(join(tmpdir(), 'hq-visual-'));
 const ws = join(dir, 'workspace'); mkdirSync(ws);
 const store = join(dir, 'sealed'); const tmpd = join(dir, 'tmp');
@@ -222,4 +224,25 @@ test('review M1 / L: a FIFO never blocks staging; CSV formula cells and RTL-over
   writeFileSync(f('neg.csv'), 'item,delta\nديزل,-0.25\n'); assert.equal((await st('neg.csv')).kind, 'csv');   // negative numbers are fine
   writeFileSync(f('rtl.csv'), 'a\n1\n'); const m = await stage({ path: f('rtl.csv'), name: 'invoice‮txt.csv', roots, store, tmpDir: tmpd });
   assert.equal(/[‪-‮]/.test(m.name), false);
+});
+
+test('review (CI): the restrictive ImageMagick policy is in force on this runner: vector / script / remote coders are refused, PNG still decodes', () => {
+  const { spawnSync } = require_('node:child_process');
+  const policyDir = join(new URL('../lib/magick-policy', import.meta.url).pathname);
+  const env = { PATH: '/usr/bin:/bin', MAGICK_CONFIGURE_PATH: policyDir, HOME: '/nonexistent' };
+  const run = (input, args) => spawnSync('convert', args, { input, env, encoding: 'buffer', timeout: 20000 });
+  const png = spawnSync('convert', ['-size', '2x2', 'xc:red', 'png:-'], { encoding: 'buffer', timeout: 20000 });   // fixture: unrestricted
+  assert.equal(png.status, 0);
+  const dec = run(png.stdout, ['png:-', '-depth', '8', 'rgba:-']);                                                  // the gate's own decode form
+  assert.equal(dec.status, 0, 'a PNG must still decode under the policy'); assert.equal(dec.stdout.length, 16);
+  assert.notEqual(run(Buffer.alloc(0), ['-size', '2x2', 'xc:red', 'png:-']).status, 0, 'xc: (a generator coder) is outside the allowlist');
+  for (const [name, input, coder] of [['SVG', '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>', 'svg:-'],
+    ['MVG', 'push graphic-context\nviewbox 0 0 2 2\nfill red\nrectangle 0,0 2,2\npop graphic-context\n', 'mvg:-'],
+    ['MSL', '<?xml version="1.0"?><image><read filename="xc:red"/></image>', 'msl:-'],
+    ['URL', 'http://127.0.0.1:9/x.png', 'url:http://127.0.0.1:9/x.png'], ['PDF', '%PDF-1.4\n', 'pdf:-'], ['PS', '%!PS\n', 'ps:-'],
+    ['EPHEMERAL', 'x', 'ephemeral:/etc/passwd'], ['TEXT-from-file', 'x', '@/etc/passwd']]) {
+    const r = run(Buffer.from(input), [coder, 'png:-']);
+    assert.notEqual(r.status, 0, `${name}: the policy must refuse this coder`);
+    assert.equal(r.stdout.length === 0 || !r.stdout.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])), true, `${name}: no image may come out`);
+  }
 });
