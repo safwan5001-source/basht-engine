@@ -18,7 +18,9 @@
 //   thread_tools      basht-thread-tools (D-B4-11): the same, with its before_tool_call hook.
 //   codex_harness     (D-B4-13, PR #63 review I1) the gateway's `plugins.inspect` RPC for "codex": not installed (the gateway answers
 //                     "not found") or disabled = ok; otherwise its version must be in CODEX_VERIFIED_VERSIONS, and codex apps / Computer
-//                     Use (tools codex runs itself, outside before_tool_call) must be off in the applied runtime config.
+//                     Use (tools codex runs itself, outside before_tool_call) must be off in the applied runtime config and in the
+//                     gateway's environment (the wrapper's env, the config's env block, <state>/.env and the cwd .env); the answer must be
+//                     about the codex plugin from the @openclaw/codex package (PR #63 review N2, N3).
 // Not observable through any 2026.11.10 interface, so not checked: the hooks registered INSIDE the gateway process and the code of the
 // gateway's captured plugin copy (the gateway registry says `active`, the CLI shows what the configured file registers, the hashes
 // cover edits of the source files).
@@ -124,30 +126,82 @@ export function checkToolsDeny(cfg, fileRead) {
 }
 
 /**
- * The codex harness (review I1): the gateway's `plugins.inspect` answer for "codex" (or the error of that call) and the applied runtime
- * config. Not installed (the gateway answers "not found") or explicitly disabled = no codex runs = ok. Otherwise its version must be a
- * verified one, and the codex features that run tools INSIDE codex, outside before_tool_call, must be off: codex apps
- * (`codexPlugins.enabled`, which scheduled app authority needs) and Computer Use (`computerUse.enabled`).
- */
-/**
  * The gateway's own "no such plugin" answer to `plugins.inspect` (2026.11.10, `openclaw gateway call plugins.inspect --json`):
  * {"ok":false,"error":{"type":"gateway_request_error","code":"INVALID_REQUEST","message":"Plugin \"<id>\" not found.",…}}. Anything
- * else (no answer, another refusal) is not "not found". The wrapper's gateway call marks its rejection with it (server.js).
+ * else (no answer, another refusal) is not "not found".
  */
 export function isPluginNotFoundAnswer(j) {
   return !!j && typeof j === "object" && j.ok === false && j.error?.code === "INVALID_REQUEST"
     && /^Plugin ".{1,200}" not found\.$/.test(String(j.error?.message ?? ""));
 }
-export function checkCodex(live, err, runtimeConfig) {
+/** The wrapper's gateway call marks its rejection with that (server.js appBridgeCliCall); returns the error. */
+export function markPluginNotFound(err, json) {
+  err.notFound = isPluginNotFoundAnswer(json);
+  return err;
+}
+/** The npm package the codex harness plugin must come from (`plugins.inspect` answer: source.packageName). */
+export const CODEX_PACKAGE = "@openclaw/codex";
+/**
+ * PR #63 review N2: Computer Use is on exactly as the codex plugin resolves it (@openclaw/codex 2026.11.10 dist/.setup/config-options-
+ * *.mjs resolveCodexComputerUseConfig): `computerUse.enabled` ?? env OPENCLAW_CODEX_COMPUTER_USE ?? Boolean(autoInstall ||
+ * marketplaceSource || marketplacePath || marketplaceName || pluginName || mcpServerName), each of those also from env
+ * OPENCLAW_CODEX_COMPUTER_USE_<KEY> (camelCase -> SNAKE_CASE). It counts as off only when `enabled === false`, or when none of those
+ * keys and none of those variables is set at all (any value counts, even "false": fail closed).
+ */
+export const COMPUTER_USE_KEYS = Object.freeze(["autoInstall", "marketplaceSource", "marketplacePath", "marketplaceName", "pluginName", "mcpServerName"]);
+export const computerUseEnvName = (key) => `OPENCLAW_CODEX_COMPUTER_USE_${key.replace(/[A-Z]/g, "_$&").toUpperCase()}`;
+export function computerUseMayBeOn(cu, envHas) {
+  if (cu !== undefined && cu !== null && (typeof cu !== "object" || Array.isArray(cu))) return true;
+  if (cu?.enabled === false) return false;
+  if (cu?.enabled !== undefined && cu?.enabled !== null) return true;
+  if (envHas("OPENCLAW_CODEX_COMPUTER_USE")) return true;
+  return COMPUTER_USE_KEYS.some((k) => (cu?.[k] !== undefined && cu?.[k] !== null) || envHas(computerUseEnvName(k)));
+}
+/**
+ * The environment the GATEWAY gets (review N2): the wrapper's own (startGateway passes process.env), the applied config's `env`
+ * block (`env.vars` and top-level string entries: 2026.11.10 collectConfigRuntimeEnvVars) and the dotenv files OpenClaw loads at
+ * gateway start (`<state dir>/.env`, the gateway's cwd `.env`: dist dotenv-global resolveGlobalDotEnvFiles / loadDotEnv). Returns a
+ * name -> present test (names compared upper-cased), or null when a dotenv file exists but cannot be read.
+ */
+export function gatewayEnvNames({ env, runtimeConfig, dotenvFiles = [], readFile = (f) => fs.readFileSync(f, "utf8") }) {
+  const names = new Set();
+  const add = (k, v) => { if (typeof k === "string" && v !== undefined && v !== null && String(v).length) names.add(k.toUpperCase()); };
+  for (const [k, v] of Object.entries(env ?? {})) add(k, v);
+  const ce = runtimeConfig?.env;
+  if (ce && typeof ce === "object") {
+    for (const [k, v] of Object.entries(ce.vars && typeof ce.vars === "object" ? ce.vars : {})) add(k, v);
+    for (const [k, v] of Object.entries(ce)) if (k !== "vars" && k !== "shellEnv") add(k, v);
+  }
+  for (const f of dotenvFiles) {
+    let text;
+    try { text = readFile(f); } catch (e) { if (e?.code === "ENOENT") continue; return null; }
+    for (const line of String(text).split(/\r?\n/)) {
+      const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=/.exec(line);
+      if (m) names.add(m[1].toUpperCase());
+    }
+  }
+  return (name) => names.has(name.toUpperCase());
+}
+/**
+ * The codex harness (review I1, N2, N3): the gateway's `plugins.inspect` answer for "codex" (or the error of that call), the applied
+ * runtime config and the gateway's environment (gatewayEnvNames). Not installed (the gateway answers "not found") or explicitly disabled
+ * = no codex runs = ok. Otherwise: the answer must be about the codex plugin from the @openclaw/codex npm package, its version must be a
+ * verified one, and the codex features that run tools INSIDE codex, outside before_tool_call, must be off: codex apps
+ * (`codexPlugins.enabled === true` is its resolver's only switch, config-parsing resolveCodexPluginsPolicy; no env) and Computer Use.
+ */
+export function checkCodex(live, err, runtimeConfig, envHas) {
   if (err) return err.notFound === true ? PASS : fail("codex_read_failed");
   const p = live?.plugin;
   if (!live || live.ok === false || !p || typeof p !== "object") return fail("codex_live_unreadable");
+  if (p.id !== CODEX_PLUGIN_ID) return fail("codex_identity_mismatch");
   if (p.installed === false || p.enabled === false) return PASS;
+  if (live.source?.packageName !== CODEX_PACKAGE) return fail("codex_source_unverified");
   if (typeof p.version !== "string" || !CODEX_VERIFIED_VERSIONS.includes(p.version)) return fail("codex_version_unverified");
   if (!runtimeConfig || typeof runtimeConfig !== "object") return fail("codex_config_unreadable");
+  if (typeof envHas !== "function") return fail("codex_env_unreadable"); // a dotenv file the gate could not read (null), or none given
   const cc = runtimeConfig.plugins?.entries?.codex?.config;
   if (cc?.codexPlugins?.enabled === true) return fail("codex_apps_enabled");
-  if (cc?.computerUse?.enabled === true) return fail("codex_computer_use_enabled");
+  if (computerUseMayBeOn(cc?.computerUse, envHas)) return fail("codex_computer_use_enabled");
   return PASS;
 }
 
@@ -189,7 +243,7 @@ export function checkPlugin(prefix, live, runtime, { source, hooks, stamp } = {}
  * The verifier. Each source is read once per pass; a read that throws fails only the checks that need it. Never throws.
  * deps: { env, gatewayCall(method, params) -> JSON, runCli(args) -> {code, output}, expected }
  */
-export async function verifyProtection({ env, gatewayCall, runCli, expected = expectedProtection() }) {
+export async function verifyProtection({ env, gatewayCall, runCli, expected = expectedProtection(), dotenvFiles = [] }) {
   const read = async (fn) => { try { return { v: await fn() }; } catch (err) { return { v: null, threw: true, err }; } };
   const mode = adminToolsMode(env);
   // review I4: without the admin-tools deny the gate is closed whatever the rest says: read nothing else (no CLI process at all)
@@ -215,7 +269,9 @@ export async function verifyProtection({ env, gatewayCall, runCli, expected = ex
     thread_tools: tLive.threw ? fail("thread_tools_live_read_failed") : tRun.threw ? fail("thread_tools_runtime_read_failed")
       : firstFail(checkPlugin("thread_tools", tLive.v, tRun.v, { source: expected.threadToolsSource, hooks: [["before_tool_call"]] }),
         filesUnchanged("thread_tools", [[expected.threadToolsSource, expected.sha?.threadTools]])),
-    codex_harness: cfg.threw ? fail("config_read_failed") : checkCodex(cLive.v, cLive.threw ? (cLive.err ?? {}) : null, cfg.v?.runtimeConfig),
+    codex_harness: cfg.threw ? fail("config_read_failed")
+      : checkCodex(cLive.v, cLive.threw ? (cLive.err ?? {}) : null, cfg.v?.runtimeConfig,
+        gatewayEnvNames({ env, runtimeConfig: cfg.v?.runtimeConfig, dotenvFiles })),
   };
   return CHECK_IDS.map((id) => ({ id, ok: checks[id]?.ok === true, reason: checks[id]?.ok === true ? null : (checks[id]?.reason ?? "unknown") }));
 }
@@ -224,7 +280,7 @@ export async function verifyProtection({ env, gatewayCall, runCli, expected = ex
  * The gate. enabled=false (BASHT_THREADS off): always closed, never verifies, state "off" (and /status shows nothing).
  * The gate starts CLOSED ("pending") and opens only after a pass where every check is ok.
  */
-export function createThreadsProtection({ enabled, env = process.env, gatewayCall, runCli, log, now = Date.now, expected,
+export function createThreadsProtection({ enabled, env = process.env, gatewayCall, runCli, log, now = Date.now, expected, dotenvFiles = [],
   verify = verifyProtection, everyMs = VERIFY_EVERY_MS, retryMs = RETRY_CLOSED_MS, setTimer = setTimeout, clearTimer = clearTimeout,
   passTimeoutMs = PASS_TIMEOUT_MS, deadlineTimer = setTimeout, clearDeadline = clearTimeout, nudgeMs = NUDGE_COALESCE_MS, nudgeGapMs = NUDGE_MIN_GAP_MS }) {
   let state = enabled ? "pending" : "off";
@@ -277,7 +333,7 @@ export function createThreadsProtection({ enabled, env = process.env, gatewayCal
         deadline?.unref?.();
       });
       timedOut.catch(() => {});
-      result = await Promise.race([Promise.resolve().then(() => verify({ env, gatewayCall, runCli, expected: exp })), timedOut]);
+      result = await Promise.race([Promise.resolve().then(() => verify({ env, gatewayCall, runCli, expected: exp, dotenvFiles })), timedOut]);
       if (!Array.isArray(result) || result.length !== CHECK_IDS.length || !CHECK_IDS.every((id, i) => result[i]?.id === id)) throw new Error("bad result");
     } catch (e) {
       const why = e?.timeout === true ? "verify_timeout" : "verify_failed";
