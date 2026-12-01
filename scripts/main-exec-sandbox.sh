@@ -8,6 +8,7 @@
 #                 whether the current config already has it
 #   supervise     every 5 s: restart sshd if it died (exec fails closed meanwhile) and give the Gateway group access to files the
 #                 sandbox wrote (see normalize_modes); backgrounded by entrypoint.sh
+#   guard         one-shot of the supervisor's M2 scan: quarantine outward-pointing symlinks in main's workspace, log identity-file changes
 #   status        one-line health for the Railway console
 #   unmigrate     rollback: move the workspace back to its old path (run with the Gateway stopped, flag off afterwards)
 #
@@ -43,6 +44,10 @@ NODE_BIN="${BASHT_SBX_NODE:-node}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RID_HELPER="${BASHT_SBX_RID_HELPER:-$HERE/main-exec-sandbox-runtime-id.mjs}"
 NORM_HELPER="${BASHT_SBX_NORM_HELPER:-$HERE/main-exec-sandbox-normalize.mjs}"
+# P3-S M2: Gateway-user-owned audit directory on the volume (invisible to the sandbox user): quarantine/ for symlinks that point out of
+# the workspace (never deleted), identity-sha256.json (record of AGENTS/SOUL/IDENTITY/USER/TOOLS/HEARTBEAT/BOOTSTRAP.md + skills/*/SKILL.md)
+# and events.jsonl (every quarantine / identity change). BASHT_SBX_SYMLINK_POLICY=private (default) | strict (see the helper's header).
+AUDIT_DIR="${BASHT_SBX_AUDIT_DIR:-$DATA_DIR/.basht-sandbox-audit}"
 
 log() { echo "[main-exec-sandbox] $*" >&2; }
 die() { log "REFUSED: $*"; exit 3; }
@@ -253,7 +258,23 @@ normalize_modes() {
   runuser -u "$SBX_USER" -- find "$ws" -xdev -user "$SBX_USER" \( -type f ! -perm -0060 -exec chmod g+rw {} + \) -o \( -type d ! -perm -2070 -exec chmod g+rwxs {} + \) 2>/dev/null || true
   # (2) Gateway-written files (dreaming: DREAMS.md, MEMORY.md, memory/*.md) are 0600 with a zero ACL mask: the sandboxed read/write of
   # main could no longer open them (lab finding, evidence/S_dreaming.txt). Fixed AS the Gateway user through an O_NOFOLLOW helper.
-  runuser -u "$GW_USER" -- "$NODE_BIN" "$NORM_HELPER" "$ws" >/dev/null 2>&1 || true
+  if [ -d "$AUDIT_DIR" ]; then guard_workspace; else runuser -u "$GW_USER" -- "$NODE_BIN" "$NORM_HELPER" "$ws" >/dev/null 2>&1 || true; fi
+}
+
+# P3-S M2 (defence in depth + detection), AS the Gateway user: the helper's fd walk (same one that fixes the modes) moves a symlink the
+# sandbox user planted in main's workspace whose target leaves the workspace into $AUDIT_DIR/quarantine (a rename: nothing is read,
+# followed or deleted), and records sha256 of the identity files / skills' SKILL.md, logging every change to events.jsonl. Edits are
+# never blocked or reverted: main legitimately edits these files on owner request. Output goes to the supervisor log.
+ensure_audit_dir() {
+  [ ! -L "$AUDIT_DIR" ] || die "$AUDIT_DIR must not be a symlink"
+  install -d -m 0700 -o "$GW_USER" -g "$(id -gn "$GW_USER")" "$AUDIT_DIR" "$AUDIT_DIR/quarantine"
+}
+
+guard_workspace() {
+  local ws; ws="$(real_ws)"
+  [ -d "$AUDIT_DIR" ] || return 0
+  runuser -u "$GW_USER" -- env BASHT_SBX_SYMLINK_POLICY="${BASHT_SBX_SYMLINK_POLICY:-private}" "$NODE_BIN" "$NORM_HELPER" "$ws" --guard "$AUDIT_DIR" 2>&1 >/dev/null \
+    | while IFS= read -r l; do log "$l"; done || true
 }
 
 print_snippet() {
@@ -283,11 +304,15 @@ case "${1:-prepare}" in
   migrate) migrate ;;
   unmigrate) unmigrate ;;
   workspace-dir) real_ws ;;
+  guard) check_users; ensure_audit_dir; guard_workspace ;;   # one-shot: the same scan the supervisor runs every tick
   prepare)
     check_users
     ws="$(real_ws)"
     [ -d "$ws" ] && [ ! -L "$ws" ] || die "$ws is missing: run '$0 migrate' first"
-    harden_permissions "$ws"; write_sshd; start_sshd; print_snippet "$ws" ;;
+    harden_permissions "$ws"
+    ensure_audit_dir
+    guard_workspace   # boot-time record of the identity files; logs anything that changed while the supervisor was not running
+    write_sshd; start_sshd; print_snippet "$ws" ;;
   supervise)
     while sleep "${BASHT_SBX_SUPERVISE_SECONDS:-5}"; do
       normalize_modes
@@ -297,6 +322,6 @@ case "${1:-prepare}" in
     done ;;
   status)
     pid="$(cat "$RUN_DIR/sshd/sshd.pid" 2>/dev/null || true)"
-    echo "sshd_pid=${pid:-none} alive=$( [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo yes || echo no) host_key=$(ssh-keygen -lf "$RUN_DIR/sshd/ssh_host_ed25519_key.pub" 2>/dev/null | cut -d' ' -f2) workspace=$(real_ws)" ;;
-  *) echo "usage: $0 migrate|prepare|supervise|status|workspace-dir|unmigrate" >&2; exit 2 ;;
+    echo "sshd_pid=${pid:-none} alive=$( [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo yes || echo no) host_key=$(ssh-keygen -lf "$RUN_DIR/sshd/ssh_host_ed25519_key.pub" 2>/dev/null | cut -d' ' -f2) workspace=$(real_ws) quarantined_symlinks=$(ls -A "$AUDIT_DIR/quarantine" 2>/dev/null | wc -l)" ;;
+  *) echo "usage: $0 migrate|prepare|supervise|status|guard|workspace-dir|unmigrate" >&2; exit 2 ;;
 esac

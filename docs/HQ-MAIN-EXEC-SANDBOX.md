@@ -38,6 +38,27 @@ Gateway (uid openclaw) --ssh 127.0.0.1:2222, per-boot key--> sshd (root, loopbac
   `supervise` loop (every 5 s) re-opens them for the group through an `O_NOFOLLOW` helper that runs **as the Gateway user**, and
   chmods the sandbox user's own new files the same way (run as that user). Both are symlink-safe.
 
+## Workspace guard (P3-S M2): planted symlinks and identity files
+Threat: the sandbox user can write main's workspace, so it can plant a symlink there (`memory/x.md -> /data/.openclaw/openclaw.json`,
+`AGENTS.md -> ...`, `skills/x/SKILL.md -> ...`, `memory -> /data/.openclaw`) hoping a Gateway-side reader (bootstrap/context files,
+`memory_get`/`memory_search`/indexer, dreaming, skills loader, `agents.files.*`) follows it as the Gateway user and puts a Gateway-only
+file into the model context. Lab result on OpenClaw 2026.11.10 (`BASHT_HQ_Lab/p3/reports/P3_S_M2_symlink_identity.md`): **no reader followed
+a link** (all refuse symlink path components; 0 canary hits in prompts, index, state DB, logs, workspace). The supervisor nevertheless
+runs, every tick and once at `prepare`, a scan **as the Gateway user** (same `O_NOFOLLOW` fd walk as the mode normalizer):
+* a symlink whose target resolves **outside** the workspace is **moved** (rename; never read, followed or deleted) into
+  `$DATA_DIR/.basht-sandbox-audit/quarantine/` (Gateway-owned 0700, unreachable for the sandbox user) and logged to the supervisor log and
+  `events.jsonl` (path, target, resolved target, planting uid). Links that stay inside the workspace are left alone.
+  `BASHT_SBX_SYMLINK_POLICY=private` (default) keeps an outside link whose target is world-accessible (e.g. a venv's `python ->
+  /usr/bin/python3`: it gives the sandbox user nothing it lacks); `strict` quarantines every outside link.
+* sha256 of `AGENTS/SOUL/IDENTITY/USER/TOOLS/HEARTBEAT/BOOTSTRAP.md` and `skills/*/SKILL.md` is recorded (`identity-sha256.json`) and every
+  add/change/remove is logged (`identity-added|changed|removed`, old/new hash, file owner uid). **Detection only**: main edits these files
+  on owner request, so nothing is blocked or reverted. `MEMORY.md` and `memory/*` change constantly and are not hashed.
+* `main-exec-sandbox.sh guard` runs the same scan once; `status` shows the number of quarantined links. Review `events.jsonl` after the
+  staging canary; an `identity-changed` you did not ask for is the signal.
+Residual: a planted link lives up to one tick (5 s) before it is moved (readers refuse it meanwhile); the sandbox user can still rewrite
+identity files and add skills (that is by design, see above), and replacing an identity file by a symlink makes OpenClaw treat it as
+missing until the next tick.
+
 ## What is NOT changed
 * Other agents (mizan etc.) keep running as before. Provider calls, channels, the Gateway token, the HQ plugin: unchanged.
 * Basht's model, fallbacks, prompts, persona files, memory contents: untouched. Migration only renames the directory.
@@ -98,5 +119,5 @@ a sandboxed main then cannot exec until fixed.
 * Per-boot host key => `known_hosts` rotates every boot; fine because the Gateway reads it fresh.
 
 ## Tests
-`npm run test:sandbox` (plugin allowlist/hard-deny, normalize helper), `npm run test:packaging` (Dockerfile/entrypoint invariants:
+`npm run test:sandbox` (plugin allowlist/hard-deny, normalize + workspace-guard helper; root shell tests `plugins/basht-main-exec-env/test/migrate-safety.test.sh` and `guard-safety.test.sh`), `npm run test:packaging` (Dockerfile/entrypoint invariants:
 inert flag, ordering, no baked keys). Lab evidence: `BASHT_HQ_Lab/p2/sandbox/evidence/`, report `reports/P2_S_exec_sandbox.md`.
