@@ -85,7 +85,10 @@ chk "summary: recovery.pluginCaptures >= 50 seeded (+ OpenClaw's own)" 'echo "$S
 chk "detail: no update-captures or capture-run names printed" '! logs | grep storage-diag | grep -qE "update-captures|plugin-captures/|inst1"'
 chk "summary: backups/secrets never candidates (backup candidates = scratch.md.bak only)" 'echo "$SUMMARY" | node -e "const s=JSON.parse(require(\"fs\").readFileSync(0));process.exit(s.candidates.backup.n===1&&s.protectedMB>0?0:1)"'
 chk "no canary, phone number, protected or snapshot name in any log" '! logs | grep -E "$CANARY|$PHONE|MEMORY|creds|sessions|whatsapp|\.bkp|basht-backup|pre-doctor|doctor-backup|migrated|\.env|customers|$TOK|$PW" | grep -q storage-diag && ! docker exec $N grep -E "$CANARY|$PHONE" /data/.openclaw/server.log 2>/dev/null | grep -q .'
-chk "no warning/error from storage-diag" '! logs | grep "storage-diag" | grep -qiE "WARN|ERROR|scan failed"'
+# The alert LEVEL depends on how full the host disk is (warn at >= 85 %): a CI runner with a nearly full disk correctly warns, so asserting "no WARN"
+# made this test depend on the runner. Instead: no scan error, and the level must equal the product's own verdict for the usage it measured.
+chk "no error or scan failure from storage-diag" '! logs | grep "storage-diag" | grep -qiE "ERROR|scan failed"'
+chk "storage-diag alert level agrees with its own thresholds for the measured disk usage" 'logs | node scripts/check-storage-diag-level.mjs >/dev/null'
 echo "seeded sensitive/recovery files hashed: $(docker exec $N bash -c 'wc -l < /tmp/diag-seeded.sha')"
 chk "protected/recovery files byte-identical across the scan" '[ "$(docker exec $N bash -c "$HASH_CMD")" = "$SEED_SUM" ]'
 chk "gateway process not restarted by the scan" '[ -n "$GW0" ] && [ "$(docker exec $N pgrep -f openclaw-gateway | head -1)" = "$GW0" ]'
