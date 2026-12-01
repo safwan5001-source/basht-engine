@@ -319,6 +319,11 @@ refresh can re-register the guard with an empty run map). Without `tools.deny` t
 `danger-full-access`) and only codex's `PreToolUse` command hook reaches OpenClaw (`openclaw hooks relay`, fail-closed on timeout):
 `Bash` arrives as `exec {command}`, `apply_patch` as `apply_patch {command}` (read by both plugins as the patch).
 
+**Known effect (follow-up review, fail-closed):** on a codex turn that carries inbound context (`prependCurrentInboundContext`: likely
+channel turns), the inbound text precedes the history projection, so the guard does not strip that history; an old resume note in it
+then marks the turn resumed (owner turns ask, other runs are blocked). Safe, but possibly noisy on WhatsApp: check in the W2 lab with a
+real channel turn and allow that exact lead only if the notes stay detectable.
+
 **The codex version is part of the protection (PR #63 review I1).** "No native tools at W2" holds because @openclaw/codex 2026.11.10
 does not count `plugins` among the tools whose denial it tolerates (`CODEX_TOOL_POLICY_SAFE_DENY_NAMES`, codex
 `dist/native-tool-policy.js`); a later codex version may (2026.11.12 already adds 9 names) and would then start the owner's codex

@@ -601,3 +601,19 @@ test("server.js: the readiness gate gets the gateway's dotenv files (state dir a
   assert.ok(a > 0 && b > a);
   assert.match(src.slice(a, b), /\n\s*dotenvFiles: \[path\.join\(STATE_DIR, "\.env"\), path\.join\(process\.cwd\(\), "\.env"\)\],/);
 });
+
+test("follow-up review: the gate's dotenv reading covers what dotenv 18 loads (colon form, bare CR); a comment is not an assignment", async () => {
+  const { gatewayEnvNames } = await import("./threads-protection.js");
+  const files = {
+    a: "OPENCLAW_CODEX_COMPUTER_USE: 1\n",
+    b: "A=1\rOPENCLAW_CODEX_COMPUTER_USE_AUTO_INSTALL=true\r",
+    c: "# OPENCLAW_CODEX_COMPUTER_USE_PLUGIN_NAME is mentioned here only\n",
+    d: "OTHER=1\nNOTHING_ELSE: x\n",
+  };
+  const has = (f) => gatewayEnvNames({ env: {}, runtimeConfig: {}, dotenvFiles: [f], readFile: (x) => files[x] });
+  assert.equal(has("a")("OPENCLAW_CODEX_COMPUTER_USE"), true, "the colon form");
+  assert.equal(has("b")("OPENCLAW_CODEX_COMPUTER_USE_AUTO_INSTALL"), true, "a bare CR ends the line");
+  assert.equal(has("c")("OPENCLAW_CODEX_COMPUTER_USE_PLUGIN_NAME"), false, "a comment line is not loaded (as dotenv)");
+  assert.equal(has("d")("OTHER"), true); assert.equal(has("d")("NOTHING_ELSE"), true);
+  assert.equal(has("d")("OPENCLAW_CODEX_COMPUTER_USE"), false);
+});

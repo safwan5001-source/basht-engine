@@ -175,8 +175,9 @@ export function gatewayEnvNames({ env, runtimeConfig, dotenvFiles = [], readFile
   for (const f of dotenvFiles) {
     let text;
     try { text = readFile(f); } catch (e) { if (e?.code === "ENOENT") continue; return null; }
-    for (const line of String(text).split(/\r?\n/)) {
-      const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=/.exec(line);
+    // as dotenv 18 parses it (OpenClaw's loader): a bare \r also ends a line, and `KEY: value` is an assignment too
+    for (const line of String(text).split(/\r\n?|\n/)) {
+      const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)(?:\s*=|:\s)/.exec(line);
       if (m) names.add(m[1].toUpperCase());
     }
   }
