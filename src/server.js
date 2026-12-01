@@ -28,6 +28,7 @@ import { createGatewayLink } from "./gateway-link.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
 import { applyAgentAdminTools } from "./agent-admin-tools.js";
 import { applyProtectionPlugins } from "./protection-plugins.js";
+import { applyHqPlugin } from "./hq-plugin.js";
 import { validateSessionRpc } from "./session-rpc-guard.js";
 import { threadsEnabled } from "./thread-keys.js";
 import { PROTECTION_RPC, RETRY_CLOSED_MS, createThreadsProtection, markPluginNotFound, verifyEveryFromEnv } from "./threads-protection.js";
@@ -598,6 +599,8 @@ async function ensureGatewayRunning() {
       }
       // W2-P: load/unload the protection plugins (only when BASHT_PROTECTION_PLUGINS says so; never throws)
       await applyProtectionPlugins((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR });
+      // BASHT HQ: load/unload the HQ governance plugin (only when BASHT_HQ_PLUGIN says so; never throws; src/hq-plugin.js)
+      await applyHqPlugin((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR });
       // D-B4-12: deny the agent's plugin/gateway admin tools (only when BASHT_AGENT_ADMIN_TOOLS says so; never throws)
       await applyAgentAdminTools((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { stateDir: STATE_DIR });
       await startGateway();

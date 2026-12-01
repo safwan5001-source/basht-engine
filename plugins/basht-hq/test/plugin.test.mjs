@@ -3,6 +3,7 @@
 // broker call), including the operator direct-invoke path (E-07) and the session<->task binding (E-16).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 import { readFileSync, readdirSync, existsSync, cpSync, writeFileSync } from 'node:fs';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
@@ -59,11 +60,20 @@ test('manifest, package.json and entry agree with what register() actually regis
   assert.equal(resolveConfig({}).requireSessionBinding, true); assert.equal(resolveConfig({ gateway: 'x' }).gateway, 'TD-A');
 });
 
-test('inert: no boot path, image or CI deploy step installs or enables the plugin', () => {
-  for (const f of ['entrypoint.sh', 'Dockerfile', 'Dockerfile.broker', 'src/server.js', 'railway.toml', 'skill-sync.sh'])
-    assert.ok(!/basht-hq|plugins\/basht/.test(readFileSync(join(repo, f), 'utf8').replace(/basht-main-exec-env/g, 'X')), f + ' must not reference the plugin');
-  // Only the separate, inert main-exec-env plugin (DEC-05, docs/HQ-MAIN-EXEC-SANDBOX.md) is shipped in the image, by its exact directory.
-  assert.ok(!/^COPY\s+(\.|plugins)\b/m.test(readFileSync(join(repo, 'Dockerfile'), 'utf8').replace(/^COPY plugins\/basht-main-exec-env \.\/plugins\/basht-main-exec-env$/m, '')), 'the OpenClaw image does not copy plugins/ (basht-hq stays out)');
+test('inert by default: the plugin ships in the image but ONLY the BASHT_HQ_PLUGIN switch (src/hq-plugin.js) can enable it; no other boot path or CI step does', async () => {
+  // files that must never mention the plugin
+  for (const f of ['entrypoint.sh', 'Dockerfile.broker', 'railway.toml', 'skill-sync.sh'])
+    assert.ok(!/basht-hq|plugins\/basht/.test(readFileSync(join(repo, f), 'utf8')), f + ' must not reference the plugin');
+  // the image ships it by its exact directory, nothing broader (the exec-env plugin line is the other allowed COPY of plugins/)
+  const docker = readFileSync(join(repo, 'Dockerfile'), 'utf8');
+  const copies = docker.split('\n').filter((l) => /^COPY\s+(\.|plugins)\b/.test(l));
+  assert.deepEqual(copies, ['COPY plugins/basht-main-exec-env ./plugins/basht-main-exec-env', 'COPY plugins/basht-hq ./plugins/basht-hq']);
+  // the server wires exactly the switch module, and the switch does nothing when the variable is unset
+  const server = readFileSync(join(repo, 'src/server.js'), 'utf8');
+  assert.equal((server.match(/basht-hq/g) ?? []).length, 0, 'server.js must not name the plugin directly');
+  assert.equal((server.match(/applyHqPlugin/g) ?? []).length, 2, 'import + one call');
+  const { hqPluginMode } = await import(pathToFileURL(join(repo, 'src/hq-plugin.js')).href);
+  assert.equal(hqPluginMode({}), null);
 });
 
 test('vendored modules are byte-identical to the broker copies (broker/hq/lib)', () => {

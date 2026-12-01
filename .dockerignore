@@ -17,3 +17,6 @@ broker/hq/test
 # memory-flush patch: tests and the E2E rig never ship (only the patch and the read-only doctor are copied)
 patches/**/*.test.mjs
 patches/e2e
+
+# basht-hq plugin tests never ship
+plugins/basht-hq/test
