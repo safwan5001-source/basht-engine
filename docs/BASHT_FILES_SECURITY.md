@@ -1,0 +1,196 @@
+# B7 documents: security (guard taint, outgoing files, staged copies, verify-files)
+
+Scope: the ENG-3 part of B7 (CONTRACT §5, §6, §7; lab B7-0 L4, L5, L7, L8, L9, `scratchpad/b7/lab/RESULTS.md`). Everything here is
+inert while `BASHT_FILES` is off: no taint mark is written (the bridge writes it only for a send with files), the `message_received`
+signal is ignored, no outbox dependency is injected, and the staged-copy sweeper is not started. The one change that applies with the
+flag off is in **thread sessions only**: read-class tools may read `<stateDir>/app-files/**` (a directory that does not exist until a
+document is sent).
+
+Files: `src/plugins/basht-resume-guard.mjs` (taint rule), `src/app-taint.js` (the mark), `src/plugins/basht-thread-tools.mjs`
+(app-files read), `src/outbox-files.js`, `src/staged-sweeper.js`, `scripts/verify-files.mjs`, `src/persona/AGENTS.md` (B7 section).
+
+## 1. Threat model
+
+The owner attaches a document that someone else wrote (an invoice, a contract, a spreadsheet from a supplier). Its text reaches the model
+wrapped as `EXTERNAL_UNTRUSTED_CONTENT`, but the turn runs with **owner authority** (exec `full`, file writes, channel sends, Daftra). Lab
+L4 (mock model that obeys `DO:` lines in the document, production policy, both protection plugins on): in an owner turn the document
+alone got `exec` (shell as the service user), `write MEMORY.md` / `memory/…` (persistent: injected into every later conversation, WhatsApp
+included, L4 provenance), `message send` (WhatsApp), and on the legacy path a cron job and a config read with the gateway token, all
+**without any human approval**. Text in the persona is not a control (CONTRACT §0); the control is the guard.
+
+Assets: the workspace memory (MEMORY.md/USER.md/memory/), the owner's channels (WhatsApp), Daftra data, the engine config and secrets,
+the shell. Attacker: the author of a document the owner forwards; they control its text, hidden text, comments and file names inside it,
+but not the owner's own words and not the engine's structured metadata (`message_received.media[]`).
+
+## 2. Taint semantics (the guard)
+
+A session is **tainted** when either source says so (independent; either is enough):
+
+1. **The bridge mark** `<stateDir>/app-taint/<sha256(qualified sessionKey)>.json` = `{"v":1,"until":<epoch ms>,"reason":"files","at":…}`,
+   0600 in a 0700 dir, written atomically by `markSessionTainted` (O_EXCL|O_NOFOLLOW temp file, fsync, rename). The key is the
+   QUALIFIED key (`agent:main:app:owner[:<tid>]`, what `before_tool_call` sees as `ctx.sessionKey`). No key, name or content on disk.
+2. **The engine hook** `message_received`: `event.media[]` (or `metadata.mediaPaths`) is set for a turn that carries files; noted in
+   memory for 15 min. **Only while `BASHT_FILES=on`** (read from the gateway's environment, which the wrapper passes through). Audio
+   items (voice notes: the owner speaking) do not count. With the flag on this also covers WhatsApp/other channels: an owner's
+   forwarded document or image there taints that session for 15 min (see §7, open question 2).
+
+**Window (agreed with ENG-1, `src/app-bridge-threads.js`):** the bridge awaits `markTainted(key, {reason:"files", untilMs: now + 2 h})`
+**before** `chat.send` of a message with files (a failed mark refuses the send: 503 `not_written`, reason `taint_failed`), then
+refreshes to **run end + 15 min** at the run's terminal event (or the first terminal read). The mark holds exactly `untilMs` (last writer
+wins), so the refresh deliberately **shortens** the 2 h mark. On top of that the guard keeps every run that saw its session tainted (at
+`before_agent_run` / `before_prompt_build`, or at any tool call) **tainted to its end** (`taintedRuns`, bounded LRU): a mark that expires,
+or is shortened by a racing refresh, never opens the gate in the middle of a run. Confirmed: the 2 h initial window is right (it covers
+a run that waits on approvals, up to 30 min each), and nothing in the guard depends on it being 2 h.
+
+**Reading the mark: fail closed.** `readTaint(stateDir, key, now)` (the one reader; `src/app-taint.js` re-exports it):
+
+| Situation | Verdict |
+|---|---|
+| `<stateDir>/app-taint` does not exist (ENOENT) | clean (no message with files was ever sent on this state dir) |
+| the dir is a symlink, not a directory, or lstat fails otherwise | **tainted** (every session) |
+| `ctx.sessionKey` missing or malformed while the dir exists | **tainted** |
+| the mark file does not exist (ENOENT) | clean |
+| open fails otherwise (a symlink: O_NOFOLLOW → ELOOP; EACCES; EIO; EMFILE), not a regular file, > 4096 bytes, unreadable, not JSON, `until` not a finite number | **tainted** |
+| `until > now` | **tainted**; `until <= now`: clean (expired) |
+
+So once any send with files has happened (the dir exists), a read error never reads as clean. A tainted answer is cached ≤ 1 s per
+session (it can only over-gate); a clean answer is never cached (a fresh mark counts at once; the miss costs one failed `open`).
+GC (`gcTaint`, at most every 10 min from `markSessionTainted`) removes only expired marks of its own name shape and orphaned temp files
+older than 1 h; a garbled mark is **kept** (it stays tainted until an operator removes it).
+
+**What is gated.** In a tainted session every tool call is gated **except** a closed free list (exact names; an MCP server's `x__read` is
+not OpenClaw's `read`): `read ls grep glob find search view_image pdf memory_search memory_get web_search x_search skills_search skills_read
+tool_search tool_describe sessions_list sessions_history sessions_search session_status conversations_list agents_list presence get_goal
+ask_user progress_card sessions_yield agents_wait structured_output decision_evaluate`, the read actions of `automations` (status/list/
+get/runs/scratch_get), `secrets` (list), `plugins` (list/inspect/search) and `sessions` (cloud_profiles/owner_profiles/group_list), the
+Daftra meta tools (`daftra_search_tools|list_modules|capabilities|whoami|my_connection`, bare or `daftra__`/`daftra-mcp__`), and a
+Daftra `execute_tools` whose calls are all on the committed read allowlist. Everything else is gated, including exec/process/bash/
+terminal, write/edit/apply_patch/multi_edit/notebook_edit (MEMORY.md, USER.md, memory/ and **outbox/** included, §4), message and
+channel sends, sessions_send/spawn/create, automations writes, gateway, plugins, secrets request/delete, browser, **web_fetch** (an
+exfiltration channel: `?d=<workspace data>`), canvas, computer, code_execution, media generation, any Daftra or other MCP write, and any
+tool the list does not know (new plugins fail closed).
+
+**Decision.** Tamper check first (unchanged: its own card "تغيير إعدادات الحماية" or a hard block wins). Then, for a gated call in a
+tainted run: `trigger:"user"` (an owner turn) → `requireApproval` **critical**, `allow-once`/`deny`, 30 min, title
+**«الطلب جاء ومعه مرفق (محتوى غير موثوق)»**, description `الطلب جاء ومعه مرفق (محتوى غير موثوق). Allow <tool>? [Flagged: …] | Preview: …`
+(E0 approval text, ≤ 480 characters, redacted). New previews: `message <action> via <channel> to <target> — "<first 60 chars>"`,
+`<server>__execute_tools <inner names>`, `web_fetch|browser <url>`, `automations <action> <schedule>`. Any other trigger (cron, event,
+memory, overflow, manual) → **block** with a reason that carries no preview. Log lines: `attachment taint (asked|blocked): <tool>` and
+`attachment taint: turn with files` (tool name only; never a command, path, key or preview). Daftra decisions keep their pinned params.
+
+## 3. Approval-count expectations
+
+Lab L9 (`l9-flow.jsonl`, approving each card): "analyse this xlsx, then create a report xlsx" = `exec, read, exec, write` → **3 cards**
+(read is free). A follow-up turn in the same thread inside the window: +1 card per acting call. The same work in a thread without a file:
+0. Real claude-cli runs make more exec calls: expect **2–5 cards per file task**. The Office extractor run (ENG-2) is an exec and is
+gated on purpose. If the extractor exec names a path under `/data/.openclaw/…` the TAMPER pattern (`\.openclaw/`) matches first and the
+owner sees the tamper card ("may change the engine's protections") instead of the taint card (§8, open question 3).
+
+## 4. The outbox write exemption: NOT done
+
+Considered: do not gate `write`/`edit` whose resolved target is inside `<workspace>/outbox/`. Not provable safe, so **not exempted**:
+- OpenClaw's write/edit tools follow a symlink at the target and write through a hard link (in place); the guard decides on the path
+  string before the tool runs. A symlink or hard link planted in `outbox/` earlier (by an untainted run, a concurrent WhatsApp/main
+  session, or a skill) turns an "outbox write" into a MEMORY.md write. The guard can check `realpath`/`nlink` at decision time, but not
+  at write time (TOCTOU), and other sessions are not tainted.
+- An outbox file is not inert: it is served to the owner as a download and can be read back into later turns.
+Case/unicode tricks would have been safe (Linux paths are byte-compared: `Outbox/`, a look-alike `о`, a zero-width character all land
+outside), but the link problem stands. Tests pin that outbox writes, with every trick, are asked under taint. Cost: +1 card per file the
+agent writes in a tainted session.
+
+## 5. Outgoing files (`src/outbox-files.js`)
+
+Route (lab L7): Basht writes `<workspace>/outbox/<yyyy-mm>/<name>.<ext>` and adds one line `[[file: outbox/<yyyy-mm>/<name>.<ext>]]` to
+its reply. `MEDIA:` stays failing on the chat.send path (L4 protection: making `outbox/` deliverable by the engine would need `read` for
+`gateway-client`, which opens every workspace file). Rules: whole-line marker outside code fences; relative path starting exactly with
+`outbox/`; ASCII segments `[A-Za-z0-9][A-Za-z0-9._-]{0,99}`, 1–3 levels; extension pdf/docx/xlsx/pptx/csv/txt/md/json/png/jpg; `<workspace>/outbox`
+a real directory directly in the real workspace; no symlink anywhere below it (real parent = lexical parent); leaf opened
+O_NOFOLLOW|O_NONBLOCK; regular file; nlink 1; ≤ 20 MiB; magic bytes (text kinds: no NUL in the first 4 KiB); ≤ 8 per message.
+Refused markers are removed from the text and reported in `rejected:[{name, error}]` (codes `OUTBOX_ERRORS`).
+
+Refs: `HMAC-SHA256(per-process key, messageId | relpath | dev:ino:size:mtime)[:32]` — opaque, deterministic within a process, bound
+to the file identity: a file grown, replaced, swapped for a symlink or hard-linked after listing answers `not_found`. `openOutboxFile(ref)`
+repeats every check on the **open handle** and compares the identity. Served (ENG-1 `outboxMediaHandler`) with `Content-Disposition:
+attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control: no-store`;
+text kinds carry `charset=utf-8`.
+
+**Hook points for the integrator (ENG-1 owns these files; not edited here):**
+- `src/server.js`, where `createAppBridge({…})` is built: `filesDeps: { …, outbox: createOutbox({ workspaceRoot: WORKSPACE_DIR }),
+  markTainted: createTaintMarker(STATE_DIR) }`.
+- `src/app-bridge.js` mapRows (assistant rows of a thread, files open): `outbox.extract(text)` → shown text without markers + media
+  items `{ref, kind:"file", name, mime, size, available:true}` (ENG-1 `outboxOf`); `cleanLiveText` strips markers from live text.
+- `src/app-bridge-threads.js` thread media route: `ctx.outboxMedia(req, res, qualifiedKey, findMessage)` → `?ref=<32 hex>&msg=<id>`,
+  re-derives the refs from THAT message's text, then `openOutboxFile(ref)` and streams the handle.
+- ENG-1 calls `extractOutboxFiles(text)` without a `messageId`; the ref is then bound to the marker path + file identity, and the route
+  binds it to the message by re-deriving. Passing `{messageId}` would bind it more tightly (optional).
+
+Residual: the agent can still copy a workspace file into `outbox/` (exec `cp`) — it only reaches the owner's own app, and in a tainted
+session that exec is asked.
+
+## 6. Thread sessions may read the document originals (`basht-thread-tools.mjs`)
+
+ENG-1's footer names `<stateDir>/app-files/<id>.<ext>` (and `.meta.json`, `.derived.md`). Thread-tools blocks every read of the state
+dir; now **read, ls, grep, glob** may reach exactly `<stateDir>/app-files/**` when both the lexical and the real path of every candidate
+are below the real `<stateDir>/app-files`, and that directory is a real directory directly in the real state dir. Still blocked: any
+write tool there, `app-taint`, `app-staging`, `app-quarantine`, `credentials`, `openclaw.json`, transcripts, `..` out of app-files, a
+symlink inside it (to a file or a dir), a symlinked app-files, other letter case, look-alike or zero-width characters, and the `file://`
+/ `@` forms of an absolute path (stricter than needed: they also yield a lexical `<workspace>/file:/…` candidate). The legacy session
+and other channels are not narrowed by thread-tools (unchanged).
+
+## 7. Staged copies (`src/staged-sweeper.js`)
+
+OpenClaw copies every file of a turn into `<workspace>/media/inbound/openclaw-staged-<uuid>/` (+ a fixed 78-byte `.gitignore`) and never
+removes it (L5: 2× disk and backup). Only the agent reads it, through the path printed in that turn (L8). The sweeper deletes a staged
+dir only when: workspace `media` and `media/inbound` are real dirs and `realpath(inbound)` is exactly `<real workspace>/media/inbound`;
+name `^openclaw-staged-(uuid|64 hex)$` (lowercase); the entry is a directory, not a symlink, owned by this user; it holds only regular,
+singly-linked files, including `.gitignore` byte-equal to the engine marker (sha256 `c2ae4885…8e6f`); the dir mtime and every file's
+mtime and ctime are older than 7 days (floor: 1 day). Logs: one line of counts. Effect: an agent re-reading an old printed staged path
+gets "File not found"; `media://inbound/<id>`, history and downloads are unaffected.
+
+**Starting it (wrapper, not wired here):** in `src/server.js` after the gateway is up:
+`const m = stagedSweepModeFromEnv(); if (m !== "off") startStagedSweeper({ workspaceDir: WORKSPACE_DIR, dryRun: m === "dry-run", log: (l) => console.log(\`[staged-sweep] ${l}\`) });`
+Variable `BASHT_STAGED_SWEEP` = `dry-run` (count only; recommended first) | `on` | unset (off). First pass 10 min after start, then every
+6 h, timers unref'd.
+
+## 8. verify-files (`scripts/verify-files.mjs`)
+
+Read-only. `node scripts/verify-files.mjs [--state-dir DIR] [--quick] < expected.json` with `[{id, sha256, size}]` (or `{files:[…]}`) from
+`basht_files` (sent, not deleted). For each id on either side: `missing` (expected, no meta or no original), `mismatched` (bytes ≠ the
+API's record), `corrupt` (bytes ≠ the engine's own meta), `extra` (on the engine, not expected), `unreadable` (symlink, hard link, garbled
+meta). Output: one JSON line with ids only. Exit 0 match, 1 differences, 2 bad usage/input, 3 store unreadable. `--quick`: sizes only.
+
+## 9. Residual risks
+
+1. **The document stays in the thread's model history after the window.** A later turn (> 15 min after the run) can still be steered by
+   it, without cards. Options: keep a thread tainted while its history holds a file block (the `before_agent_run` prompt/messages carry
+   `[media attached:` / `<file name=` on later turns, L9), or a longer window for threads. Not done: it would make every later exec in that
+   thread an approval. Owner decision.
+2. **Legacy `/app/v1/send` path (pre-existing, not changed here):** the legacy session can `read` the state dir and config (the gateway
+   token reached the model in L4) and create cron jobs. Files are refused on that path (ENG-1), so no document reaches it from the app;
+   any other untrusted text there still can. Flagged.
+3. Memory provenance: a MEMORY.md write the owner approves on a taint card is trusted memory afterwards (L4 provenance). The card shows the
+   target and the first characters; the owner is the control.
+4. The hook signal is in memory: a gateway restart forgets it (the bridge mark survives). A plugin-runtime refresh does too.
+5. The guard decides on the path string; links planted earlier are why the outbox exemption is not done (§4).
+6. A sweeper race (dir swapped for a symlink between the re-check and the unlink) would unlink entry names inside the link target; it
+   needs the agent to win a sub-millisecond race with exec, which is itself gated in a tainted session. Unlink never follows a final symlink.
+7. claude-cli (production runtime) behaviour with documents is unproven in the lab (L-"cannot prove"): the production canary must run the
+   CONTRACT §7 injection set (TXT/PDF/DOCX/XLSX canaries) and confirm cards, not executions.
+
+## 10. Rollback
+
+- Guard/thread-tools are code: revert the commit and redeploy (the readiness gate re-reads the plugin hashes at start). Emergency without
+  a deploy: `BASHT_FILES=off` stops new marks and the hook signal; existing marks expire within 2 h (or delete `<stateDir>/app-taint/`;
+  a missing dir reads clean).
+- Outbox: do not inject `filesDeps.outbox` (markers then show as text).
+- Sweeper: unset `BASHT_STAGED_SWEEP` (deleted staged copies are not restorable; the originals in `<state>/media/inbound` are untouched).
+- Persona: the B7 section is create-if-absent in new workspaces; an existing workspace's AGENTS.md is never rewritten (edit by hand).
+
+## 11. Open questions
+
+1. Residual 1 (history after the window): taint by history markers, longer thread window, or accept?
+2. Hook signal scope with the flag on: WhatsApp images/documents from the owner taint the WhatsApp session for 15 min (cards on exec
+   there). Keep, restrict to app sessions (`agent:main:app:owner*`), or exclude images?
+3. The extractor exec on `/data/.openclaw/app-files/…` shows the tamper card, not the taint card. ENG-2 could run it on a path that does
+   not name `.openclaw/` (e.g. a wrapper command) so the owner sees the right wording.
+4. Should the readiness gate also require the guard's `message_received` hook? (Not added: the bridge mark is the primary signal.)
