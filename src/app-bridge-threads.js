@@ -17,7 +17,7 @@
 // (src/thread-keys.js) and never forwards one it was given. Nothing here is retried, and nothing is ever re-sent on its own.
 import crypto from "node:crypto";
 import { mediaHandler, parseImages } from "./app-bridge-media.js";
-import { parseFileIds } from "./app-bridge-files.js";
+import { FILE_SEND_REASON, parseFileIds } from "./app-bridge-files.js";
 import { isResetRow, stepsFrom } from "./app-bridge-convo.js";
 import { CHAT_HISTORY_MAX, SESSIONS_CAP_PARAMS } from "./gateway-link.js";
 import { CLIENT_MSG_ID_RE, DEFINITE_REFUSALS, commandRefusal, isClientMsgId, parseTid, threadKeys, threadOfKey } from "./thread-keys.js";
@@ -209,11 +209,13 @@ export function isEngineStarting(err) {
 export function classifySendError(err, { files = false } = {}) {
   const c = err?.code;
   if (c === "bad_params") return { status: 400, error: "bad_request" };
-  // B7 (BASHT_FILES=on only; lab L2): refusals the engine gives an attachment before admitting anything. Definite.
+  // B7 (BASHT_FILES=on only; lab L2): refusals the engine gives an attachment before admitting anything. Definite, in codes the API's
+  // final closed list already counts as definite (B7 integration): 400 bad_request (reason bad_request, filesReason engine_attachment)
+  // and 503 not_written (reason engine_storage).
   if (files && err?.refused) {
     const msg = String(err.message ?? "");
-    if (c === "INVALID_REQUEST" && /\bempty payload\b|\binvalid base64 content\b/i.test(msg)) return { status: 400, error: "bad_request", reason: "engine_attachment" };
-    if (c === "UNAVAILABLE" && /Failed to (?:save intercepted media|prepare attachments)/i.test(msg)) return { status: 503, error: "engine_storage" };
+    if (c === "INVALID_REQUEST" && /\bempty payload\b|\binvalid base64 content\b/i.test(msg)) return { status: 400, error: "bad_request", reason: FILE_SEND_REASON, filesReason: "engine_attachment" };
+    if (c === "UNAVAILABLE" && /Failed to (?:save intercepted media|prepare attachments)/i.test(msg)) return { status: 503, error: "not_written", reason: "engine_storage" };
   }
   if (c === "too_large") return { status: 413, error: "too_large", reason: str(err.reason, 40) };
   if (c === "not_written") return { status: 503, error: "not_written" };
@@ -465,10 +467,12 @@ export function registerThreadRoutes(router, ctx) {
     // (exactly as before batch 7).
     const filesOn = ctx.files?.isOpen?.() === true;
     const fl = filesOn ? parseFileIds(req.body?.files) : { ids: [] };
-    if (fl.error) { bad(res, fl.error); return null; }
+    // B7 integration: a file problem is `reason: "bad_request"` (definite for the API, whose closed list is final) + the precise code
+    const badFiles = (code) => reply(res, 400, "bad_request", { reason: FILE_SEND_REASON, filesReason: code });
+    if (fl.error) { badFiles(fl.error); return null; }
     if ((!message.trim() && !pics.images.length && !fl.ids.length) || message.length > MAX_MESSAGE_CHARS) { bad(res, "bad_message"); return null; }
     if (commandRefusal(message)) { reply(res, 400, "command_not_allowed"); return null; }
-    if (pics.images.length + fl.ids.length > MAX_TURN_ATTACHMENTS) { bad(res, "too_many_attachments"); return null; }
+    if (pics.images.length + fl.ids.length > MAX_TURN_ATTACHMENTS) { badFiles("too_many_attachments"); return null; }
     const attachments = pics.images.map((im, i) => ({ type: "image", mimeType: im.mime, fileName: `image-${i + 1}.${MIME_EXT[im.mime]}`, content: im.data }));
     const bodySha256 = sha256(JSON.stringify([k.tid, message, pics.images.map((im) => sha256(im.data)), ...(fl.ids.length ? [fl.ids] : [])]));
     const imageBytes = pics.images.reduce((n, im) => n + im.bytes, 0);
@@ -483,7 +487,7 @@ export function registerThreadRoutes(router, ctx) {
   function withFiles(res, body, K) {
     if (!body.fileIds?.length) return body;
     const p = ctx.files.prepare(body.fileIds, K);
-    if (p.error) { reply(res, p.status, p.error, p.reason ? { reason: p.reason } : {}); return null; }
+    if (p.error) { reply(res, p.status, p.error, { ...(p.reason ? { reason: p.reason } : {}), ...(p.filesReason ? { filesReason: p.filesReason } : {}) }); return null; }
     if (body.imageBytes + p.bytes > ctx.files.limits.maxTotalBytes) { reply(res, 413, "too_large", { reason: "files_too_large" }); return null; }
     const message = p.footer ? (body.message.trim() ? `${body.message}\n\n${p.footer}` : p.footer) : body.message;
     if (message.length > MAX_MESSAGE_CHARS) { bad(res, "bad_message"); return null; }
@@ -521,7 +525,8 @@ export function registerThreadRoutes(router, ctx) {
       if (c.error === "outcome_unknown") { gate.noteAccepted(k.tid); body.settle?.(); } // it may be running: it counts for the one-run cap (and its files are spent)
       else if (!existed) runs.drop(K);
       log?.warn?.("app-bridge", `thread send: ${c.error}${c.reason ? ` (${c.reason})` : ""}`);
-      return reply(res, c.status, c.error, { ...(c.reason ? { reason: c.reason } : {}), ...(c.retryAfterMs ? { retryAfterMs: c.retryAfterMs } : {}) });
+      return reply(res, c.status, c.error, { ...(c.reason ? { reason: c.reason } : {}), ...(c.filesReason ? { filesReason: c.filesReason } : {}),
+        ...(c.retryAfterMs ? { retryAfterMs: c.retryAfterMs } : {}) });
     }
     body.settle?.(); // B7: acknowledged: its files are sent (never offered for another turn)
     try {

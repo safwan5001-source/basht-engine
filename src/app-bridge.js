@@ -335,6 +335,8 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   let filesService = null; let filesWhy = null;
   if (filesFlag) {
     if (!stateDir) filesWhy = "no_state_dir";
+    // B7 integration: the wrapper's wiring requires the guard's taint mark; without it the files never open (fail closed)
+    else if (filesDeps.requireTaint === true && typeof filesDeps.markTainted !== "function") filesWhy = "taint_unavailable";
     else {
       try { filesService = createFilesService({ stateDir, now, log, ...filesDeps }); } catch (err) {
         filesWhy = "store_unavailable"; log?.warn?.("app-bridge", `files store unavailable: ${err?.code ?? "error"}`);

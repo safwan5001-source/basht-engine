@@ -30,7 +30,7 @@ export const EXTRACT_WARNINGS = Object.freeze(["text_truncated", "pages_truncate
 const META_NUMBERS = ["pages", "pagesRead", "chars", "charsRead", "sheets", "rows", "slides", "firstPage", "lastPage", "ocrPages",
   "visionPages", "rowsRead", "sheetsRead", "slidesRead", "blocks", "blocksRead"];
 const TEXT_LAYERS = new Set(["full", "partial", "none"]);
-const CURSOR_RE = /^(?:p\d{1,6}|b\d{1,7}|s\d{1,5}|x\d{1,4}:\d{1,7}|c\d{1,9})$/;
+export const CURSOR_RE = /^(?:p\d{1,6}|b\d{1,7}|s\d{1,5}|x\d{1,4}:\d{1,7}|c\d{1,9})$/;
 const STDOUT_MAX = 1024 * 1024;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_EXTRACTOR_SCRIPT = path.resolve(HERE, "../tools/office/safe_extract.py");

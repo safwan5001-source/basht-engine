@@ -76,7 +76,7 @@ test("AGENTS.md carries the B7 attachments section: untrusted attachments, the o
   assert.equal(agents.split(head).length - 1, 1, 'exactly one section');
   const next = agents.indexOf('\n## ', at + head.length);
   const section = next > 0 ? agents.slice(at, next) : agents.slice(at);
-  for (const needle of ['بيانات غير موثوقة', 'لا تنفّذ أي أمر', 'MEMORY.md', 'فاعرضها على المالك', 'موافقة المالك', 'app-files',
+  for (const needle of ['بيانات غير موثوقة', 'لا تنفّذ أي أمر', 'MEMORY.md', 'فاعرضها على المالك', 'موافقة المالك', 'app-files', '`basht-extract <id>`', 'بلا مسار',
     'outbox/<yyyy-mm>/', '`[[file: outbox/<yyyy-mm>/<name>.<ext>]]`', 'خارج أي كتلة كود', 'لا تستخدم سطر `MEDIA:`', 'pdf، docx، xlsx، pptx، csv، txt، md، json، png، jpg',
     'قرأت N من M', 'التغطية: N/M صفحة', 'تحقق']) {
     assert.ok(section.includes(needle), needle);

@@ -7,6 +7,9 @@
 //   <stateDir>/app-files/<id>.<ext>         a document that was sent ("sent"): permanent, never swept
 //   <stateDir>/app-files/<id>.meta.json     its metadata (never <id>.json: that is a JSON document's own name)
 //   <stateDir>/app-files/<id>.derived.md    its text derivative (what the model got), when there is one
+//   <stateDir>/app-staging/<id>.ready.sheets/sheetNNN.csv   a spreadsheet's per-sheet CSVs from the extractor  (with its .ready)
+//   <stateDir>/app-files/<id>.sheets/sheetNNN.csv           the same once sent (B7 integration; CONTRACT §2.1 "<id>.csv/", renamed
+//                                                           so it can never be mistaken for a CSV document's own <id>.csv)
 //
 // Both directories are OUTSIDE <stateDir>/media, so no engine media cleanup (attachments.ttlHours, outbound pruning) ever reaches
 // them, and the sweeper here deletes ONLY its own names in app-staging (never <stateDir>/media, never app-files, never anything else).
@@ -23,6 +26,9 @@ export const SWEEP_EVERY_MS = 10 * 60_000;
 export const MAX_STAGED_BYTES = 1024 * 1024 * 1024; // staged (not sent) bytes held at once; above it: quota
 export const MIN_FREE_BYTES = 512 * 1024 * 1024; // the volume keeps this much free after an upload; else: storage
 export const MAX_DERIVED_BYTES = 8 * 1024 * 1024; // a text derivative larger than this is refused (an extractor bug, not a document)
+export const MAX_SHEET_FILES = 64; // per-sheet CSVs kept for one spreadsheet (more: none are kept; the derivative is what counts)
+export const MAX_SHEET_BYTES = 64 * 1024 * 1024; // their total
+export const SHEET_NAME_RE = /^sheet\d{3}\.csv$/;
 
 /** The closed list of kinds: kind -> [extension, MIME, native (sent to the engine as it is) | derived (its text derivative is sent)]. */
 export const KINDS = Object.freeze({
@@ -43,7 +49,7 @@ const O = fs.constants;
 const NOFOLLOW = O.O_NOFOLLOW ?? 0;
 const WRITE_NEW = O.O_WRONLY | O.O_CREAT | O.O_EXCL | NOFOLLOW;
 const READ = O.O_RDONLY | NOFOLLOW | (O.O_NONBLOCK ?? 0);
-const STAGING_NAME_RE = /^([0-9a-f]{32})\.(part|ready|ready\.json|ready\.md)$/;
+const STAGING_NAME_RE = /^([0-9a-f]{32})\.(part|ready|ready\.json|ready\.md|ready\.sheets)$/;
 const FILES_NAME_RE = /^([0-9a-f]{32})\.(pdf|txt|md|csv|json|docx|xlsx|pptx|xls|derived\.md)$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
 
@@ -77,6 +83,19 @@ const readJson = (p) => {
   try { fd = fs.openSync(p, READ); return JSON.parse(fs.readFileSync(fd, "utf8")); } catch { return null; } finally { if (fd !== undefined) fs.closeSync(fd); }
 };
 const unlinkQuiet = (p) => { try { fs.unlinkSync(p); return true; } catch { return false; } };
+/**
+ * Remove a per-sheet CSV directory this store made: only a real directory (lstat, never a symlink), only names sheetNNN.csv that are
+ * regular files, then rmdir (which fails, and the directory stays, if anything else is in it). True when the directory is gone.
+ */
+function removeSheetsDir(dir) {
+  let st;
+  try { st = fs.lstatSync(dir); } catch { return false; }
+  if (!st.isDirectory()) return false;
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return false; }
+  for (const n of names) if (SHEET_NAME_RE.test(n) && regular(path.join(dir, n))) unlinkQuiet(path.join(dir, n));
+  try { fs.rmdirSync(dir); return true; } catch { return false; }
+}
 
 /** The metadata a caller may see (never a path, never the idempotency key or the client message id). */
 export function publicMeta(meta, now = Date.now()) {
@@ -106,6 +125,8 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
     file: (id, ext) => path.join(filesDir, `${id}.${ext}`),
     meta: (id) => path.join(filesDir, `${id}.meta.json`),
     derived: (id) => path.join(filesDir, `${id}.derived.md`),
+    readySheets: (id) => path.join(stagingDir, `${id}.ready.sheets`),
+    sheets: (id) => path.join(filesDir, `${id}.sheets`),
   };
 
   function rescan() {
@@ -118,7 +139,7 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
       if (!meta || meta.id !== m[1] || !Object.hasOwn(KINDS, meta.kind)) continue;
       const st = regular(p.file(meta.id, KINDS[meta.kind].ext));
       if (!st) continue;
-      u.count += 1; u.bytes += st.size + (regular(p.derived(meta.id))?.size ?? 0);
+      u.count += 1; u.bytes += st.size + (regular(p.derived(meta.id))?.size ?? 0) + (Number.isSafeInteger(meta.sheets?.bytes) ? meta.sheets.bytes : 0);
       if (meta.idemSha) idemIndex.set(meta.idemSha, meta.id);
     }
     for (const name of safeList(stagingDir)) {
@@ -127,7 +148,7 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
       const st = regular(p.ready(m[1]));
       const meta = readJson(p.readyMeta(m[1]));
       if (!st || !meta || meta.id !== m[1]) continue;
-      const b = st.size + (regular(p.readyMd(m[1]))?.size ?? 0);
+      const b = st.size + (regular(p.readyMd(m[1]))?.size ?? 0) + (Number.isSafeInteger(meta.sheets?.bytes) ? meta.sheets.bytes : 0);
       u.count += 1; u.bytes += b; u.staged.count += 1; u.staged.bytes += b;
       if (meta.idemSha) idemIndex.set(meta.idemSha, meta.id);
     }
@@ -225,10 +246,10 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
    * Publish a finished upload as STAGED: `.part` -> `.ready` (atomic rename), the derivative (if any) copied in as `.ready.md`, then
    * the metadata. `derivativePath` is a file the extractor wrote (regular, not a symlink, <= MAX_DERIVED_BYTES); it is copied, never moved.
    */
-  function commitStaged({ id, kind, size, sha256: sha, extract, idem, derivativePath }) {
+  function commitStaged({ id, kind, size, sha256: sha, extract, idem, derivativePath, csvPaths }) {
     need();
     if (!Object.hasOwn(KINDS, kind) || !SHA_RE.test(String(sha))) throw fail("storage", { why: "bad_commit" });
-    let derived = null;
+    let derived = null; let sheets = null;
     try {
       if (derivativePath) {
         const st = regular(derivativePath);
@@ -241,19 +262,54 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
         try { fs.writeSync(fd, buf); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
         derived = { size: buf.length, sha256: crypto.createHash("sha256").update(buf).digest("hex") };
       }
+      sheets = copySheets(id, csvPaths);
       fs.renameSync(p.part(id), p.ready(id));
       const t = now();
       const meta = { v: 1, id, kind, ext: KINDS[kind].ext, mime: KINDS[kind].mime, size, sha256: sha, createdAt: t, expiresAt: t + STAGED_TTL_MS,
-        state: "staged", ...(idem ? { idemSha: sha256(`idem\0${idem}`) } : {}), ...(derived ? { derived } : {}), extract: extract ?? null };
+        state: "staged", ...(idem ? { idemSha: sha256(`idem\0${idem}`) } : {}), ...(derived ? { derived } : {}), ...(sheets ? { sheets } : {}),
+        extract: extract ?? null };
       writeAtomic(p.readyMeta(id), JSON.stringify(meta));
-      const b = size + (derived?.size ?? 0);
+      const b = size + (derived?.size ?? 0) + (sheets?.bytes ?? 0);
       usage.count += 1; usage.bytes += b; usage.staged.count += 1; usage.staged.bytes += b;
       if (meta.idemSha) idemIndex.set(meta.idemSha, id);
       return meta;
     } catch (err) {
-      unlinkQuiet(p.readyMd(id)); unlinkQuiet(p.ready(id)); unlinkQuiet(p.part(id)); unlinkQuiet(p.readyMeta(id));
+      unlinkQuiet(p.readyMd(id)); unlinkQuiet(p.ready(id)); unlinkQuiet(p.part(id)); unlinkQuiet(p.readyMeta(id)); removeSheetsDir(p.readySheets(id));
       throw err;
     } finally { inFlight.delete(id); }
+  }
+
+  /**
+   * The extractor's per-sheet CSVs (files it wrote, named sheetNNN.csv, regular, not symlinks) copied into <id>.ready.sheets/ (0700,
+   * files 0600, O_EXCL). Bounded (MAX_SHEET_FILES, MAX_SHEET_BYTES): over the bound, or anything unexpected, none are kept (they are an
+   * aid; the derivative is what the model gets). Returns {count, bytes} or null.
+   */
+  function copySheets(id, csvPaths) {
+    if (!Array.isArray(csvPaths) || !csvPaths.length) return null;
+    if (csvPaths.length > MAX_SHEET_FILES) { log?.info?.("app-files", `sheet CSVs not kept (${csvPaths.length} files)`); return null; }
+    const seen = new Set(); let total = 0;
+    for (const f of csvPaths) {
+      const st = typeof f === "string" && path.isAbsolute(f) ? regular(f) : null;
+      const base = typeof f === "string" ? path.basename(f) : "";
+      if (!st || !SHEET_NAME_RE.test(base) || seen.has(base)) return null;
+      seen.add(base); total += st.size;
+    }
+    if (total > MAX_SHEET_BYTES) { log?.info?.("app-files", `sheet CSVs not kept (${total} B)`); return null; }
+    const dir = p.readySheets(id);
+    fs.mkdirSync(dir, { mode: 0o700 });
+    let bytes = 0;
+    try {
+      for (const f of csvPaths) {
+        const src = openRead(f);
+        if (!src) throw fail("corrupt", { why: "sheet" });
+        let buf;
+        try { buf = fs.readFileSync(src.fd); } finally { fs.closeSync(src.fd); }
+        const fd = fs.openSync(path.join(dir, path.basename(f)), WRITE_NEW, 0o600);
+        try { fs.writeSync(fd, buf); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        bytes += buf.length;
+      }
+    } catch (err) { removeSheetsDir(dir); throw err; }
+    return { count: csvPaths.length, bytes };
   }
 
   /** The existing file an idempotency key already produced, when its bytes are the same (sha256); {conflict} when they differ; else null. */
@@ -278,11 +334,12 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
     const { where, ...meta } = rec;
     const ext = KINDS[meta.kind].ext;
     if (meta.derived) fs.renameSync(p.readyMd(id), p.derived(id));
+    if (meta.sheets) { try { fs.renameSync(p.readySheets(id), p.sheets(id)); } catch { /* an aid only: the send goes on */ } }
     fs.renameSync(p.ready(id), p.file(id, ext));
     const sent = { ...meta, state: "sent", expiresAt: null, sentAt: now(), sentKey: key };
     writeAtomic(p.meta(id), JSON.stringify(sent));
     unlinkQuiet(p.readyMeta(id));
-    const b = meta.size + (meta.derived?.size ?? 0);
+    const b = meta.size + (meta.derived?.size ?? 0) + (meta.sheets?.bytes ?? 0);
     usage.staged.count = Math.max(0, usage.staged.count - 1); usage.staged.bytes = Math.max(0, usage.staged.bytes - b);
     return { ...sent, where: "files" };
   }
@@ -301,8 +358,10 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
     any = unlinkQuiet(p.readyMd(id)) || any;
     any = unlinkQuiet(p.meta(id)) || any;
     any = unlinkQuiet(p.readyMeta(id)) || any;
+    any = removeSheetsDir(p.sheets(id)) || any;
+    any = removeSheetsDir(p.readySheets(id)) || any;
     if (rec) {
-      const b = rec.size + (rec.derived?.size ?? 0);
+      const b = rec.size + (rec.derived?.size ?? 0) + (rec.sheets?.bytes ?? 0);
       usage.count = Math.max(0, usage.count - 1); usage.bytes = Math.max(0, usage.bytes - b);
       if (rec.where === "staging") { usage.staged.count = Math.max(0, usage.staged.count - 1); usage.staged.bytes = Math.max(0, usage.staged.bytes - b); }
       if (rec.idemSha) idemIndex.delete(rec.idemSha);
@@ -326,6 +385,12 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
       const m = STAGING_NAME_RE.exec(name);
       if (!m || inFlight.has(m[1])) continue;
       const full = path.join(stagingDir, name);
+      if (m[2] === "ready.sheets") {
+        // an orphan sheets dir (no .ready: a commit that died half way) older than PART_TTL_MS; a live set goes with its .ready
+        let ds; try { ds = fs.lstatSync(full); } catch { continue; }
+        if (ds.isDirectory() && !have.has(`${m[1]}.ready`) && t - ds.mtimeMs > PART_TTL_MS && removeSheetsDir(full)) out.orphans += 1;
+        continue;
+      }
       const st = regular(full);
       if (!st) continue;
       const age = t - st.mtimeMs;
@@ -383,6 +448,7 @@ export function verifyFilesIndex(stateDir, { hash = true } = {}) {
     else if (st.size !== meta.size) problems.push("size_mismatch");
     if (st && hash && hashOf(file) !== meta.sha256) problems.push("sha256_mismatch");
     if (meta.derived && !regular(derivedFile)) problems.push("derivative_missing");
+    if (meta.sheets && state === "sent") { try { if (!fs.lstatSync(path.join(path.dirname(file), `${meta.id}.sheets`)).isDirectory()) problems.push("sheets_missing"); } catch { problems.push("sheets_missing"); } }
     items.push({ id: meta.id, state, kind: meta.kind, size: meta.size, sha256: meta.sha256, ok: problems.length === 0, problems });
   };
   const fnames = list(filesDir) ?? [];

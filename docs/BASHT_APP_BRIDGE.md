@@ -651,7 +651,7 @@ An app that sees none of these must treat threads as unsupported (the routes are
 OFF unless `BASHT_FILES=on` (then also only while the independent conversations are open). Off = the bridge behaves exactly as before B7:
 no route (404 `not_found`), no capability id, no `/status` field, `files` in a send body not read. On:
 
-- `POST /files` (raw body, `Content-Length` ≤ 15,000,000, `?idem=`, `?kind=`) streams into `<stateDir>/app-staging`, validates by bytes,
+- `POST /files` (raw body, `Content-Length` ≤ 15,000,000, `?idem=`, `?ext=` (API hint, text kinds only) or `?kind=`) streams into `<stateDir>/app-staging`, validates by bytes,
   pre-checks PDF/text (or runs the injected Office extractor) and answers `201 {file, extract}` or a closed error code;
   `GET /files/:id[/meta]`, `DELETE /files/:id`. Not parsed by the JSON body parser; the signature body hash is checked while streaming.
 - `POST /threads/:tid/send {files:[id ≤ 3]}` sends the staged files as `type:"file"` attachments `doc-<n>.<ext>` (Office: its text as

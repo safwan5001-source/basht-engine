@@ -117,7 +117,7 @@ test("the frame is rebuilt from validated primitives: a file attachment's extra 
   link.stop();
 });
 
-test("classifySendError (files on): empty/invalid base64 -> definite 400, save failure -> definite 503 engine_storage; files off: unchanged", () => {
+test("classifySendError (files on): empty/invalid base64 -> definite 400 (filesReason engine_attachment), save failure -> definite 503 not_written (engine_storage); files off: unchanged", () => {
   const e = (code, message, reason) => Object.assign(new Error(message), { code, refused: true, reason });
   const empty = e("INVALID_REQUEST", "UnsupportedAttachmentError: attachment doc-1.txt: empty payload");
   const b64bad = e("INVALID_REQUEST", "Error: attachment doc-1.txt: invalid base64 content");
@@ -125,10 +125,10 @@ test("classifySendError (files on): empty/invalid base64 -> definite 400, save f
   const prep = e("UNAVAILABLE", "Failed to prepare attachments");
   const size = e("INVALID_REQUEST", "attachment doc-1.pdf exceeds size limit (20971521 > 20971520 bytes)");
   const on = { files: true };
-  assert.deepEqual(classifySendError(empty, on), { status: 400, error: "bad_request", reason: "engine_attachment" });
-  assert.deepEqual(classifySendError(b64bad, on), { status: 400, error: "bad_request", reason: "engine_attachment" });
-  assert.deepEqual(classifySendError(save, on), { status: 503, error: "engine_storage" });
-  assert.deepEqual(classifySendError(prep, on), { status: 503, error: "engine_storage" });
+  assert.deepEqual(classifySendError(empty, on), { status: 400, error: "bad_request", reason: "bad_request", filesReason: "engine_attachment" });
+  assert.deepEqual(classifySendError(b64bad, on), { status: 400, error: "bad_request", reason: "bad_request", filesReason: "engine_attachment" });
+  assert.deepEqual(classifySendError(save, on), { status: 503, error: "not_written", reason: "engine_storage" });
+  assert.deepEqual(classifySendError(prep, on), { status: 503, error: "not_written", reason: "engine_storage" });
   assert.deepEqual(classifySendError(size, on), { status: 413, error: "too_large", reason: "engine_limit" });
   assert.deepEqual(classifySendError({ code: "too_large", reason: "file_too_large" }, on), { status: 413, error: "too_large", reason: "file_too_large" });
   // flag off: exactly as before batch 7 (unknown outcome)

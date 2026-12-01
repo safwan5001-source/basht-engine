@@ -121,9 +121,10 @@ repeats every check on the **open handle** and compares the identity. Served (EN
 attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control: no-store`;
 text kinds carry `charset=utf-8`.
 
-**Hook points for the integrator (ENG-1 owns these files; not edited here):**
-- `src/server.js`, where `createAppBridge({…})` is built: `filesDeps: { …, outbox: createOutbox({ workspaceRoot: WORKSPACE_DIR }),
-  markTainted: createTaintMarker(STATE_DIR) }`.
+**Hook points (wired by the B7 integration in `src/files-wiring.js`, used by `src/server.js`):**
+- `createAppBridge({…, filesDeps: createFilesDeps({env, stateDir: STATE_DIR, workspaceDir: WORKSPACE_DIR})})` = `{ extractor,
+  outbox: createOutbox({ workspaceRoot: WORKSPACE_DIR }), markTainted: createTaintMarker(STATE_DIR), requireTaint: true }` (BASHT_FILES=on
+  only; `{}` otherwise). `requireTaint`: without the mark the files never open (`files.reason: "taint_unavailable"`).
 - `src/app-bridge.js` mapRows (assistant rows of a thread, files open): `outbox.extract(text)` → shown text without markers + media
   items `{ref, kind:"file", name, mime, size, available:true}` (ENG-1 `outboxOf`); `cleanLiveText` strips markers from live text.
 - `src/app-bridge-threads.js` thread media route: `ctx.outboxMedia(req, res, qualifiedKey, findMessage)` → `?ref=<32 hex>&msg=<id>`,
@@ -136,7 +137,8 @@ session that exec is asked.
 
 ## 6. Thread sessions may read the document originals (`basht-thread-tools.mjs`)
 
-ENG-1's footer names `<stateDir>/app-files/<id>.<ext>` (and `.meta.json`, `.derived.md`). Thread-tools blocks every read of the state
+B7 integration: the footer no longer names any path (ENG-2's wording, `basht-extract <id>`); this carve-out stays for the read tools.
+ENG-1's first footer named `<stateDir>/app-files/<id>.<ext>` (and `.meta.json`, `.derived.md`). Thread-tools blocks every read of the state
 dir; now **read, ls, grep, glob** may reach exactly `<stateDir>/app-files/**` when both the lexical and the real path of every candidate
 are below the real `<stateDir>/app-files`, and that directory is a real directory directly in the real state dir. Still blocked: any
 write tool there, `app-taint`, `app-staging`, `app-quarantine`, `credentials`, `openclaw.json`, transcripts, `..` out of app-files, a
@@ -154,10 +156,10 @@ singly-linked files, including `.gitignore` byte-equal to the engine marker (sha
 mtime and ctime are older than 7 days (floor: 1 day). Logs: one line of counts. Effect: an agent re-reading an old printed staged path
 gets "File not found"; `media://inbound/<id>`, history and downloads are unaffected.
 
-**Starting it (wrapper, not wired here):** in `src/server.js` after the gateway is up:
-`const m = stagedSweepModeFromEnv(); if (m !== "off") startStagedSweeper({ workspaceDir: WORKSPACE_DIR, dryRun: m === "dry-run", log: (l) => console.log(\`[staged-sweep] ${l}\`) });`
-Variable `BASHT_STAGED_SWEEP` = `dry-run` (count only; recommended first) | `on` | unset (off). First pass 10 min after start, then every
-6 h, timers unref'd.
+**Starting it (B7 integration, `src/files-wiring.js` `startFilesSweepers`, called by `src/server.js` when the bridge exists):** only while
+`BASHT_FILES=on`. Variable `BASHT_STAGED_SWEEP` = unset / `dry-run` / anything else → dry-run (counts only, the default with files on) |
+`on` (deletes) | `off` (not started). With `BASHT_FILES` off nothing starts whatever `BASHT_STAGED_SWEEP` says. First pass 10 min after
+start, then every 6 h, timers unref'd; log lines `[staged-sweep] …` carry counts only.
 
 ## 8. verify-files (`scripts/verify-files.mjs`)
 
