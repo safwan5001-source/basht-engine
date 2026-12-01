@@ -220,6 +220,8 @@ test('office layer: OCR + a hash-locked venv, nothing resolved at runtime, no Li
   assert.match(t, /pip uninstall -y -q pip setuptools/, 'the venv cannot install anything later');
   assert.match(t, /import openpyxl, docx, pptx, xlsxwriter, pypdf, pypdfium2, defusedxml, xlrd, lxml, PIL/, 'build-time import check');
   assert.match(t, /^COPY tools\/office \.\/tools\/office$/m);
+  assert.match(t, /^COPY --chmod=755 tools\/office\/basht-extract \/usr\/local\/bin\/basht-extract$/m, 'basht-extract on PATH');
+  assert.match(read('tools/office/basht-extract'), /^exec \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/basht_extract\.py "\$@"$/m);
   assert.match(t, /USER openclaw\n(?:RUN .*\n)*RUN \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/safe_extract\.py --selftest/, 'self-test runs as the runtime user');
   const ig = read('.dockerignore').split('\n').map((l) => l.trim());
   assert.ok(ig.includes('tools/office/tests'), 'extractor tests never ship');

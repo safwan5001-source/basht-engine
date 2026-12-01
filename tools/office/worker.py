@@ -335,6 +335,21 @@ def _comments(zf, part):
     return out
 
 
+ONLY = None          # --sheet NAME: index of the only sheet whose rows are shown
+
+
+def only_sheet(names, s0, r0):
+    """--sheet NAME: show only that sheet (a cursor inside it keeps its row); unknown name => bad_cursor."""
+    global ONLY
+    want = SPEC.get("sheet")
+    if not want:
+        return s0, r0
+    if want not in names:
+        reject("bad_cursor")
+    ONLY = names.index(want)
+    return (s0, r0) if CURSOR and s0 == ONLY else (ONLY, 1)
+
+
 def do_xlsx():
     from openpyxl import load_workbook
     zf = zipfile.ZipFile(SRC)
@@ -347,6 +362,7 @@ def do_xlsx():
     s0, r0 = (int(x) for x in CURSOR[1:].split(":")) if CURSOR else (0, 1)
     targets = _sheet_targets(zf)
     sheets = wbv.worksheets
+    s0, r0 = only_sheet([w.title for w in sheets], s0, r0)
     if s0 >= max(1, len(sheets)):
         reject("bad_cursor")
     out = Out(body_budget(summary_share()))    # the summary section has its own share
@@ -386,7 +402,7 @@ def do_xlsx():
         profs = {}
         header_done = False
         wide_noted = False
-        in_chunk = si > s0 or si == s0
+        in_chunk = (si >= s0) and (ONLY is None or si == ONLY)
         if in_chunk and not out.full:
             out.add("\n## Sheet %d: %s%s" % (si + 1, md_cell(title), "  (⚠ %s sheet)" % state if state != "visible" else ""),
                     "x%d:%d" % (si, 1 if si > s0 else r0))
@@ -443,7 +459,7 @@ def do_xlsx():
                 p.add(v, early)
             if w is not None:
                 w.writerow([ri] + [csv_cell(v) for v in vals])
-            if (si > s0 or (si == s0 and ri >= r0)) and not out.full:
+            if in_chunk and (si > s0 or ri >= r0) and not out.full:
                 if not header_done:
                     width = max(len(vals), min(declared_cols, 64))
                     out.add("| row | " + " | ".join(col_letter(c) for c in range(width)) + " |\n|---|" + "---|" * width,
@@ -513,6 +529,7 @@ def do_xls():
         reject("password_protected" if "encrypt" in str(e).lower() else "parse_error")
     first_pass = not CURSOR
     s0, r0 = (int(x) for x in CURSOR[1:].split(":")) if CURSOR else (0, 1)
+    s0, r0 = only_sheet(book.sheet_names(), s0, r0)
     if s0 >= max(1, book.nsheets):
         reject("bad_cursor")
     out = Out(body_budget(summary_share()))
@@ -539,7 +556,8 @@ def do_xls():
             csv_paths.append(cp)
         profs = {}
         header_done = False
-        if si >= s0:
+        in_chunk = (si >= s0) and (ONLY is None or si == ONLY)
+        if in_chunk:
             out.add("\n## Sheet %d: %s%s" % (si + 1, md_cell(sh.name), "  (⚠ %s sheet)" % state if state != "visible" else ""),
                     "x%d:%d" % (si, 1 if si > s0 else r0))
         if sh.ncols > COL_CAP:
@@ -570,7 +588,7 @@ def do_xls():
                 profs.setdefault(ci, Profile()).add(v, info["rows"] <= 3)
             if w:
                 w.writerow([ri] + [csv_cell(v) for v in vals])
-            if (si > s0 or (si == s0 and ri >= r0)) and not out.full:
+            if in_chunk and (si > s0 or ri >= r0) and not out.full:
                 if not header_done:
                     out.add("| row | " + " | ".join(col_letter(c) for c in range(len(vals))) + " |\n|---|" + "---|" * len(vals),
                             "x%d:%d" % (si, ri))
@@ -952,6 +970,8 @@ def do_pdf():
     if first < 1 or first > n:
         reject("bad_cursor")
     last = min(n, first + PAGE_BATCH - 1)
+    if SPEC.get("last_page"):                        # --pages A-B: stop at B (still at most one 20-page batch)
+        last = min(last, max(first, int(SPEC["last_page"])))
     ocr = SPEC.get("ocr")
     ocr_enabled = bool(SPEC.get("ocr_enabled"))
     texts = {}

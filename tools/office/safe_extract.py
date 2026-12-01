@@ -656,7 +656,7 @@ def check_cursor(kind, cursor):
         raise Reject("bad_cursor")
 
 
-def parse_range(s):
+def parse_range(s, cap=None):
     m = re.fullmatch(r"(\d{1,6})(?:-(\d{1,6}))?", s or "")
     if not m:
         raise Reject("bad_cursor")
@@ -664,7 +664,7 @@ def parse_range(s):
     b = int(m.group(2) or a)
     if a < 1 or b < a:
         raise Reject("bad_cursor")
-    return [a, min(b, a + LIMITS["render_max_pages"] - 1)]
+    return [a, min(b, a + (cap or LIMITS["render_max_pages"]) - 1)]
 
 
 def extract(a):
@@ -683,6 +683,14 @@ def extract(a):
     try:
         if kind not in KINDS:
             raise Reject("kind_not_allowed")
+        last_page = None
+        if getattr(a, "pages", ""):
+            if kind != "pdf" or a.cursor:
+                raise Reject("bad_cursor")
+            first, last_page = parse_range(a.pages, cap=20)
+            a.cursor = "p%d" % first
+        if getattr(a, "sheet", "") and (kind not in ("xlsx", "xls") or len(a.sheet) > 31):
+            raise Reject("bad_cursor")
         check_cursor(kind, a.cursor)
         render = parse_range(a.render) if a.render else None
         if render and kind != "pdf":
@@ -740,7 +748,8 @@ def extract(a):
         spec = {"kind": kind, "src": src, "out": stage, "tmp": tmp, "max_chars": a.max_chars, "cursor": a.cursor or "",
                 "nonce": nonce, "pre_warnings": pre["warnings"], "pre_notes": pre["notes"],
                 "has_formulas": pre.get("formulas", True), "ocr_enabled": ocr_on, "ocr": None, "render": render,
-                "deadline_s": max(5.0, deadline - now() - 2.0)}
+                "deadline_s": max(5.0, deadline - now() - 2.0), "sheet": getattr(a, "sheet", "") or "",
+                "last_page": last_page}
         r = run_worker(python, spec, tmp, deadline)
         if r.get("need_ocr"):
             done, failed = {}, []
@@ -866,6 +875,8 @@ def main(argv):
     ap.add_argument("--max-chars", type=int, default=LIMITS["max_chars"])
     ap.add_argument("--ocr", choices=("auto", "off"), default="auto")
     ap.add_argument("--render", default="")
+    ap.add_argument("--pages", default="")         # PDF: FIRST-LAST (at most one 20-page batch)
+    ap.add_argument("--sheet", default="")         # XLSX/XLS: show only this sheet
     ap.add_argument("--lock", default="")
     ap.add_argument("--wait-lock", type=float, default=0.0)
     ap.add_argument("--selftest", action="store_true")
