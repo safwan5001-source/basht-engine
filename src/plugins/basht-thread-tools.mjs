@@ -39,7 +39,8 @@ const AUTOMATION_LISTING = new Set(["list", "get", "runs", "scratch_get"]);
 const PLUGIN_READ_ACTIONS = new Set(["list", "inspect", "search"]);
 const MEMORY_LOCAL_CORPORA = new Set(["memory", "wiki"]); // MEMORY.md/USER.md/memory/*.md (+ wiki): the owner's shared memory, by design
 // File tools: the engine state dir holds every session's transcripts (agents/<id>/agent/openclaw-agent.sqlite) and config/secrets
-const FILE_TOOLS = new Set(["read", "ls", "memory_get", "write", "edit", "apply_patch"]);
+// Claude CLI native tools under OpenClaw's normalized names (grep, glob, multi_edit, notebook_edit): judged the same way (2026-12-01)
+const FILE_TOOLS = new Set(["read", "ls", "memory_get", "write", "edit", "apply_patch", "grep", "glob", "multi_edit", "notebook_edit"]);
 // review r5 m5: other tools that read a local file by path (browser `upload {paths}`, `view_image {path}`): their path keys are judged
 // the same way (not their other arguments: a typed text or a URL is not a path)
 const PATH_READING_TOOLS = new Set(["browser", "view_image"]);
@@ -205,7 +206,7 @@ export function parsePatch(text) {
 /** Review M2: every path key OpenClaw knows (the resume guard's PATH_KEYS); cwd / workdir are checked and are bases for relative paths. */
 export const PATH_KEYS = Object.freeze(["path", "paths", "file", "file_path", "filePath", "filepath", "from", "to", "targetPath", "target_path",
   "targetFile", "target_file", "sourcePath", "source_path", "destinationPath", "destination_path", "oldPath", "old_path", "newPath", "new_path",
-  "outputPath", "output_path", "inputPath", "input_path"]);
+  "outputPath", "output_path", "inputPath", "input_path", "notebook_path", "notebookPath"]);
 const CWD_KEYS = ["cwd", "workdir"];
 /** The file-tool decision for engine state: null (fine) or a reason. Unreadable path keys and unparseable patches: refused. */
 function fileToolEngineState(n, p, { bodies = true } = {}) {
