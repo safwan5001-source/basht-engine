@@ -184,12 +184,17 @@ class Out:
 
     def __init__(self, budget):
         self.parts, self.n, self.full, self.next, self.budget = [], 0, False, None, budget
+        self.rows = 0
 
-    def add(self, s, cursor):
+    def add(self, s, cursor, row=False):
         if self.full:
             return False
-        if not self.parts and u16(s) + 1 > self.budget:     # one unit larger than a whole chunk: keep progress, say so
-            s = cut16(s, max(0, self.budget - 80)) + " ⟨… this unit was cut here: too long for one chunk⟩"
+        # The first unit of a chunk that does not fit must still make progress (else its cursor points at itself forever). For a spreadsheet
+        # row the headings written before it do not count as progress: "first" means the first ROW of this chunk (Codex P2, PR #3).
+        first = (self.rows == 0) if row else (not self.parts)
+        room = self.budget - (self.n if row else 0)
+        if first and u16(s) + 1 > room:     # one unit larger than the room of a whole chunk: keep progress, say so
+            s = cut16(s, max(0, room - 80)) + " ⟨… this unit was cut here: too long for one chunk⟩"
             WARN.add("text_truncated")
             NOTES.append("one %s was longer than a whole chunk and was cut (its end is NOT read)" % UNIT.get(KIND, "unit"))
         k = u16(s)
@@ -198,6 +203,8 @@ class Out:
             return False
         self.parts.append(s)
         self.n += k + 1
+        if row:
+            self.rows += 1
         return True
 
     def text(self):
@@ -509,7 +516,7 @@ def do_xlsx():
                     out.add("| row | " + " | ".join(col_letter(c) for c in range(width)) + " |\n|---|" + "---|" * width,
                             "x%d:%d" % (si, ri))
                     header_done = True
-                if out.add("| %d | %s |" % (ri, " | ".join(md_cell(v) for v in vals)), "x%d:%d" % (si, ri)):
+                if out.add("| %d | %s |" % (ri, " | ".join(md_cell(v) for v in vals)), "x%d:%d" % (si, ri), row=True):
                     rows_in_chunk += 1
         if fh:
             fh.close()
@@ -637,7 +644,7 @@ def do_xls():
                     out.add("| row | " + " | ".join(col_letter(c) for c in range(len(vals))) + " |\n|---|" + "---|" * len(vals),
                             "x%d:%d" % (si, ri))
                     header_done = True
-                if out.add("| %d | %s |" % (ri, " | ".join(md_cell(v) for v in vals)), "x%d:%d" % (si, ri)):
+                if out.add("| %d | %s |" % (ri, " | ".join(md_cell(v) for v in vals)), "x%d:%d" % (si, ri), row=True):
                     rows_in_chunk += 1
         if sh.nrows > ROW_CAP:
             WARN.add("rows_truncated")
@@ -1434,6 +1441,13 @@ def main():
         sys.exit(0)
     if KIND == "selftest":
         selftest()
+    # the isolation the host must have given THIS process before it opens a document (the parent sets it; unknown/absent = the strictest)
+    rank = {"audit-hook-only": 0, "seccomp": 1, "kernel": 2}
+    have = "kernel" if SANDBOX.get("seccomp") and SANDBOX.get("landlock") else "seccomp" if SANDBOX.get("seccomp") else "audit-hook-only"
+    need = SPEC.get("require_sandbox")
+    if rank.get(have, 0) < rank.get(need if need in rank else "kernel", 2):
+        print(json.dumps({"reject": "sandbox_required", "sandbox": SANDBOX}))
+        sys.exit(0)
     for w in SPEC.get("pre_warnings", []):
         WARN.add(w)
     fn = {"xlsx": do_xlsx, "xls": do_xls, "docx": do_docx, "pptx": do_pptx, "pdf": do_pdf}[KIND]

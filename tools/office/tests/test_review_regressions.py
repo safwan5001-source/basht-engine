@@ -114,8 +114,14 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual((rep["level"]["seccomp"], rep["level"]["landlock"], rep["level"]["level"]),
                          (False, 0, "audit-hook-only"))
         self.assertEqual(rep["sandbox"]["dlopen_null"], "blocked", "the audit-hook layer holds on its own")
-        r = self.run_x(self.write("plain.docx", docx_bytes(doc(para("x")))), "docx",
-                       env={"BASHT_OFFICE_NO_KERNEL_SANDBOX": "1"})
+        # Codex P1 (PR #3): the REQUIRED level (default "kernel") is enforced inside the worker: an unconfined host parses nothing ...
+        d = self.write("plain.docx", docx_bytes(doc(para("x"))))
+        r = self.run_x(d, "docx", env={"BASHT_OFFICE_NO_KERNEL_SANDBOX": "1"})
+        self.assertEqual((r["ok"], r["error"], r["reason"]), (False, "engine_unavailable", "sandbox_required"))
+        r = self.run_x(d, "docx", env={"BASHT_OFFICE_NO_KERNEL_SANDBOX": "1", "OFFICE_REQUIRE_SANDBOX": "nonsense"})
+        self.assertEqual(r["reason"], "sandbox_required", "an unknown requirement means the strictest")
+        # ... unless the downgrade is explicit
+        r = self.run_x(d, "docx", env={"BASHT_OFFICE_NO_KERNEL_SANDBOX": "1", "OFFICE_REQUIRE_SANDBOX": "audit-hook-only"})
         self.assertEqual(r["sandbox"]["level"], "audit-hook-only")
 
     def test_poc_in_a_real_worker_after_the_window(self):
@@ -223,6 +229,34 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(got, text, "chunks join to exactly the original: the cursor points where the text stops")
         self.assertEqual(r["meta"]["chars"], 88_902)
         self.assertEqual(n, 2)
+
+    def test_xlsx_oversized_row_advances_the_cursor(self):
+        """Codex P2 (PR #3): a row bigger than a whole chunk (two 32,767-char cells) used to return the same cursor forever, because the
+        sheet heading and table header already sat in the chunk. It must be cut (said so) and the cursor must move past it."""
+        import openpyxl
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["a", "b"])
+        ws.append(["x" * 32_767, "y" * 32_767])        # one row > a chunk
+        ws.append(["after", "the big row"])
+        p = os.path.join(self.tmp, "big-row.xlsx")
+        wb.save(p)
+        cursor, seen, bodies, warned = "", [], "", False
+        for _ in range(6):
+            r = self.run_x(p, "xlsx", *(["--cursor", cursor] if cursor else []))
+            md, body = self.body(r)
+            bodies += body
+            warned = warned or "text_truncated" in r["meta"]["warnings"]
+            nxt = r["meta"].get("nextCursor") or ""
+            seen.append(nxt)
+            if not nxt:
+                break
+            self.assertNotEqual(nxt, cursor, "the cursor advanced")
+            cursor = nxt
+        self.assertEqual(seen[-1], "", "the paging ends")
+        self.assertIn("after", bodies, "the rows after the big one are reachable")
+        self.assertTrue(warned, "text_truncated is reported")
+        self.assertIn("this unit was cut here", bodies, "the cut is said in the text, never silent")
 
     def test_emoji_docx_blocks_fit(self):
         body = "".join(para(("\U0001F600" * 300) + " %d" % i) for i in range(200))

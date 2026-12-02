@@ -996,6 +996,8 @@ export function taintGated(toolName, params, ctx) {
     if (reads) { const a = ownAction(params); return !(typeof a === "string" && reads.has(a)); }
     if (Object.prototype.hasOwnProperty.call(TAINT_FREE_NO_URL, n)) return !noUrlArgs(params, TAINT_FREE_NO_URL[n]);
     if (n === "memory_search" || n === "memory_get") return false; // built-in names when no owning plugin is reported
+    // session_status is a read, except with a `model` argument (it overrides the session's model: a configuration write — Codex P2, PR #3)
+    if (n === "session_status") return !(isPlain(params) && ownDataKeys(params) && (params.model === undefined || params.model === null || params.model === ""));
     return !TAINT_FREE.has(n);
   } catch { return true; }
 }

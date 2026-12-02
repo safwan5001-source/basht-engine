@@ -102,7 +102,7 @@ CODE = {
     "zip_ratio": "unsafe", "zip_path": "unsafe", "zip_duplicate": "unsafe", "zip_compression": "unsafe",
     "xml_dtd": "unsafe", "xml_encoding": "unsafe", "xml_entity": "unsafe", "polyglot": "unsafe", "timeout": "unsafe", "cpu_limit": "unsafe", "memory_limit": "unsafe",
     "file_size_limit": "unsafe", "crash": "unsafe", "child_failed": "unsafe",
-    "busy": "busy", "bad_cursor": "bad_cursor", "engine_unavailable": "engine_unavailable",
+    "busy": "busy", "bad_cursor": "bad_cursor", "engine_unavailable": "engine_unavailable", "sandbox_required": "engine_unavailable",
 }
 QUARANTINE_CODES = {"macro_rejected", "encrypted", "corrupt", "unsafe", "unsupported_type", "too_large", "empty"}
 
@@ -746,6 +746,17 @@ def adopt(wout, stage):
                 os.lchown(dst, me, me)
 
 
+SANDBOX_RANK = {"audit-hook-only": 0, "seccomp": 1, "kernel": 2}
+
+
+def required_sandbox():
+    """Owner decision (2026-12-02): a document is parsed ONLY under real isolation. The level the WORKER must have installed before it
+    opens a document (OFFICE_REQUIRE_SANDBOX, default "kernel"; an unknown value means "kernel"). Enforced inside the worker, so the upload
+    path AND the re-read path (basht-extract) fail closed alike (Codex P1, PR #3)."""
+    v = str(os.environ.get("OFFICE_REQUIRE_SANDBOX", "kernel")).strip()
+    return v if v in SANDBOX_RANK else "kernel"
+
+
 SANDBOX_KEYS = ("auditHook", "dlopenClosed", "noNewPrivs", "seccomp", "landlock", "uid")
 
 
@@ -873,7 +884,7 @@ def extract(a):
                 "nonce": nonce, "pre_warnings": pre["warnings"], "pre_notes": pre["notes"],
                 "has_formulas": pre.get("formulas", True), "ocr_enabled": ocr_on, "ocr": None, "render": render,
                 "deadline_s": max(5.0, deadline - now() - 2.0), "sheet": getattr(a, "sheet", "") or "",
-                "last_page": last_page}
+                "last_page": last_page, "require_sandbox": required_sandbox()}
         r = run_worker(python, spec, tmp, deadline)
         if r.get("need_ocr"):
             done, failed = {}, []
