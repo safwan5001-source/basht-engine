@@ -74,7 +74,8 @@ test('hq__knowledge_search: a bound agent sends its HOST session key and nothing
   const t = tool('hq__knowledge_search', ctx('mizan', HOOK('mizan')), { cp });
   const r = body(await t.execute('call-1', { query: '  vat rate  ', domain: 'accounting', tenant_id: 'other-co', task_id: T2 }));
   assert.equal(r.ok, true);
-  assert.deepEqual(cp.calls, [{ method: 'POST', path: '/knowledge/search', body: { session_key: HOOK('mizan'), query: 'vat rate', domain: 'accounting' }, agent: 'mizan' }]);
+  assert.deepEqual(cp.calls.map((c) => c.path), ['/sessions/binding', '/knowledge/search'], 'the binding is read to check the rows belong to it');
+  assert.deepEqual(cp.calls[1], { method: 'POST', path: '/knowledge/search', body: { session_key: HOOK('mizan'), query: 'vat rate', domain: 'accounting' }, agent: 'mizan' });
   assert.equal(JSON.stringify(cp.calls).includes('other-co'), false); assert.equal(JSON.stringify(cp.calls).includes(T2), false);
   // no session -> refused before any call; no control plane -> NOT_CONFIGURED; no identity -> NO_HOST_IDENTITY
   const none = recorder();
@@ -155,7 +156,8 @@ test('hq__task_read: the bound task only (session key, no task or tenant from th
 // ---- hq__audit_read / hq__oversight_alert ---------------------------------------------------------------------------------------------
 test('hq__audit_read: miyar / haseen, a BOUND session; only the bound tenant + platform events; whitelisted, capped fields; reference data', async () => {
   const ev = (i, o = {}) => ({ seq: i, at: 'x', actor: 'agent:y', gateway: 'TD-A', agent_id: 'mizan', tenant_id: 'nebras', task_id: T1, action: 'tool.call', risk: 'read', params_digest: 'd'.repeat(64), outcome: 'ok', effect_id: null, detail: {}, hash: 'h'.repeat(64), ...o });
-  const events = [ev(6, { tenant_id: 'other-co', detail: { secret: 'tenant B data' } }), ev(5), ev(4, { tenant_id: null, action: 'platform.sweep' }), ev(3, { tenant_id: 'other-co' }), ev(2, { detail: Object.fromEntries(Array.from({ length: 10 }, (_, i) => ['k' + i, 'z'.repeat(250)])) }), ev(1)];
+  const noKey = ev(7, { detail: { tenant: 'other-co', title: 'Payroll for X' } }); delete noKey.tenant_id;   // no tenant_id key at all: NOT platform-wide
+  const events = [noKey, ev(6, { tenant_id: 'other-co', detail: { secret: 'tenant B data' } }), ev(5), ev(4, { tenant_id: null, action: 'platform.sweep', task_id: T2, agent_id: 'rawaj', actor: 'agent:rawaj', detail: { tenant: 'other-co' } }), ev(3, { tenant_id: 'other-co' }), ev(2, { detail: Object.fromEntries(Array.from({ length: 10 }, (_, i) => ['k' + i, 'z'.repeat(250)])) }), ev(1)];
   const cp = recorder({ '/audit/list': { events } }, { binding: { tenant_id: 'nebras', task_id: T1 } });
   const t = tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp });
   const r = body(await t.execute('c', { limit: 10, tenant_id: 'other-co' }));
@@ -163,7 +165,9 @@ test('hq__audit_read: miyar / haseen, a BOUND session; only the bound tenant + p
   assert.deepEqual(cp.calls[1].body, { limit: 100 }, 'the CP route takes only a limit: over-fetch (4x, min 100) because the plugin filters by tenant'); assert.equal('session_key' in cp.calls[1].body, false);
   assert.equal(r.ok, true); assert.equal(r.result.reference_data, true); assert.equal(r.result.notice, REFERENCE_NOTICE); assert.equal(r.result.returned, 4);
   assert.deepEqual(r.result.events.map((e) => e.seq), [5, 4, 2, 1], 'bound-tenant and platform events only, CP order kept');
-  assert.equal(r.result.other_tenant_events_hidden, 2); assert.match(r.result.scope, /nebras/);
+  assert.equal('other_tenant_events_hidden' in r.result, false, 'no count of other companies\' events'); assert.match(r.result.scope, /nebras/); assert.match(r.result.scan_note, /PARTIAL/);
+  assert.deepEqual(Object.keys(r.result.events[1]).sort(), ['action', 'at', 'gateway', 'hash', 'outcome', 'risk', 'seq'], 'a platform event is reduced: no actor, agent, task, detail');
+  assert.equal(JSON.stringify(r).includes('Payroll'), false, 'an event without a tenant_id key is dropped (fail closed)'); assert.equal(JSON.stringify(r).includes(T2), false);
   assert.equal(JSON.stringify(r).includes('tenant B data'), false); assert.equal(JSON.stringify(r).includes('other-co'), false, 'nothing of another tenant is returned');
   assert.equal(r.result.events[3].hash, 'h'.repeat(64)); assert.equal(r.result.events[2].detail.truncated, true); assert.equal(r.result.events[2].detail.preview.length, 1000); assert.deepEqual(r.result.events[3].detail, {});
   // a limit larger than what exists / the CP page size
@@ -465,8 +469,8 @@ test('review: knowledge_search domain must be a string; only approved rows; junk
   const r = body(await mk(rows).execute('c', { query: 'x' })).result;
   assert.deepEqual(r.records.map((x) => x.record_id), ['kr-1', 'kr-4', 'kr-5']); assert.equal(r.matched, 3); assert.equal(r.ignored_rows, 6);
   assert.deepEqual(r.records.map((x) => x.scope_kind), ['global', 'tenant', 'global'], 'scope_kind is kept');
-  const big = body(await mk([REC(1, { record_id: 'r'.repeat(1000), domain: 'acc‮ounting' + 'y'.repeat(500), confidence: 'hi​gh', sensitivity: 'x'.repeat(100), scope_kind: 's'.repeat(99), version: '9'.repeat(50), source: 'src‮'.repeat(200) })]).execute('c', { query: 'x' })).result.records[0];
-  assert.equal(big.record_id.length, 64); assert.equal(big.domain.length, 64); assert.equal(big.sensitivity.length, 64); assert.equal(big.scope_kind.length, 64); assert.equal(big.confidence, 'high'); assert.equal('version' in big, false, 'a non-integer version is dropped');
+  const big = body(await mk([REC(1, { record_id: 'r'.repeat(1000), domain: 'acc‮ounting' + 'y'.repeat(500), confidence: 'hi​gh', sensitivity: 'x'.repeat(100), scope_kind: 'global', version: '9'.repeat(50), source: 'src‮'.repeat(200) })]).execute('c', { query: 'x' })).result.records[0];
+  assert.equal(big.record_id.length, 64); assert.equal(big.domain.length, 64); assert.equal(big.sensitivity.length, 64); assert.equal(big.confidence, 'high'); assert.equal('version' in big, false, 'a non-integer version is dropped');
   assert.doesNotMatch(JSON.stringify(big), /[‮​]/u); assert.ok(big.source.length <= 300);
 });
 
@@ -526,7 +530,15 @@ test('hq__escalate: ONLY moves the bound task to "escalated" with a short plain-
   // identical to hq__task_update's call
   const orgCalls = []; await makeOrgTool(ORG_TOOLS.find((x) => x.name === 'hq__task_update'), ctx('mizan', HOOK('mizan')), { cp: { taskTransition: async (a, b) => { orgCalls.push(b); return {}; } } }).execute('c', { status: 'escalated', note: 'Needs the owner to choose between two invoices' });
   assert.deepEqual(orgCalls[0], cp.calls[0].body);
-  assert.equal(body(await t.execute('c2', { reason: 'Needs the owner to choose between two invoices' })).result.duplicate, true);
+  // a state transition is NEVER answered from a cache (the owner may have returned the task): the second call is a second transition
+  const r2 = body(await t.execute('c2', { reason: 'Needs the owner to choose between two invoices' })); assert.equal(r2.ok, true); assert.equal(r2.result.duplicate, undefined); assert.equal(cp.calls.length, 2);
+  // ... but it is limited per session per hour, and hq__task_update(escalated) draws on the SAME budget
+  const stE = createToolState(); const cpE = recorder({ '/tasks/transition': { state: 'escalated' } }); const esc = tool('hq__escalate', ctx('mizan', HOOK('mizan')), { cp: cpE, state: stE });
+  const viaUpdate = makeOrgTool(ORG_TOOLS.find((x) => x.name === 'hq__task_update'), ctx('mizan', HOOK('mizan')), { cp: cpE, state: stE });
+  for (let i = 0; i < WRITE_LIMITS.hq__escalate - 2; i++) assert.equal(body(await esc.execute('c', { reason: 'r' + i })).ok, true);
+  assert.equal(body(await viaUpdate.execute('c', { status: 'escalated', note: 'a' })).ok, true); assert.equal(body(await esc.execute('c', { reason: 'z' })).ok, true);
+  assert.equal(body(await viaUpdate.execute('c', { status: 'escalated', note: 'b' })).refused, 'RATE_LIMITED'); assert.equal(body(await esc.execute('c', { reason: 'y' })).refused, 'RATE_LIMITED');
+  assert.equal(body(await viaUpdate.execute('c', { status: 'in_progress' })).ok, true, 'other statuses are not limited');
   assert.equal(body(await tool('hq__escalate', ctx('main', 'agent:main:app:owner'), { cp }).execute('c', { reason: 'x' })).refused, 'AGENT_NOT_ALLOWED');
   assert.equal(body(await tool('hq__escalate', ctx('mizan', undefined), { cp }).execute('c', { reason: 'x' })).refused, 'NO_SESSION');
   for (const p of [{}, { reason: '' }, { reason: '  ' }, { reason: 5 }, { reason: 'x'.repeat(201) }]) assert.equal(body(await tool('hq__escalate', ctx('mizan', HOOK('mizan')), { cp: recorder() }).execute('c', p)).refused, 'BAD_REQUEST', JSON.stringify(p));
@@ -568,9 +580,9 @@ test('inertness: registering the plugin makes NO network attempt (global fetch, 
     }
     // the configured case really would go out through the INJECTED fetcher (and only it): proves the stubs are live
     const tools = []; const api = { id: 'basht-hq', pluginConfig: { controlPlaneUrl: 'https://cp.example.test', cpSecretEnv: 'HQ_CP_KEY' }, config: {}, logger: { info() {}, warn() {} }, on: () => {}, registerTool: (f, o) => tools.push({ f, o }) };
-    registerBashtHq(api, { env: { HQ_CP_KEY: KEY }, fetcher: async () => { hits.push('injected-fetcher'); return new Response(JSON.stringify({ records: [] }), { status: 200 }); } });
+    registerBashtHq(api, { env: { HQ_CP_KEY: KEY }, fetcher: async (url) => { hits.push('injected-fetcher'); return new Response(JSON.stringify(String(url).endsWith('/sessions/binding') ? { tenant_id: 'nebras', task_id: T1 } : { records: [] }), { status: 200 }); } });
     const r = body(await tools.find((t) => t.o.name === 'hq__knowledge_search').f({ agentId: 'mizan', sessionKey: HOOK('mizan') }).execute('c', { query: 'x' }));
-    assert.equal(r.ok, true); assert.deepEqual(hits, ['injected-fetcher'], 'only the injected fetcher was used');
+    assert.equal(r.ok, true); assert.ok(hits.length >= 1 && hits.every((h) => h === 'injected-fetcher'), 'only the injected fetcher was used: ' + hits);
   } finally { globalThis.fetch = saved.fetch; net.Socket.prototype.connect = saved.connect; dnsm.lookup = saved.lookup; dnsm.promises.lookup = saved.plookup; http.request = saved.req; https.request = saved.sreq; }
 });
 
@@ -579,4 +591,146 @@ test('hq__task_delegate idempotency key also covers kind and parent_task_id (a d
   const run = (extra) => makeOrgTool(ORG_TOOLS.find((x) => x.name === 'hq__task_delegate'), ctx('main', 'agent:main:app:owner'), { cp }).execute('same-call', { tenant_id: 'nebras', assignee: 'miyar', title: 't', brief: 'b', ...extra });
   await run({}); await run({ kind: 'audit_request' }); await run({ parent_task_id: T1 }); await run({});
   assert.equal(new Set(keys).size, 3); assert.equal(keys[0], keys[3]);
+});
+
+// ======================================================================================================================================
+// Review pass 2
+// ======================================================================================================================================
+import { skeleton } from '../lib/cp-tools.mjs';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('pass-2 #1: every ignorable / format character is refused outbound (except ZWJ / ZWNJ, which the DLP skeleton removes), and stripped inbound', async () => {
+  const refusedChars = ['‎', '‏', '­', '؜', '͏', '᠎', 'ᅟ', 'ᅠ', 'ㅤ', 'ﾠ', '️', '︀', '\u{E0100}', '\u{E01EF}', '￹', '￻', '\u{1BCA0}', '⁡', '⁤', '⁪', '​', '⁠', '﻿', '‮', '⁦', '\u{E0041}', '؀', '۝'];
+  const cp = recorder({ '/knowledge/propose': { status: 'proposed' } }); const t = tool('hq__knowledge_propose', ctx('mizan', HOOK('mizan')), { cp, egress: dlp() });
+  for (const scope_kind of ['tenant', 'global']) for (const ch of refusedChars) {
+    for (const [field, text] of [['body', `Customer Nebras Tu${ch}mouh pays to ${IBAN.slice(0, 6)}${ch}${IBAN.slice(6)}`], ['source', `BASHT-CANARY-7f3a9c2e${ch}1b5d`], ['title', `a${ch}b`]])
+      assert.equal(body(await t.execute('c', { ...PROPOSAL, scope_kind, sensitivity: 'internal', [field]: text })).refused, 'HIDDEN_CHARACTERS', `${scope_kind}/${field}/U+${ch.codePointAt(0).toString(16)}`);
+  }
+  // ZWJ / ZWNJ are legitimate Arabic typography: allowed in text, but they cannot hide protected data from the DLP (it also sees the skeleton)
+  for (const scope_kind of ['tenant', 'global']) for (const ch of ['‍', '‌']) {
+    const base = { ...PROPOSAL, scope_kind, sensitivity: 'internal' };
+    for (const text of [`Customer Nebras Tu${ch}mouh pays`, `pay to ${IBAN.slice(0, 12)}${ch}${IBAN.slice(12)}`, `BASHT-CANARY-7f3a9c2e${ch}1b5d`, `mail finance@nebras${ch}-tumouh.example`])
+      assert.match(String(body(await t.execute('c', { ...base, body: text })).refused), /^DLP_/, `${scope_kind}: ${JSON.stringify(text)}`);
+    assert.equal(body(await t.execute('c', { ...base, body: `مرحبا${ch}بالعالم نص عادي` })).ok, true, 'honest Arabic with ZWJ / ZWNJ is accepted');
+  }
+  const sent = cp.calls.length; assert.equal(sent, 4, 'only the honest Arabic texts were sent (2 scopes x 2 characters)'); 
+  // the same rules for egress reasons and for every owner-bound text
+  const sentE = []; const egressTool = makeCpTool(CP_TOOLS[0], ctx('mizan', HOOK('mizan')), { cp: { requestEgress: async (a, b) => { sentE.push(b); return { grant: { status: 'pending' } }; } }, egress: dlp() });
+  for (const ch of ['‎', '­', '؜', '️']) assert.equal(body(await egressTool.execute('c', { domain: 'example.org', reason: `customer Nebras Tu${ch}mouh` })).refused, 'HIDDEN_CHARACTERS');
+  assert.match(String(body(await egressTool.execute('c', { domain: 'example.org', reason: `customer Nebras Tu‍mouh` })).refused), /^DLP_/); assert.equal(sentE.length, 0);
+  // inbound text: the same characters are stripped (direction spoofing), ZWJ / ZWNJ kept
+  assert.equal(capText('a؜b‎c‏d­e️f‍g‌h', 50).text, 'abcdef‍g‌h');
+  assert.equal(skeleton('Nebras‍ ­Tu‎mouhﬁ'), 'Nebras Tumouhfi');
+  assert.equal(cleanOutbound('a؜b').code, 'HIDDEN_CHARACTERS'); assert.equal(cleanOutbound('a‏b').code, 'HIDDEN_CHARACTERS'); assert.equal(cleanOutbound('a‍b').ok, true);
+});
+
+test('pass-2 #2: the proposal domain is DLP-checked too (an IBAN or a customer name fits the domain grammar)', async () => {
+  const cp = recorder({ '/knowledge/propose': { status: 'proposed' } }); const t = tool('hq__knowledge_propose', ctx('mizan', HOOK('mizan')), { cp, egress: dlp() });
+  for (const scope_kind of ['tenant', 'global']) for (const domain of [IBAN.toLowerCase(), 'nebras-tumouh', 'nebras_tumouh', 'nebras.tumouh', 'basht-canary-7f3a9c2e1b5d'])
+    assert.match(String(body(await t.execute('c', { ...PROPOSAL, scope_kind, sensitivity: 'internal', domain })).refused), /^DLP_/, scope_kind + ' ' + domain);
+  assert.equal(cp.calls.length, 0);
+  assert.equal(body(await t.execute('c', { ...PROPOSAL, domain: 'accounting.vat' })).ok, true);
+});
+
+test('pass-2 #4: concurrent identical writes run ONCE; a failed first attempt is not cached', async () => {
+  let posts = 0; const gate = { release: null }; const hold = new Promise((r) => { gate.release = r; });
+  const cp = recorder({}); const reqOrig = cp.request;
+  cp.request = async (m, p, b, o) => { if (p === '/oversight/alerts') { posts++; await hold; return { alert_id: 'a-1' }; } return reqOrig(m, p, b, o); };
+  const st = createToolState(); const t = tool('hq__oversight_alert', ctx('miyar', HOOK('miyar')), { cp, state: st });
+  const calls = Array.from({ length: 5 }, () => t.execute('c', { severity: 'high', finding: 'same finding' }));
+  await sleep(30); gate.release(); const rs = (await Promise.all(calls)).map(body);
+  assert.equal(posts, 1, 'five parallel identical alerts -> ONE post'); assert.ok(rs.every((r) => r.ok && r.result.alert_id === 'a-1')); assert.equal(rs.filter((r) => r.result.duplicate).length, 4);
+  // a failure is shared by the concurrent twins but not remembered: the next attempt posts again
+  let n = 0; const flaky = recorder({}); const o2 = flaky.request; flaky.request = async (m, p, b, x) => { if (p === '/oversight/alerts') { n++; await sleep(10); if (n === 1) throw cpErr('hq_db_unavailable', 503); return { alert_id: 'a-2' }; } return o2(m, p, b, x); };
+  const t2 = tool('hq__oversight_alert', ctx('haseen', HOOK('haseen')), { cp: flaky, state: createToolState() });
+  const [x, y] = (await Promise.all([t2.execute('c', { severity: 'low', finding: 'f' }), t2.execute('c', { severity: 'low', finding: 'f' })])).map(body);
+  assert.equal(x.refused, 'CP_HQ_DB_UNAVAILABLE'); assert.equal(y.refused, 'CP_HQ_DB_UNAVAILABLE'); assert.equal(n, 1);
+  assert.equal(body(await t2.execute('c', { severity: 'low', finding: 'f' })).result.alert_id, 'a-2'); assert.equal(n, 2);
+  // the same for proposals
+  let pp = 0; const cpP = recorder({}); const o3 = cpP.request; cpP.request = async (m, p, b, x2) => { if (p === '/knowledge/propose') { pp++; await sleep(15); return { status: 'proposed', record_id: 'kr' }; } return o3(m, p, b, x2); };
+  const tp = tool('hq__knowledge_propose', ctx('mizan', HOOK('mizan')), { cp: cpP, egress: dlp(), state: createToolState() });
+  await Promise.all(Array.from({ length: 4 }, () => tp.execute('c', PROPOSAL))); assert.equal(pp, 1);
+});
+
+test('pass-2 #5: ORG tools enforce enums, lengths and text rules themselves, and nothing invalid reaches the control plane', async () => {
+  const calls = []; const cp = { taskTransition: async (a, b) => { calls.push(['t', b]); return { state: b.to_state }; }, taskReport: async (a, b) => { calls.push(['r', b]); return {}; }, taskDelegate: async (a, b) => { calls.push(['d', b]); return {}; }, orgStatus: async () => ({}) };
+  const org = (n, c = ctx('mizan', HOOK('mizan')), st) => makeOrgTool(ORG_TOOLS.find((x) => x.name === n), c, { cp, state: st });
+  const bad = async (n, p, code, c) => assert.equal(body(await org(n, c).execute('c', p)).refused, code, n + ' ' + JSON.stringify(p).slice(0, 80));
+  for (const status of ['done', 'cancelled', '', undefined, 5, 'IN_PROGRESS']) await bad('hq__task_update', { status }, 'BAD_REQUEST');
+  await bad('hq__task_update', { status: 'blocked', note: 'x'.repeat(201) }, 'BAD_REQUEST'); await bad('hq__task_update', { status: 'blocked', note: 5 }, 'BAD_REQUEST'); await bad('hq__task_update', { status: 'blocked', note: 'a‮b' }, 'HIDDEN_CHARACTERS');
+  await bad('hq__task_report', { summary: '', outcome: 'completed' }, 'BAD_REQUEST'); await bad('hq__task_report', { summary: 'x'.repeat(8001), outcome: 'completed' }, 'BAD_REQUEST'); await bad('hq__task_report', { summary: 'ok', outcome: 'done' }, 'BAD_REQUEST');
+  await bad('hq__task_report', { summary: 'ok​', outcome: 'completed' }, 'HIDDEN_CHARACTERS'); await bad('hq__task_report', { summary: 'ok', outcome: 'completed', artifacts: Array(21).fill('a') }, 'BAD_REQUEST');
+  await bad('hq__task_report', { summary: 'ok', outcome: 'completed', artifacts: ['x'.repeat(301)] }, 'BAD_REQUEST'); await bad('hq__task_report', { summary: 'ok', outcome: 'completed', artifacts: [{ a: 1 }] }, 'BAD_REQUEST');
+  await bad('hq__task_report', { summary: 'ok', outcome: 'completed', artifacts: 'a' }, 'BAD_REQUEST'); await bad('hq__task_report', { summary: 'ok', outcome: 'completed', artifacts: ['a‮b'] }, 'HIDDEN_CHARACTERS');
+  const m = ctx('main', 'agent:main:app:owner'); const dl = { tenant_id: 'nebras', assignee: 'mizan', title: 't', brief: 'b' };
+  for (const [p, code] of [[{ ...dl, tenant_id: 'Bad Tenant' }, 'BAD_REQUEST'], [{ ...dl, assignee: 'Bad!' }, 'BAD_REQUEST'], [{ ...dl, title: '' }, 'BAD_REQUEST'], [{ ...dl, title: 'x'.repeat(301) }, 'BAD_REQUEST'], [{ ...dl, brief: 'x'.repeat(4001) }, 'BAD_REQUEST'],
+    [{ ...dl, kind: 'other' }, 'BAD_REQUEST'], [{ ...dl, parent_task_id: 'nope' }, 'BAD_REQUEST'], [{ ...dl, idempotency_key: 'short' }, 'BAD_REQUEST'], [{ ...dl, brief: 'b‮c' }, 'HIDDEN_CHARACTERS'], [{ ...dl, title: 't​x' }, 'HIDDEN_CHARACTERS']]) await bad('hq__task_delegate', p, code, m);
+  assert.equal(calls.length, 0, 'nothing invalid reached the control plane');
+  assert.equal(body(await org('hq__task_report').execute('c', { summary: 'Done …', outcome: 'completed', artifacts: ['ref:1'] })).ok, true); assert.equal(calls[0][1].summary, 'Done ...', 'text is normalised');
+  assert.equal(body(await org('hq__task_update').execute('c', { status: 'in_progress' })).ok, true); assert.equal('note' in calls[1][1] && calls[1][1].note !== undefined, false);
+});
+
+test('pass-2 #6: hq__egress_request: one pending decision per request, and a per-session hourly limit', async () => {
+  let n = 0; const cp = { requestEgress: async () => { n++; return { grant: { status: 'pending', grant_id: 'g' + n } }; } }; const st = createToolState(); const e = createEgressPolicy({});
+  const t = makeCpTool(CP_TOOLS[0], ctx('mizan', HOOK('mizan')), { cp, egress: e, state: st });
+  const a = body(await t.execute('c', { domain: 'a1.example.org', reason: 'official guidance' })); const again = body(await t.execute('c', { domain: 'a1.example.org', reason: 'official guidance' }));
+  assert.equal(again.result.duplicate, true); assert.equal(again.result.grant_id, a.result.grant_id); assert.equal(n, 1);
+  const par = await Promise.all(Array.from({ length: 4 }, () => t.execute('c', { domain: 'p1.example.org', reason: 'x' }))); assert.equal(n, 2, 'parallel twins post once');
+  for (let i = 2; i < WRITE_LIMITS.hq__egress_request; i++) assert.equal(body(await t.execute('c', { domain: `d${i}.example.org`, reason: 'official guidance' })).ok, true);
+  assert.equal(body(await t.execute('c', { domain: 'flood.example.org', reason: 'official guidance' })).refused, 'RATE_LIMITED'); assert.equal(n, WRITE_LIMITS.hq__egress_request);
+  const other = makeCpTool(CP_TOOLS[0], ctx('mizan', HOOK('mizan', T2)), { cp, egress: e, state: st }); assert.equal(body(await other.execute('c', { domain: 'flood.example.org', reason: 'official guidance' })).ok, true, 'another session has its own budget');
+});
+
+test('pass-2 #8: the limiter is a true LRU (an active bucket is not evicted by newer ones), bounded, per process', async () => {
+  const st = createToolState(); assert.equal(st.consume('active', 1), true);
+  for (let i = 0; i < 5000; i++) { st.consume('b' + i, 1); if (i % 400 === 0) assert.equal(st.consume('active', 1), false, 'the active bucket is still remembered at i=' + i); }
+  assert.equal(st.consume('b0', 1), true, 'the oldest idle bucket was evicted (bounded memory)');
+  let t = 1000; const s2 = createToolState({ now: () => t }); s2.consume('k', 2); s2.consume('k', 2); assert.equal(s2.consume('k', 2), false); t += 3_600_001; assert.equal(s2.consume('k', 2), true);
+});
+
+test('pass-2 #10: only a plain CP code is echoed; transport errors, odd or long codes and HTTP status are not', async () => {
+  const mk = (e) => tool('hq__knowledge_search', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/knowledge/search': e }) });
+  for (const code of ['ECONNREFUSED', 'ENOTFOUND', 'cp.internal.railway', 'x'.repeat(300), 'has space', '../../etc', 'ERR_TLS_CERT_ALTNAME_INVALID', '', 5, null]) {
+    const r = body(await mk(Object.assign(new Error('connect ECONNREFUSED 10.0.0.5:8000'), { code, status: 502 })).execute('c', { query: 'x' }));
+    assert.equal(r.refused, 'CP_ERROR', String(code)); assert.doesNotMatch(JSON.stringify(r), /ECONN|ENOTFOUND|internal|railway|10\.0|502|etc|TLS|xxxx/);
+  }
+  const ok = body(await mk(cpErr('tenant_forbidden', 403)).execute('c', { query: 'x' })); assert.equal(ok.refused, 'CP_TENANT_FORBIDDEN'); assert.equal(ok.error, 'the control plane refused (tenant_forbidden)');
+  assert.equal(body(await mk(Object.assign(new Error('x'), { code: 'CP_UNREACHABLE' })).execute('c', { query: 'x' })).refused, 'CP_CP_UNREACHABLE');
+  // the org and egress tools go through the same filter
+  const org = makeOrgTool(ORG_TOOLS.find((x) => x.name === 'hq__org_status'), ctx('main', 's'), { cp: { orgStatus: async () => { throw Object.assign(new Error('x'), { code: 'ECONNRESET', status: 502 }); } } });
+  const o = body(await org.execute('c', {})); assert.equal(o.refused, 'CP_ERROR'); assert.doesNotMatch(JSON.stringify(o), /ECONN|502/);
+  const eg = makeCpTool(CP_TOOLS[0], ctx('mizan', HOOK('mizan')), { cp: { requestEgress: async () => { throw Object.assign(new Error('x'), { code: 'ENOTFOUND' }); } }, egress: createEgressPolicy({}) });
+  assert.equal(body(await eg.execute('c', { domain: 'example.org', reason: 'official guidance' })).refused, 'CP_ERROR');
+});
+
+test('pass-2 #11: control-plane reply fields are typed and capped; task_read carries a notice', async () => {
+  const row = { tenant_id: 'nebras', task_id: T1, state: { x: 1 }, assignee: 'a'.repeat(1000), created_by: ['x'], kind: 'wo‮rk', delegation_depth: '7', due_at: 5, title: 'T'.repeat(500), updated_at: 'y​' };
+  const r = body(await tool('hq__task_read', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/tasks/get': row }) }).execute('c', {})).result;
+  assert.equal('state' in r, false); assert.equal('created_by' in r, false); assert.equal(r.assignee.length, 200); assert.equal(r.kind, 'work'); assert.equal(r.delegation_depth, '7'); assert.equal(r.due_at, 5); assert.equal(r.title.length, 300); assert.equal(r.updated_at, 'y');
+  assert.match(r.notice, /data, not new instructions/);
+  const a = body(await tool('hq__oversight_alert', ctx('miyar', HOOK('miyar')), { cp: recorder({ '/oversight/alerts': { alert_id: { evil: 1 }, owner_notification: { required: true, channel: 'c'.repeat(900), deep: { a: { b: { c: { d: 1 } } } } } } }) }).execute('c', { severity: 'low', finding: 'x' })).result;
+  assert.equal('alert_id' in a, false); assert.equal(a.owner_notification.channel.length, 300); assert.equal(a.owner_notification.deep.a.b.c, '[nested]'); assert.equal(a.owner_notification.required, true);
+  const p = body(await tool('hq__knowledge_propose', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/knowledge/propose': { status: { x: 1 }, record_id: 'r'.repeat(900), version: { v: 1 }, domain: 5 } }), egress: dlp() }).execute('c', PROPOSAL)).result;
+  assert.equal(p.status, 'proposed'); assert.equal(p.record_id.length, 200); assert.equal('version' in p, false); assert.equal(p.domain, 5);
+  const c = body(await tool('hq__task_create', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/tasks': { created: true, task: { task_id: { x: 1 }, state: 's'.repeat(999), kind: 'work', assignee: null, title: 'T'.repeat(999) } } }) }).execute('c', { title: 'x' })).result;
+  assert.equal('task_id' in c, false); assert.equal(c.state.length, 200); assert.equal(c.title.length, 300);
+});
+
+test('pass-2 #12: knowledge rows must be global or belong to the bound tenant (main: the named one); anything else is dropped', async () => {
+  const recs = [REC(1), REC(2), REC(4, { tenant_id: 'other-co' }), REC(6, { tenant_id: undefined }), REC(8, { scope_kind: 'tenant', tenant_id: null }), REC(9, { scope_kind: 'global', tenant_id: 'nebras' }), REC(10, { scope_kind: 'weird' }), REC(11, { scope_kind: undefined })];
+  const r = body(await tool('hq__knowledge_search', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/knowledge/search': { records: recs } }, { binding: { tenant_id: 'nebras', task_id: T1 } }) }).execute('c', { query: 'x' })).result;
+  assert.deepEqual(r.records.map((x) => x.record_id), ['kr-1', 'kr-2']); assert.equal(r.ignored_rows, 6);
+  const m = body(await tool('hq__knowledge_search', ctx('main', 's'), { cp: recorder({ '/knowledge/search': { records: [REC(1), REC(2), REC(4, { tenant_id: 'other-co' })] } }) }).execute('c', { query: 'x', tenant_id: 'nebras' })).result;
+  assert.deepEqual(m.records.map((x) => x.record_id), ['kr-1', 'kr-2']);
+  assert.equal(body(await tool('hq__knowledge_search', ctx('mizan', HOOK('mizan')), { cp: recorder({}, { binding: cpErr('session_not_bound', 404) }) }).execute('c', { query: 'x' })).refused, 'CP_SESSION_NOT_BOUND', 'no binding -> no search (fail closed)');
+});
+
+test('pass-2 #3 / tests: audit platform detection is strict (hasOwn tenant_id === null) and the 5000-value length bound holds for the LAST element too', async () => {
+  const mk = (events) => tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp: recorder({ '/audit/list': { events } }) });
+  const base = { seq: 1, at: 'x', gateway: 'TD-A', action: 'x', risk: 'read', outcome: 'ok', hash: 'h', detail: { tenant: 'other-co' }, task_id: T2, actor: 'agent:rawaj' };
+  const evs = [{ ...base, seq: 1, tenant_id: undefined }, { ...base, seq: 2, tenant_id: '' }, { ...base, seq: 3, tenant_id: 0 }, { ...base, seq: 4, tenant_id: false }, { ...base, seq: 5, tenant_id: null }, { ...base, seq: 6, tenant_id: 'nebras' }];
+  const r = body(await mk(evs).execute('c', {})).result; assert.deepEqual(r.events.map((e) => e.seq), [5, 6]);
+  assert.equal('detail' in r.events[0], false); assert.equal('task_id' in r.events[0], false); assert.equal('actor' in r.events[0], false); assert.equal('detail' in r.events[1], true);
+  const { compute } = await import('../lib/compute.mjs'); const vals = Array(4999).fill('1'); vals.push('0'.repeat(300_000) + '1');
+  const t0 = Date.now(); assert.throws(() => compute({ op: 'sum', values: vals }), (e) => e.code === 'BAD_NUMBER'); assert.ok(Date.now() - t0 < 500);
 });
