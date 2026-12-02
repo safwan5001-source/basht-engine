@@ -27,8 +27,13 @@ const body = (r) => r.details;
 const ctx = (agentId, sessionKey, extra = {}) => ({ agentId, sessionKey, ...extra });
 const tool = (name, c, cfg) => makeAgentTool(def(name), c, cfg);
 
-/** A control plane stand-in that records every request(): { method, path, body, agent } and answers from `replies[path]`. */
+/** The grant vocabulary (POST /grants/vocabulary/list): as shipped (round 3, D: nothing enabled) and with every operation enabled. */
+const VOCAB = (enabled) => ({ operations: ['broker__daftra_propose*', 'broker__github_branch_create', 'broker__github_commit_files', 'broker__github_pr_open', 'broker__media_*'].map((pattern) => ({ pattern, description: 'd', default_caps: { max_uses: 10 }, caps_enforced: enabled, enabled })) });
+const VOCAB_ON = VOCAB(true); const VOCAB_SHIPPED = VOCAB(false);
+/** A control plane stand-in that records every request(): { method, path, body, agent } and answers from `replies[path]`.
+ *  The grant vocabulary answers with every operation enabled unless a test says otherwise (the shipped state is tested in round 3). */
 function recorder(replies = {}, { binding } = {}) {
+  replies = { '/grants/vocabulary/list': VOCAB_ON, ...replies };
   const calls = [];
   return { calls, gateway: 'TD-B',
     request: async (method, path, b, { agent } = {}) => { calls.push({ method, path, body: b, agent }); const r = replies[path]; if (r instanceof Error) throw r; return typeof r === 'function' ? r(b) : (r ?? {}); },
@@ -268,7 +273,7 @@ test('wire: audit_read and oversight_alert are signed as the TD-B gateway assert
   const al = body(await tool('hq__oversight_alert', ctx('haseen', HOOK('haseen')), { cp: cpB }).execute('c', { severity: 'medium', finding: 'Missing evidence', evidence_refs: ['audit:1'] }));
   assert.equal(al.ok, true, JSON.stringify(al));
   assert.deepEqual(seen.map((s) => [s.path, s.verified.ok, s.verified.gateway, s.verified.agent]), [['/internal/v1/hq/oversight/read-grants/list', true, 'TD-B', 'miyar'], ['/internal/v1/hq/audit/oversight-read', true, 'TD-B', 'miyar'], ['/internal/v1/hq/sessions/binding', true, 'TD-B', 'haseen'], ['/internal/v1/hq/oversight/alerts', true, 'TD-B', 'haseen']]);
-  assert.deepEqual(seen[0].body, { active_only: true }); assert.deepEqual(seen[1].body, { grant_id: G1, limit: 10, include_detail: false }); assert.deepEqual(seen[3].body, { severity: 'medium', finding: 'Missing evidence', evidence_refs: ['audit:1'], tenant_id: 'nebras' });
+  assert.deepEqual(seen[0].body, { session_key: HOOK('miyar'), active_only: true }); assert.deepEqual(seen[1].body, { session_key: HOOK('miyar'), grant_id: G1, limit: 10, include_detail: false }); assert.deepEqual(seen[3].body, { severity: 'medium', finding: 'Missing evidence', evidence_refs: ['audit:1'], tenant_id: 'nebras' });
   // a TD-A plugin instance cannot assert miyar / haseen: refused locally, nothing sent
   let hits = 0; const cpA = createControlPlaneClient({ baseUrl: 'https://cp.example.test', gateway: 'TD-A', secretEnv: 'HQ_KEY_A', env: { HQ_KEY_A: KEY }, fetcher: async () => { hits++; return new Response('{}'); } });
   assert.equal(body(await tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp: cpA }).execute('c', {})).refused, 'GATEWAY_NOT_OVERSIGHT');
@@ -1089,15 +1094,15 @@ test('cp tools / hq__note_put: append-only working notes, byte-exact content; no
 const GRANT = (o = {}) => ({ grant_id: G1, grantee: 'miyar', tenant_ids: ['nebras', 'acme'], event_classes: ['task', 'effect'], allow_detail: false, window_from: 'w0', window_to: 'w1', max_rows: 50, reason: 'Quarterly audit', valid_from: 'v0', expires_at: 'e', status: 'active', active: true, uses: 3, last_used_at: 'l', ...o });
 const OEV = (i, o = {}) => ({ seq: 100 - i, at: 'x', tenant_id: 'nebras', task_id: T1, agent_id: 'mizan', action: 'task.create', class: 'task', outcome: 'ok', risk: 'read', hash: 'h'.repeat(64), ...o });
 const OREAD = (events, o = {}) => ({ grant_id: G1, events, returned: events.length, more: false, next_before_seq: null, row_cap: 50, tenants: ['nebras', 'acme'], classes: ['task', 'effect'], detail: false, window_from: 'w0', window_to: 'w1', expires_at: 'e', audit_seq: 999, reference_data: true, notice: 'n', ...o });
-test('cp tools / hq__audit_read through an owner-issued read grant: no session key, tenant or task is sent; subsets only; foreign rows never pass; reference data', async () => {
+test('cp tools / hq__audit_read through an owner-issued read grant: the session key (audit task) is sent, never a tenant or task; subsets only; foreign rows never pass; reference data', async () => {
   const cp = recorder({ '/oversight/read-grants/list': { grants: [GRANT({ reason: 'Q'.repeat(900) }), GRANT({ grant_id: 'f'.repeat(8) + '-1111-4222-8333-444455556666', active: false })] }, '/audit/oversight-read': OREAD([OEV(1), OEV(2, { tenant_id: 'acme' }), OEV(3, { tenant_id: 'other-co' }), OEV(4, { tenant_id: null }), OEV(5, { tenant_id: undefined }), OEV(6, { detail: { secret: 'x' } })], { more: true, next_before_seq: 90 }) });
   const t = tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp, state: createToolState() });
   const g = body(await t.execute('c', { action: 'grants', tenant_id: 'other-co' })).result;
-  assert.deepEqual(cp.calls[0], { method: 'POST', path: '/oversight/read-grants/list', agent: 'miyar', body: { active_only: true } }); assert.equal(g.reference_data, true); assert.equal(g.grants[0].grant_id, G1); assert.deepEqual(g.grants[0].tenant_ids, ['nebras', 'acme']); assert.equal(g.grants[0].reason.length, 300); assert.equal(g.grants[0].allow_detail, false);
+  assert.deepEqual(cp.calls[0], { method: 'POST', path: '/oversight/read-grants/list', agent: 'miyar', body: { session_key: HOOK('miyar'), active_only: true } }); assert.equal(g.reference_data, true); assert.equal(g.grants[0].grant_id, G1); assert.deepEqual(g.grants[0].tenant_ids, ['nebras', 'acme']); assert.equal(g.grants[0].reason.length, 300); assert.equal(g.grants[0].allow_detail, false);
   cp.calls.length = 0;
   const r = body(await t.execute('c', { tenant_ids: ['acme'], event_classes: ['task'], limit: 20, before_seq: 500, include_detail: true, task_id: T2 }));
   assert.equal(r.ok, true, JSON.stringify(r)); assert.deepEqual(cp.calls.map((c) => c.path), ['/oversight/read-grants/list', '/audit/oversight-read'], 'with several grants of which ONE is active the tool uses it');
-  const post = cp.calls[1]; assert.deepEqual(post.body, { grant_id: G1, tenant_ids: ['acme'], event_classes: ['task'], limit: 20, before_seq: 500, include_detail: true }); for (const k of ['session_key', 'tenant_id', 'task_id']) assert.equal(k in post.body, false, k + ' is never sent');
+  const post = cp.calls[1]; assert.deepEqual(post.body, { session_key: HOOK('miyar'), grant_id: G1, tenant_ids: ['acme'], event_classes: ['task'], limit: 20, before_seq: 500, include_detail: true }); for (const k of ['tenant_id', 'task_id']) assert.equal(k in post.body, false, k + ' is never sent');
   assert.equal(r.result.reference_data, true); assert.equal(r.result.notice, REFERENCE_NOTICE); assert.deepEqual(r.result.events.map((e) => e.seq), [99, 98, 94], 'only events of the tenants the grant covers; platform / foreign / tenant-less rows are dropped');
   assert.equal(JSON.stringify(r).includes('other-co'), false); assert.equal(r.result.more, true); assert.equal(r.result.next_before_seq, 90); assert.equal(r.result.row_cap, 50); assert.deepEqual(r.result.tenants, ['nebras', 'acme']); assert.deepEqual(r.result.events[0].class, 'task'); assert.equal('dropped_rows' in r.result, false);
   assert.deepEqual(r.result.events[2].detail, { secret: 'x' }, 'detail only because it was asked for (and the CP sent it)');
@@ -1105,7 +1110,7 @@ test('cp tools / hq__audit_read through an owner-issued read grant: no session k
   assert.equal(withD.events[0].detail.truncated, true); assert.equal(withD.detail, true);
   const noD = body(await tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp: recorder({ '/oversight/read-grants/list': { grants: [GRANT()] }, '/audit/oversight-read': OREAD([OEV(1, { detail: { x: 1 } })]) }) }).execute('c', {})).result; assert.equal('detail' in noD.events[0], false, 'not asked for -> not shown');
   // explicit grant id, no discovery call
-  const c2 = recorder({ '/audit/oversight-read': OREAD([OEV(1)]) }); await tool('hq__audit_read', ctx('haseen', HOOK('haseen')), { cp: c2 }).execute('c', { grant_id: G1.toUpperCase() }); assert.deepEqual(c2.calls.map((c) => c.path), ['/audit/oversight-read']); assert.deepEqual(c2.calls[0].body, { grant_id: G1, include_detail: false }, 'no limit sent when none was asked: the grant maximum applies');
+  const c2 = recorder({ '/audit/oversight-read': OREAD([OEV(1)]) }); await tool('hq__audit_read', ctx('haseen', HOOK('haseen')), { cp: c2 }).execute('c', { grant_id: G1.toUpperCase() }); assert.deepEqual(c2.calls.map((c) => c.path), ['/audit/oversight-read']); assert.deepEqual(c2.calls[0].body, { session_key: HOOK('haseen'), grant_id: G1, include_detail: false }, 'no limit sent when none was asked: the grant maximum applies');
 });
 
 test('cp tools / hq__audit_read: oversight agents on the oversight gateway only; no grant -> nothing read; validation; size and field caps; CP refusals by code', async () => {
@@ -1188,7 +1193,7 @@ test('cp round 2 #3 / #5: oversight read: limits above the grant are refused, li
   const g = body(await t.execute('c', { action: 'grants' })).result.grants[0];
   assert.equal(g.max_total_rows, 500); assert.equal(g.max_calls, 10); assert.equal(g.rows_used, 120); assert.equal(g.uses, 4); assert.equal(g.calls_left, 6); assert.equal(g.rows_left, 380); assert.equal(g.max_rows, 30);
   assert.equal(body(await t.execute('c', { limit: 31 })).refused, 'LIMIT_ABOVE_GRANT'); assert.equal(cp.calls.filter((c) => c.path === '/audit/oversight-read').length, 0, 'refused before any read');
-  const ok = body(await t.execute('c', { limit: 30 })); assert.equal(ok.ok, true); assert.deepEqual(cp.calls.at(-1).body, { grant_id: G1, limit: 30, include_detail: false });
+  const ok = body(await t.execute('c', { limit: 30 })); assert.equal(ok.ok, true); assert.deepEqual(cp.calls.at(-1).body, { session_key: HOOK('miyar'), grant_id: G1, limit: 30, include_detail: false });
   assert.deepEqual(ok.result.budget, { calls_used: 5, calls_max: 10, rows_used: 121, rows_max: 500 }, 'the budget is shown, whitelisted');
   const noLimit = body(await t.execute('c', {})); assert.equal('limit' in cp.calls.at(-1).body, false, 'omitted limit = the grant maximum, decided by the CP'); assert.equal(noLimit.ok, true);
   // never an empty list: refused locally, the field is OMITTED when not given
@@ -1217,4 +1222,88 @@ test('cp round 2 #4 / #6 / #8: the plugin never calls /oversight/scope or /audit
 test('cp round 2 #6: a grant request approved by the owner: the status reply says caps are recorded but not enforced', async () => {
   const r = body(await tool('hq__grant_request', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/grants/requests': { created: false, request: GRQ({ status: 'approved', grant_id: 'g1', approved_operations: ['broker__daftra_propose_invoice'], approved_ttl_seconds: 1800, decided_by: 'owner' }) } }), state: createToolState() }).execute('c', GR_CALL)).result;
   assert.match(r.note, /not enforced yet/); assert.equal(r.request.grant_id, 'g1'); assert.equal('caps' in r.request, false, 'the contract has no caps field on the request');
+});
+
+// ======================================================================================================================================
+// CP round 3 (owner decisions 2026-12-02: CHANGES FOR THE PLUGIN, ROUND 3)
+// ======================================================================================================================================
+test('cp round 3 (A): oversight reads carry the audit-task session key on BOTH calls; outside a task session nothing is sent; the binding refusals are clear', async () => {
+  const cp = recorder({ '/oversight/read-grants/list': { grants: [GRANT()] }, '/audit/oversight-read': OREAD([OEV(1)], { bound_task_id: T1 }) });
+  const r = body(await tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp, state: openState() }).execute('c', {}));
+  assert.equal(r.ok, true, JSON.stringify(r)); assert.deepEqual(cp.calls.map((c) => [c.path, c.body.session_key]), [['/oversight/read-grants/list', HOOK('miyar')], ['/audit/oversight-read', HOOK('miyar')]]);
+  assert.equal(r.result.bound_task_id, T1, 'the reply names the audit task the read was bound to');
+  const g = recorder({ '/oversight/read-grants/list': { grants: [GRANT()] } }); await tool('hq__audit_read', ctx('haseen', 'hook:hq:abc123'), { cp: g }).execute('c', { action: 'grants' }); assert.deepEqual(g.calls[0].body, { session_key: 'hook:hq:abc123', active_only: true });
+  // no session, a chat session, another agent's hook key: refused locally, no HTTP call
+  const none = recorder({ '/oversight/read-grants/list': { grants: [GRANT()] } });
+  for (const [sk, code] of [[undefined, 'NO_SESSION'], ['', 'NO_SESSION'], ['agent:miyar:app:owner:' + 'a'.repeat(32), 'NO_AUDIT_SESSION'], ['agent:main:app:owner', 'NO_AUDIT_SESSION'], [HOOK('mizan'), 'NO_AUDIT_SESSION'], ['hook:hq:', 'NO_AUDIT_SESSION'], ['hook:hq:a b', 'NO_AUDIT_SESSION']])
+    for (const action of ['read', 'grants']) assert.equal(body(await tool('hq__audit_read', ctx('miyar', sk), { cp: none, state: openState() }).execute('c', { action, grant_id: G1 })).refused, code, String(sk) + ' ' + action);
+  assert.equal(none.calls.length, 0);
+  // the CP decides whether the session's task IS an audit task: its refusals are shown by code with a clear sentence, on the list and on the read
+  for (const [code, status, re] of [['session_binding_required', 403, /task session/], ['oversight_read_needs_audit_task', 403, /audit task/], ['session_not_bound', 404, /not \(or no longer\) bound/]]) {
+    const a = body(await tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp: recorder({ '/oversight/read-grants/list': cpErr(code, status) }), state: openState() }).execute('c', {}));
+    assert.equal(a.refused, 'CP_' + code.toUpperCase()); assert.match(a.error, re); assert.equal('retryable' in a, false);
+    const b = body(await tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp: recorder({ '/audit/oversight-read': cpErr(code, status) }), state: openState() }).execute('c', { grant_id: G1 }));
+    assert.equal(b.refused, 'CP_' + code.toUpperCase()); assert.match(b.error, re);
+  }
+  assert.match(def('hq__audit_read').description, /AUDIT task assigned to you/);
+});
+
+test('cp round 3 (B): artifacts of the task chain: chain_task_id is sent as task_id on get / list only; out of scope looks like not found; notes list is the task chain', async () => {
+  const cp = recorder({ '/artifacts/get': { artifact: AF({ task_id: T2 }), content: 'x' }, '/artifacts/list': { artifacts: [] } }); const t = tool('hq__artifact_put', ctx('mizan', HOOK('mizan')), { cp, state: openState() });
+  assert.equal(body(await t.execute('c', { action: 'get', filename: 'a.md', chain_task_id: T2.toUpperCase(), task_id: T1 })).ok, true);
+  assert.deepEqual(cp.calls[0].body, { session_key: HOOK('mizan'), task_id: T2, filename: 'a.md' }, 'the named chain task, lower-cased; the host-injected task_id is never forwarded');
+  const l = body(await t.execute('c', { action: 'list', chain_task_id: T2 })); assert.deepEqual(cp.calls[1].body, { session_key: HOOK('mizan'), task_id: T2, all_versions: false }); assert.equal(l.ok, true); assert.deepEqual(l.result.artifacts, [], 'out of scope = an empty list');
+  await t.execute('c', { action: 'list' }); assert.equal('task_id' in cp.calls[2].body, false, 'default: the own task');
+  const n = cp.calls.length;
+  for (const p of [{ action: 'get', filename: 'a.md', chain_task_id: 'nope' }, { action: 'list', chain_task_id: 5 }, { filename: 'a.md', media_type: 'text/markdown', content: 'x', chain_task_id: T2 }]) assert.equal(body(await t.execute('c', p)).refused, 'BAD_REQUEST', JSON.stringify(p));
+  assert.equal(cp.calls.length, n, 'refused locally; a write never names a task');
+  assert.equal(body(await tool('hq__artifact_put', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/artifacts/get': cpErr('artifact_not_found', 404) }) }).execute('c', { action: 'get', filename: 'a.md', chain_task_id: T2 })).refused, 'CP_ARTIFACT_NOT_FOUND');
+  assert.ok(def('hq__artifact_put').parameters.properties.chain_task_id); assert.match(def('hq__artifact_put').description, /parent \/ child chain/);
+  assert.match(def('hq__note_put').description, /not sibling tasks, not the whole company/); assert.doesNotMatch(def('hq__note_put').description, /agents of the same company can read/);
+  // the old 409 task_not_bound of the artifact routes is gone: nothing in the plugin handles it
+  assert.doesNotMatch(readFileSync(fileURLToPath(new URL('../lib/cp-tools.mjs', import.meta.url)), 'utf8'), /task_not_bound/);
+});
+
+test('cp round 3 (C): a cross-tenant delegation is reported as PROPOSED, waiting for the owner (never as started); the new refusals are clear', async () => {
+  const dl = { tenant_id: 'acme', assignee: 'mizan', title: 'Reconcile', brief: 'Reconcile the bank file', parent_task_id: T1 };
+  const reply = { created: true, needs_owner_acceptance: true, task: { task_id: T2, tenant_id: 'acme', state: 'proposed', owner_gate: 'cross_tenant', origin_tenant_id: 'nebras', origin_task_id: T1, parent_task_id: null }, dispatch: { status: 'pending', reason: 'awaiting_owner_acceptance', attempts: 0 } };
+  const mk = (r) => makeOrgTool(ORG_TOOLS.find((x) => x.name === 'hq__task_delegate'), ctx('main', 's'), { cp: { taskDelegate: async () => r }, state: createToolState() });
+  const x = body(await mk(reply).execute('c', dl)).result;
+  assert.equal(x.status, 'proposed_waiting_for_owner'); assert.equal(x.needs_owner_acceptance, true); assert.match(x.message, /WAITING FOR THE OWNER/); assert.match(x.message, /NO WORK HAS STARTED/);
+  assert.equal(x.data.task.owner_gate, 'cross_tenant'); assert.equal(x.data.task.origin_tenant_id, 'nebras'); assert.equal(x.data.task.state, 'proposed');
+  assert.equal(body(await mk({ ...reply, needs_owner_acceptance: undefined }).execute('c', dl)).result.status, 'proposed_waiting_for_owner', 'the task gate alone is enough');
+  const same = body(await mk({ created: true, needs_owner_acceptance: false, task: { task_id: T2, state: 'assigned', owner_gate: null } }).execute('c', dl)).result;
+  assert.equal('status' in same, false); assert.equal('message' in same, false, 'an ordinary delegation is not reported as waiting');
+  assert.match(ORG_TOOLS.find((t) => t.name === 'hq__task_delegate').description, /only PROPOSED and waits for the OWNER/);
+  const rl = body(await makeOrgTool(ORG_TOOLS.find((t) => t.name === 'hq__task_delegate'), ctx('main', 's'), { cp: { taskDelegate: async () => { throw cpErr('delegation_rate_limited', 429); } } }).execute('c', dl));
+  assert.equal(rl.refused, 'CP_DELEGATION_RATE_LIMITED'); assert.match(rl.error, /Do not retry now/);
+  const gate = cpErr('cross_tenant_task_needs_owner_acceptance', 403);
+  const up = body(await makeOrgTool(ORG_TOOLS.find((t) => t.name === 'hq__task_update'), ctx('mizan', HOOK('mizan')), { cp: { taskTransition: async () => { throw gate; } } }).execute('c', { status: 'in_progress' }));
+  assert.equal(up.refused, 'CP_CROSS_TENANT_TASK_NEEDS_OWNER_ACCEPTANCE'); assert.match(up.error, /waiting for the owner to accept/);
+  const es = body(await tool('hq__escalate', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/tasks/transition': gate }) }).execute('c', { reason: 'x' }));
+  assert.equal(es.refused, 'CP_CROSS_TENANT_TASK_NEEDS_OWNER_ACCEPTANCE');
+});
+
+test('cp round 3 (D): hq__grant_request offers only ENABLED operations (today none: refused locally, nothing sent); the CP refusals are clear', async () => {
+  const shipped = recorder({ '/grants/vocabulary/list': VOCAB_SHIPPED, '/grants/requests': { created: true, request: GRQ() } });
+  const r = body(await tool('hq__grant_request', ctx('mizan', HOOK('mizan')), { cp: shipped, state: createToolState() }).execute('c', GR_CALL));
+  assert.equal(r.refused, 'NO_OPERATION_ENABLED'); assert.match(r.error, /enabled none/); assert.match(r.error, /Nothing was sent/);
+  assert.deepEqual(shipped.calls.map((c) => [c.path, c.body]), [['/grants/vocabulary/list', {}]], 'the vocabulary is read; no request is posted');
+  // one enabled operation: only it can be asked for; a prefix pattern covers its concrete names
+  const one = { operations: [...VOCAB_SHIPPED.operations.filter((o) => o.pattern !== 'broker__github_pr_open' && o.pattern !== 'broker__media_*'), { pattern: 'broker__github_pr_open', enabled: true, caps_enforced: true }, { pattern: 'broker__media_*', enabled: true, caps_enforced: true }, { pattern: 'broker__x*', enabled: 'yes' }, null] };
+  const part = recorder({ '/grants/vocabulary/list': one, '/grants/requests': { created: true, request: GRQ() } });
+  const off = body(await tool('hq__grant_request', ctx('mizan', HOOK('mizan')), { cp: part, state: createToolState() }).execute('c', { ...GR_CALL, operations: ['broker__github_pr_open', 'broker__daftra_propose_invoice'] }));
+  assert.equal(off.refused, 'OPERATION_NOT_ENABLED'); assert.match(off.error, /broker__daftra_propose_invoice/); assert.doesNotMatch(off.error, /pr_open/); assert.deepEqual(off.enabled_operations, ['broker__github_pr_open', 'broker__media_*']);
+  assert.equal(part.calls.some((c) => c.path === '/grants/requests'), false);
+  assert.equal(body(await tool('hq__grant_request', ctx('mizan', HOOK('mizan')), { cp: part, state: createToolState() }).execute('c', { ...GR_CALL, operations: ['broker__github_pr_open', 'broker__media_image'] })).ok, true);
+  assert.deepEqual(part.calls.at(-1).body.operations, ['broker__github_pr_open', 'broker__media_image']);
+  // a bad vocabulary reply fails closed; the CP's own refusals are clear tool errors
+  assert.equal(body(await tool('hq__grant_request', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/grants/vocabulary/list': { operations: 'all' } }) }).execute('c', GR_CALL)).refused, 'CP_BAD_REPLY');
+  const ce = body(await tool('hq__grant_request', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/grants/requests': cpErr('operation_caps_not_enforced', 422) }) }).execute('c', GR_CALL));
+  assert.equal(ce.refused, 'CP_OPERATION_CAPS_NOT_ENFORCED'); assert.match(ce.error, /nothing enforces its usage caps/); assert.match(ce.error, /Do not retry/); assert.equal('retryable' in ce, false);
+  const ng = body(await tool('hq__grant_request', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/grants/requests': cpErr('operation_not_grantable', 422) }) }).execute('c', GR_CALL));
+  assert.equal(ng.refused, 'CP_OPERATION_NOT_GRANTABLE'); assert.match(ng.error, /not in the grant vocabulary/);
+  // the status action does not need the vocabulary
+  const st = recorder({ '/grants/vocabulary/list': VOCAB_SHIPPED, '/grants/requests/list': { requests: [] } }); assert.equal(body(await tool('hq__grant_request', ctx('mizan', HOOK('mizan')), { cp: st }).execute('c', { action: 'status' })).ok, true); assert.deepEqual(st.calls.map((c) => c.path), ['/grants/requests/list']);
+  assert.match(def('hq__grant_request').description, /ONLY those the control plane has ENABLED/);
 });
