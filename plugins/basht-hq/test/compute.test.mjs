@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { compute, ComputeError, canonicalInput, parseDecimal, formatDecimal, OPS, MAX_VALUES, MAX_DECIMALS, MAX_INT_DIGITS } from '../lib/compute.mjs';
+import { compute, ComputeError, canonicalInput, parseDecimal, formatDecimal, OPS, MAX_VALUES, MAX_DECIMALS, MAX_INT_DIGITS, MAX_RAW_CHARS } from '../lib/compute.mjs';
 
 const run = (args) => compute(args).result;
 const show1 = (x) => { try { return String(JSON.stringify(x, (_k, v) => (typeof v === 'bigint' ? v + 'n' : v)) ?? x).slice(0, 80); } catch { return String(x); } };
@@ -92,7 +92,13 @@ test('limits: 20 decimals, 30 integer digits, 5000 values, dp 0..20 integer', ()
   assert.equal(run({ op: 'sum', values: [dec(MAX_DECIMALS)] }), dec(MAX_DECIMALS)); refuses({ op: 'sum', values: [dec(MAX_DECIMALS + 1)] }, 'BAD_NUMBER');
   const int = (n) => '9'.repeat(n);
   assert.equal(run({ op: 'sum', values: [int(MAX_INT_DIGITS)] }), int(MAX_INT_DIGITS)); refuses({ op: 'sum', values: [int(MAX_INT_DIGITS + 1)] }, 'BAD_NUMBER');
-  assert.equal(run({ op: 'sum', values: ['0'.repeat(500) + '5'] }), '5', 'leading zeros do not count as integer digits');
+  assert.equal(run({ op: 'sum', values: ['0'.repeat(22) + '9'.repeat(MAX_INT_DIGITS)] }), '9'.repeat(MAX_INT_DIGITS), 'padding zeros fit while the whole string stays <= 52 characters');
+  refuses({ op: 'sum', values: ['0'.repeat(23) + '9'.repeat(MAX_INT_DIGITS)] }, 'BAD_NUMBER');   // 53 characters
+  refuses({ op: 'sum', values: ['0'.repeat(500) + '5'] }, 'BAD_NUMBER'); refuses({ op: 'sum', values: ['0'.repeat(1e6) + '1'] }, 'BAD_NUMBER'); refuses({ op: 'sum', values: ['-' + '0'.repeat(60)] }, 'BAD_NUMBER');
+  assert.equal(MAX_RAW_CHARS, 52); assert.equal(('-' + '9'.repeat(MAX_INT_DIGITS) + '.' + '9'.repeat(MAX_DECIMALS)).length, MAX_RAW_CHARS, 'the longest honest number');
+  const t0 = Date.now(); assert.throws(() => compute({ op: 'sum', values: Array(MAX_VALUES).fill('0'.repeat(200_000) + '1') }), (e) => e.code === 'BAD_NUMBER'); assert.ok(Date.now() - t0 < 500, 'rejected on length, before any regex or BigInt work');
+  // sparse arrays / holes never reach the arithmetic
+  refuses({ op: 'sum', values: new Array(3) }, 'BAD_NUMBER'); refuses({ op: 'sum', values: [, '1'] }, 'BAD_NUMBER');
   assert.equal(run({ op: 'sum', values: Array(MAX_VALUES).fill('1.5') }), '7500'); refuses({ op: 'sum', values: Array(MAX_VALUES + 1).fill('1') }, 'BAD_REQUEST');
   refuses({ op: 'sum', values: [] }, 'BAD_REQUEST'); refuses({ op: 'sum' }, 'BAD_REQUEST'); refuses({ op: 'sum', values: '1,2' }, 'BAD_REQUEST'); refuses({ op: 'sum', values: { length: 1, 0: '1' } }, 'BAD_REQUEST');
   assert.equal(run({ op: 'round', value: '1', dp: 20 }), '1.' + '0'.repeat(20));
@@ -215,7 +221,7 @@ test('10,000 seeded random calls are identical to the independent BigInt-rationa
     const c = randCall(); seen.add(c.op);
     const got = compute(c); const want = reference(c);
     assert.equal(got.result, want, `#${i} ${JSON.stringify(c)}`);
-    assert.equal(got.result_sha256, sha(want)); assert.match(got.result, /^-?\d+(\.\d+)?$/); assert.doesNotMatch(got.result, /^-0(\.0+)?$/, 'no negative zero');
+    assert.equal(got.result_sha256, sha(want)); assert.doesNotThrow(() => parseDecimal(got.result), 'a result is always a valid input'); assert.match(got.result, /^-?\d+(\.\d+)?$/); assert.doesNotMatch(got.result, /^-0(\.0+)?$/, 'no negative zero');
     if (c.dp !== undefined) assert.equal(got.dp, c.dp);
   }
   assert.deepEqual([...seen].sort(), [...OPS].sort(), 'every op was exercised');
@@ -250,12 +256,24 @@ test('properties: order does not matter for sums, sub undoes sum, round is idemp
   }
 });
 
-test('large inputs stay fast (5,000 values x 20 decimals, products of 30-digit numbers)', () => {
+test('every result fits the input limits (so it can be fed back), else RESULT_OUT_OF_RANGE', () => {
+  const dec20 = '0.' + '1'.repeat(20);
+  refuses({ op: 'mul', a: dec20, b: dec20 }, 'RESULT_OUT_OF_RANGE');                                   // 40 decimals without dp
+  assert.equal(run({ op: 'mul', a: dec20, b: dec20, dp: 20 }), '0.01234567901234567901', 'dp makes it fit'); assert.equal(run({ op: 'mul', a: '1.5', b: '2' }), '3');
+  refuses({ op: 'pct', value: dec20, rate_pct: dec20 }, 'RESULT_OUT_OF_RANGE'); refuses({ op: 'vat_inclusive', value: dec20, rate_pct: '15.5' }, 'RESULT_OUT_OF_RANGE');
+  assert.equal(compute({ op: 'vat_inclusive', value: dec20, rate_pct: '15.5', dp: 20 }).dp, 20);
+  const big = '9'.repeat(MAX_INT_DIGITS);
+  refuses({ op: 'sum', values: Array(5000).fill(big) }, 'RESULT_OUT_OF_RANGE');                      // 34 integer digits
+  refuses({ op: 'mul', a: big, b: big, dp: 2 }, 'RESULT_OUT_OF_RANGE'); refuses({ op: 'div', a: big, b: '0.00000000000000000001', dp: 20 }, 'RESULT_OUT_OF_RANGE');
+  refuses({ op: 'sum', values: [big, '1'] }, 'RESULT_OUT_OF_RANGE'); assert.equal(run({ op: 'sub', a: big, b: '1' }), '9'.repeat(MAX_INT_DIGITS - 1) + '8', 'one below the limit still works');
+});
+
+test('large inputs stay fast (5,000 values x 20 decimals)', () => {
   const t0 = Date.now();
   const values = Array.from({ length: MAX_VALUES }, (_, i) => String(i * 7919) + '.' + String(i).padStart(20, '0').slice(-20));
   const r = compute({ op: 'sum', values, dp: 20 });
   assert.equal(r.inputs_count, MAX_VALUES); assert.match(r.result, /^\d+\.\d{20}$/);
   const big = '9'.repeat(MAX_INT_DIGITS) + '.' + '9'.repeat(MAX_DECIMALS);
-  assert.equal(run({ op: 'mul', a: big, b: big }).length > 100, true); assert.equal(run({ op: 'div', a: big, b: '0.00000000000000000001', dp: 20 }).length > 60, true);
+  assert.equal(run({ op: 'div', a: big, b: '3', dp: 20 }).length > 40, true);
   assert.ok(Date.now() - t0 < 2000, 'bounded work');
 });

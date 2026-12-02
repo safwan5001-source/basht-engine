@@ -7,8 +7,9 @@ import { createHash } from 'node:crypto';
 // away from zero: 2.5 -> 3, -2.5 -> -3; the same as Python's Decimal ROUND_HALF_UP and the usual invoice rule).
 //
 // Inputs are validated before any arithmetic: strings only (a JSON number would already have been through a float), `^-?\d+(\.\d+)?$`
-// (no exponent, NaN, Infinity, hex, spaces, thousands separators), at most 20 decimals and 30 integer digits per number, at most
-// 5000 values. dp is an integer 0..20. Results are strings.
+// (no exponent, NaN, Infinity, hex, spaces, thousands separators), at most 20 decimals and 30 integer digits per number AND at most 52
+// characters in all (so padding zeros cannot make a number huge), at most 5000 values. A RESULT must fit the same limits (else
+// RESULT_OUT_OF_RANGE: give dp, or split), so every result can be fed back into this tool. dp is an integer 0..20. Results are strings.
 //
 // Audit trail: the result carries input_sha256 = sha256 of canonicalInput(args) (sorted keys, the validated strings exactly as given)
 // and result_sha256 = sha256 of the result string, so anyone can recompute and verify a recorded call. No identity is involved here.
@@ -30,6 +31,7 @@ import { createHash } from 'node:crypto';
 export const MAX_VALUES = 5000;
 export const MAX_DECIMALS = 20;
 export const MAX_INT_DIGITS = 30;
+export const MAX_RAW_CHARS = MAX_INT_DIGITS + MAX_DECIMALS + 2;      // '-' + 30 digits + '.' + 20 decimals: also bounds leading zeros
 export const OPS = Object.freeze(['sum', 'avg', 'min', 'max', 'sub', 'mul', 'div', 'round', 'pct', 'gross_up', 'vat_inclusive', 'vat_exclusive']);
 export const NUMBER_PATTERN = '^-?\\d+(\\.\\d+)?$';
 
@@ -54,6 +56,7 @@ const abs = (x) => (x < 0n ? -x : x);
 /** "-12.340" -> { n: -12340n, s: 3 }  (value = n / 10^s). Throws BAD_NUMBER. */
 export function parseDecimal(raw, what = 'number') {
   if (typeof raw !== 'string') fail('BAD_NUMBER', `${what} must be a string such as "123.45" (never a JSON number)`);
+  if (raw.length > MAX_RAW_CHARS) fail('BAD_NUMBER', `${what} is longer than ${MAX_RAW_CHARS} characters (at most ${MAX_INT_DIGITS} integer digits and ${MAX_DECIMALS} decimals, no padding zeros)`);   // before any regex / BigInt work
   if (!NUM_RE.test(raw)) fail('BAD_NUMBER', `${what} must match ${NUMBER_PATTERN}: digits only, optional leading minus, optional decimals (no exponent, spaces, commas or NaN)`);
   const neg = raw.startsWith('-'); const body = neg ? raw.slice(1) : raw;
   const dot = body.indexOf('.'); const ip = dot < 0 ? body : body.slice(0, dot); const fp = dot < 0 ? '' : body.slice(dot + 1);
@@ -103,7 +106,7 @@ function validate(args) {
   if (shape.list) {
     if (!Array.isArray(args.values) || args.values.length < 1) fail('BAD_REQUEST', 'values must be a non-empty array of number strings');
     if (args.values.length > MAX_VALUES) fail('BAD_REQUEST', `at most ${MAX_VALUES} values`);
-    raw = args.values;
+    raw = Array.from(args.values);                               // a sparse array becomes real holes -> BAD_NUMBER, never NaN arithmetic
   } else {
     raw = shape.fields.map((f) => { if (args[f] === undefined) fail('BAD_REQUEST', `${op} needs "${f}"`); return args[f]; });
   }
@@ -161,5 +164,9 @@ export function compute(args) {
     default: fail('BAD_OP', 'unsupported op');
   }
   const result = formatDecimal(x, dp);
+  // a result is only useful if it can be fed back into this tool: it must fit the INPUT limits (30 integer digits, 20 decimals)
+  const [ip, fp = ''] = result.replace(/^-/, '').split('.');
+  if (ip.length > MAX_INT_DIGITS) fail('RESULT_OUT_OF_RANGE', `the result has more than ${MAX_INT_DIGITS} integer digits: split the calculation`);
+  if (fp.length > MAX_DECIMALS) fail('RESULT_OUT_OF_RANGE', `the result has more than ${MAX_DECIMALS} decimals: give dp (0..${MAX_DECIMALS}) to round it`);
   return { op, inputs_count: nums.length, result, dp: decimalsOf(result), input_sha256: sha256(canonicalInput(args)), result_sha256: sha256(result) };
 }
