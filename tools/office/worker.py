@@ -384,6 +384,7 @@ def _comments(zf, part):
 
 
 ONLY = None          # --sheet NAME: index of the only sheet whose rows are shown
+SHEET_ROW = 9999     # cursor "x9999:N" = row N of the --sheet sheet (the CLI turns `--sheet S --cursor N` into it)
 
 
 def only_sheet(names, s0, r0):
@@ -395,6 +396,8 @@ def only_sheet(names, s0, r0):
     if want not in names:
         reject("bad_cursor")
     ONLY = names.index(want)
+    if CURSOR and s0 == SHEET_ROW:          # a bare row number given with --sheet: that row of the selected sheet (never a restart at row 1)
+        return ONLY, r0
     return (s0, r0) if CURSOR and s0 == ONLY else (ONLY, 1)
 
 

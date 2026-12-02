@@ -92,6 +92,15 @@ class BashtExtract(unittest.TestCase):
         rc, j, _ = self.run_cli(self.ids["xlsx"], "--sheet", "nope")
         self.assertEqual(j["error"], "bad_cursor")
 
+    def test_sheet_with_a_numeric_cursor_keeps_the_row(self):
+        """Codex P2 (PR #3): `--sheet S --cursor N` is row N of sheet S, not a restart at row 1."""
+        rc, j, text = self.run_cli(self.ids["xlsx"], "--sheet", "دفتر اليومية", "--cursor", "150")
+        self.assertTrue(j["ok"], j)
+        body = text.split("<<<BASHT-DOCUMENT-BEGIN")[1]
+        self.assertIn("| 150 |", body)
+        self.assertNotIn("| 149 |", body)
+        self.assertNotIn("| 2 |", body, "it did not start over at the top of the sheet")
+
     def test_output_bounded_in_utf16_units(self):
         rc, j, text = self.run_cli(self.ids["txt"])
         self.assertTrue(j["ok"])

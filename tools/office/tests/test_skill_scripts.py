@@ -67,6 +67,15 @@ class SkillScripts(unittest.TestCase):
             self.assertTrue(r["ok"], [c for c in r["checks"] if not c["ok"]])
         self.assertEqual(out["marker"][:8], "[[file: ")
 
+    def test_validator_rounds_the_source_total_once_like_the_writer(self):
+        """Codex P2 (PR #3): two values of 1.005 total 2.01 (sum, then round once); rounding each value first gave 2.02 and rejected the file."""
+        spec = {"id": "subcent", "sheets": [{"name": "ورقة", "columns": [{"header": "البند", "type": "text"}, {"header": "المبلغ", "type": "money"}],
+                "rows": [["أ", 1.005], ["ب", 1.005]], "totals": {"label": "الإجمالي", "label_column": 0, "sum": [1]}}]}
+        out, sp = self.make("make_xlsx", spec)
+        self.assertEqual(list(out["totals"].values()), [2.01])
+        r = self.validate(out["path"], sp)
+        self.assertTrue(r["ok"], [c for c in r["checks"] if not c["ok"]])
+
     def test_xlsx_totals_cached_and_text_stays_text(self):
         out, _ = self.make("make_xlsx", XLSX)
         self.assertEqual(out["totals"], {"ميزان المراجعة!C6": 1250.81, "ميزان المراجعة!D6": 300.2})

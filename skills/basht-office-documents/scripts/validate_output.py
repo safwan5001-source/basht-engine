@@ -86,8 +86,9 @@ def xlsx_checks(path, spec):
         r0 = 1 if sh.get("title") else 0
         tr = r0 + len(rows) + 2                       # 1-based row of the totals line
         for c in tot.get("sum", []):
-            src = sum((money(r[c]) for r in rows if c < len(r) and isinstance(r[c], (int, float))
-                       and not isinstance(r[c], bool)), Decimal(0))
+            # sum at the source's own precision and round ONCE, exactly like make_xlsx.py (rounding each value first would disagree on sub-cent amounts)
+            src = money(sum((Decimal(str(r[c])) for r in rows if c < len(r) and isinstance(r[c], (int, float))
+                             and not isinstance(r[c], bool)), Decimal(0)))
             got = ws.cell(row=tr, column=int(c) + 1).value
             ok = got is not None and abs(money(got) - src) <= Decimal("0.005")
             check("total:%s!col%d" % (ws.title, int(c) + 1), ok, "file=%s source=%s" % (got, src))

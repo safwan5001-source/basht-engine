@@ -107,7 +107,8 @@ def norm_cursor(kind, c, sheet):
     if kind == "pptx":
         return "s%d" % n
     if kind in ("xlsx", "xls"):
-        return None if sheet else "x0:%d" % n      # with --sheet: resolved after the sheet is known (row in that sheet)
+        # with --sheet a bare number is a row OF THAT SHEET: the worker resolves it once the sheet's index is known (SHEET_ROW is no real sheet index)
+        return "x9999:%d" % n if sheet else "x0:%d" % n
     return "c%d" % n
 
 
