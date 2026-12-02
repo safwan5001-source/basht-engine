@@ -232,6 +232,57 @@ class ReviewRegressions(unittest.TestCase):
         self.assertIn("PROFIT-LINE", body, "the line plot is read too")
         self.assertIn("7", body)
 
+    def _pptx_with_frames(self, name, smartart_text=("خطوة أولى SMARTART-CANARY", "Second step"), broken_smartart=False, ole=False):
+        """A one-slide deck with a title text box plus a SmartArt frame (its data model is a real related part), a SmartArt whose data part is missing, and/or an unknown graphic frame."""
+        from pptx import Presentation
+        from pptx.opc.package import Part
+        from pptx.opc.packuri import PackURI
+        from pptx.util import Inches
+        from lxml import etree
+        prs = Presentation()
+        s = prs.slides.add_slide(prs.slide_layouts[6])
+        s.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(1)).text_frame.text = "HEADING"
+        NS = ('xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+              'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"')
+
+        def frame(fid, uri, inner):
+            return etree.fromstring('<p:graphicFrame %s><p:nvGraphicFramePr><p:cNvPr id="%d" name="f%d"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+                                    '<p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm><a:graphic><a:graphicData uri="%s">%s</a:graphicData></a:graphic></p:graphicFrame>'
+                                    % (NS, fid, fid, uri, inner))
+        tree = s.shapes._spTree
+        DGM_URI = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+        if smartart_text is not None:
+            pts = "".join('<dgm:pt modelId="{%d}" type="node"><dgm:t><a:bodyPr/><a:p><a:r><a:t>%s</a:t></a:r></a:p></dgm:t></dgm:pt>' % (i, t) for i, t in enumerate(smartart_text))
+            pts += '<dgm:pt modelId="{99}" type="pres"/>'
+            xml = '<dgm:dataModel %s><dgm:ptLst>%s</dgm:ptLst></dgm:dataModel>' % (NS, pts)
+            part = Part(PackURI("/ppt/diagrams/data1.xml"), "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml", prs.part.package, xml.encode("utf-8"))
+            rid = s.part.relate_to(part, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData")
+            tree.append(frame(901, DGM_URI, '<dgm:relIds r:dm="%s" r:lo="%s" r:qs="%s" r:cs="%s"/>' % ((rid,) * 4)))
+        if broken_smartart:
+            tree.append(frame(902, DGM_URI, '<dgm:relIds r:dm="rId998" r:lo="rId998" r:qs="rId998" r:cs="rId998"/>'))
+        if ole:
+            tree.append(frame(903, "http://schemas.openxmlformats.org/presentationml/2006/ole", '<p:oleObj r:id="rId997" name="Worksheet"/>'))
+        b = io.BytesIO()
+        prs.save(b)
+        return self.write(name, b.getvalue())
+
+    def test_pptx_smartart_text_is_read_and_unreadable_frames_are_flagged(self):
+        """Codex P2 (PR #3): a SmartArt diagram used to be dropped silently, the slide counted as read. Now its text is read; a diagram whose data part is
+        missing, and any other graphic frame (an OLE object), is said in the text and the notes and raises text_truncated."""
+        r = self.run_x(self._pptx_with_frames("smartart.pptx"), "pptx")
+        self.assertTrue(r["ok"], r)
+        md, body = self.body(r)
+        self.assertIn("[diagram] خطوة أولى SMARTART-CANARY | Second step", body)
+        self.assertIn("1 diagrams", md)
+        self.assertNotIn("text_truncated", r["meta"]["warnings"])
+        r2 = self.run_x(self._pptx_with_frames("smartart-bad.pptx", smartart_text=None, broken_smartart=True, ole=True), "pptx")
+        self.assertTrue(r2["ok"], r2)
+        md2, body2 = self.body(r2)
+        self.assertIn("⟨shape not readable⟩", body2, "a diagram whose data part is missing is marked")
+        self.assertIn("⟨graphic object of this slide was NOT read⟩", body2, "an unknown frame is marked")
+        self.assertIn("NOT read", md2)
+        self.assertIn("text_truncated", r2["meta"]["warnings"])
+
     def test_pptx_deep_groups_and_hidden_shapes(self):
         for depth in (22, 60):
             r = self.run_x(self.pptx_deep(depth), "pptx")

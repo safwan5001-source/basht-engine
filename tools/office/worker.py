@@ -913,7 +913,7 @@ def do_pptx():
     slides = list(prs.slides)
     if start > len(slides):
         reject("bad_cursor")
-    counts = {"tables": 0, "charts": 0, "images": 0, "hidden": 0, "hidden_shapes": 0, "unreadable": 0}
+    counts = {"tables": 0, "charts": 0, "diagrams": 0, "unread_frames": 0, "images": 0, "hidden": 0, "hidden_shapes": 0, "unreadable": 0}
 
     PA = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
     PP = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
@@ -969,6 +969,24 @@ def do_pptx():
                 WARN.add("text_truncated")
         return "[chart%s] %s" % (": " + clean(title) if title else "", clean(" | ".join(x for x in parts if x)))
 
+    DGM = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}"
+    R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+    def diagram_text(slide, frame):
+        """SmartArt: the text of the diagram's data model (its `dm` part), node by node. None when the part cannot be read (then the caller says so)."""
+        ids = frame.find(".//" + DGM + "relIds")
+        if ids is None or not ids.get(R_NS + "dm"):
+            return None
+        root = _xml(slide.part.related_part(ids.get(R_NS + "dm")).blob)
+        texts = []
+        for pt in root.iter(DGM + "pt"):
+            if pt.get("type") not in (None, "node", "asst"):
+                continue                      # presentation/connection points carry no text of their own
+            t = frame_text(pt)
+            if t:
+                texts.append(t.replace("\n", " ⏎ "))
+        return texts
+
     def shapes_text(slide, acc):
         """Every shape of the slide's tree, read from the XML (iterative: no nesting limit, nothing dropped).
         Hidden shapes (and everything inside a hidden group) are included, marked, and flagged."""
@@ -1006,6 +1024,17 @@ def do_pptx():
                         counts["charts"] += 1
                         c = el.find(PP + "nvGraphicFramePr/" + PP + "cNvPr")
                         items.append(chart_text(objs[int(c.get("id"))]))
+                    elif el.find(".//" + DGM + "relIds") is not None:
+                        counts["diagrams"] += 1
+                        txt = diagram_text(slide, el)
+                        if txt is None:
+                            raise ValueError("diagram data part missing")
+                        items.append("[diagram] " + (" | ".join(txt) if txt else "(no text)"))
+                    else:
+                        # an OLE object, an embedded workbook or any frame this reader does not know: said, never silently dropped (Codex P2)
+                        counts["unread_frames"] += 1
+                        WARN.add("text_truncated")
+                        items.append("⟨graphic object of this slide was NOT read⟩")
                 elif tag == PP + "pic":
                     counts["images"] += 1
                 for it in items:
@@ -1049,14 +1078,16 @@ def do_pptx():
         NOTES.append("%d hidden shapes are included and marked ⟨hidden shape: …⟩" % counts["hidden_shapes"])
     if counts["unreadable"]:
         NOTES.append("%d shapes could NOT be read (marked ⟨shape not readable⟩)" % counts["unreadable"])
+    if counts["unread_frames"]:
+        NOTES.append("%d graphic objects (embedded objects or unknown frames) were NOT read" % counts["unread_frames"])
     meta = {"kind": KIND, "slides": len(slides), "slidesRead": shown}
     trunc = None
     if out.full:
         WARN.add("text_truncated")
         meta["nextCursor"] = out.next
         trunc = ("slide", out.next)
-    coverage = "slides %d-%d of %d (with speaker notes), %d tables, %d charts" % (
-        start + 1 if shown else start, start + shown, len(slides), counts["tables"], counts["charts"])
+    coverage = "slides %d-%d of %d (with speaker notes), %d tables, %d charts, %d diagrams" % (
+        start + 1 if shown else start, start + shown, len(slides), counts["tables"], counts["charts"], counts["diagrams"])
     path, chars = write_derivative(coverage, out.text(), "", trunc)
     meta["charsRead"] = chars
     return meta, path, [], None
