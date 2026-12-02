@@ -194,7 +194,15 @@ export async function anchoredPage(ctx, key, cursor, mode) {
     while (j >= 0 && list[j].anchorId === done) j--;
     earlier = i > 0 && j >= 0 ? list[j].resetId : null;
   }
-  return { messages, earlier, found: true };
+  // around: the newest row of the window is the cursor for rows after it, when OpenClaw says (anchor.hasNewer) or the window had a
+  // full page after the anchor; the caller sends it back as `around` and drops the repeated rows by id
+  let later = null;
+  if (mode === "around") {
+    const hasNewer = typeof r?.anchor?.hasNewer === "boolean" ? r.anchor.hasNewer : rows.length - 1 - at >= PAGE;
+    const newest = [...messages].map(rowId).findLast(Boolean);
+    if (hasNewer && newest && newest !== anchor) later = newest;
+  }
+  return { messages, earlier, found: true, ...(mode === "around" ? { later } : {}) };
 }
 
 export { rowId };

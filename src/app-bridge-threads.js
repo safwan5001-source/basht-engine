@@ -2,6 +2,7 @@
 // ONLY while BASHT_THREADS=on (src/thread-keys.js). With the flag off none of this exists: /threads/* is 404 like an old engine.
 //
 //   GET  /threads/:tid/history?limit=&before=           rows of one conversation (chat.history over the link, qualified key)
+//   GET  /threads/:tid/history?around=<id>&limit=       B6 (history.around.v1): a window of rows centred on one message; cursors earlier/later
 //   GET  /threads/:tid/media?msg=&ref=                   one image/file of one message of that conversation
 //   POST /threads/:tid/send {message, images?, clientMsgId}               one owner turn via chat.send on the WRITE link
 //   GET  /threads/:tid/sends/:clientMsgId?since=         read-only reconciliation: was "<K>:user" received? agent.wait K
@@ -11,7 +12,9 @@
 //   GET/POST /threads/:tid/{model,thinking,fast}         per-conversation settings (sessions.describe / sessions.patch)
 //   GET  /threads/state?tids=a,b                         engine state of ≤100 conversations (archived, active run, last activity)
 //   POST /threads/:tid/restore                           an archived conversation back to active (explicit owner action)
-//   POST /threads/search {q, tids[]}                     sessions.search over the given conversations; results carry tid, never a key
+//   POST /threads/search {q, tids[], include?}           sessions.search over the given conversations (+ the owner's direct WhatsApp
+//                                                        chat and/or the main session with include, feature search.scope.v2); results
+//                                                        carry source and tid (null off-app), never a key
 //
 // `tid` is "legacy" (the existing app conversation, agent:main:app:owner) or 32 lowercase hex. The bridge builds the keys itself
 // (src/thread-keys.js) and never forwards one it was given. Nothing here is retried, and nothing is ever re-sent on its own.
@@ -19,6 +22,7 @@ import crypto from "node:crypto";
 import { mediaHandler, parseImages } from "./app-bridge-media.js";
 import { FILE_SEND_REASON, parseFileIds } from "./app-bridge-files.js";
 import { isResetRow, stepsFrom } from "./app-bridge-convo.js";
+import { safeSearchSnippet } from "./snippet-redact.js";
 import { CHAT_HISTORY_MAX, SESSIONS_CAP_PARAMS } from "./gateway-link.js";
 import { CLIENT_MSG_ID_RE, DEFINITE_REFUSALS, commandRefusal, isClientMsgId, parseTid, threadKeys, threadOfKey } from "./thread-keys.js";
 
@@ -32,6 +36,8 @@ export const RECONCILE_MAX_PAGES = 10;
  */
 export const RECONCILE_SKEW_MS = 15 * 60_000;
 export const HISTORY_MAX_LIMIT = 100; // the advertised maximum of GET /threads/:tid/history
+export const AROUND_MIN_LIMIT = 3; // a window needs a row on each side of the anchor, or `later` could point at the anchor itself
+export const AROUND_DEFAULT_LIMIT = 25; // B6: rows of a ?around= window when no limit is given
 export const ALREADY_SENT = "already_sent"; // NOT a definite refusal: the id was used before and may well have been sent
 export const NEVER_RESEND = Object.freeze(["conflict", "command_not_allowed", "bad_request", "too_large"]);
 const CAP_READ_TIMEOUT_MS = 4_000;
@@ -45,6 +51,13 @@ const MAX_TURN_ATTACHMENTS = 8; // = the write link's MAX_ATTACHMENTS (images + 
 const MAX_SEARCH_TIDS = 500;
 const SEARCH_BATCH = 100;
 const SEARCH_LIMIT = 20;
+// B6 (search.scope.v2): the extended body (`include`) uses these; the B4 body keeps the two constants above exactly
+export const SEARCH_BATCH_V2 = 200;
+export const SEARCH_LIMIT_V2 = 25;
+export const SEARCH_PER_MINUTE = 30; // the B4 body: as the legacy GET/POST /search
+export const SEARCH_PER_MINUTE_V2 = 120; // the extended body: the API's Arabic query expansion sends up to 4 searches per user search
+export const SEARCH_DEADLINE_MS = 25_000; // overall budget of one extended search (checked between batches and session-list pages)
+export const SEARCH_SOURCES = Object.freeze(["whatsapp_owner", "main"]);
 const MESSAGE_ID_RE = /^[A-Za-z0-9_-]{6,100}$/;
 const LEGACY_CURSOR_RE = /^[A-Za-z0-9_-]{6,100}(?:\.[A-Za-z0-9_-]{6,100})?$/; // = app-bridge-convo.js CURSOR_RE
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -553,28 +566,76 @@ export function registerThreadRoutes(router, ctx) {
     }
   }
 
+  // POST /threads/search {q, tids[], include?}. Without `include` (or an empty one) this is the B4 route exactly: batches of 100,
+  // limit 20, early stop. With `include` (feature "search.scope.v2", B6) the owner's direct WhatsApp chat and/or the main session are
+  // searched too: their keys are built HERE (ctx.searchScope, the legacy readableKeys() policy), never taken from the caller, and
+  // every result must name a key of the exact allowed set built for THIS request, or it is dropped silently.
+  const searchTimes = { v1: [], v2: [] }; // separate windows: the extended body must not eat the old body's 30 a minute
+  const searchDeadlineMs = ctx.searchDeadlineMs ?? SEARCH_DEADLINE_MS;
   router.post("/threads/search", async (req, res) => {
     const q = typeof req.body?.q === "string" ? req.body.q.replace(/[\u0000-\u001f\u007f]/g, " ").trim() : "";
-    const tids = req.body?.tids;
-    if (!q || q.length > 200 || !Array.isArray(tids) || !tids.length || tids.length > MAX_SEARCH_TIDS) return bad(res);
+    const include = req.body?.include;
+    const scoped = include !== undefined && include !== null && !(Array.isArray(include) && include.length === 0);
+    let sources = [];
+    if (scoped) {
+      if (!Array.isArray(include) || include.length > 4 || !include.every((s) => SEARCH_SOURCES.includes(s))) return bad(res, "bad_include");
+      sources = [...new Set(include)];
+    }
+    const tids = scoped && (req.body?.tids === undefined || req.body?.tids === null) ? [] : req.body?.tids;
+    if (!q || q.length > 200 || !Array.isArray(tids) || tids.length > MAX_SEARCH_TIDS || (!tids.length && !scoped)) return bad(res);
     const keys = [];
     for (const t of tids) { const k = threadKeys(t); if (!k) return bad(res, "bad_tid"); if (!keys.some((x) => x.tid === k.tid)) keys.push(k); }
     if (!gatewayCall) return reply(res, 503, "not_available");
+    const t0 = now();
+    const lane = scoped ? "v2" : "v1";
+    searchTimes[lane] = searchTimes[lane].filter((s) => t0 - s < 60_000);
+    if (searchTimes[lane].length >= (scoped ? SEARCH_PER_MINUTE_V2 : SEARCH_PER_MINUTE)) return reply(res, 429, "rate_limited");
+    searchTimes[lane].push(t0);
+    const expired = () => scoped && now() - t0 >= searchDeadlineMs;
+    const limit = scoped ? SEARCH_LIMIT_V2 : SEARCH_LIMIT;
+    const batchSize = scoped ? SEARCH_BATCH_V2 : SEARCH_BATCH;
     try {
+      // the allowed set: key -> { source, tid }. Owner-side keys first (few, and the ones a person looks for), then the app threads.
+      const allowed = new Map();
+      let indexing = false; let cut = false;
+      if (scoped) {
+        const scope = await ctx.searchScope?.({ whatsapp: sources.includes("whatsapp_owner"), main: sources.includes("main"), expired });
+        if (scope?.partial === true) cut = true; // the session list was not read to its end: the answer is never claimed complete
+        const add = (key, source) => { if (typeof key === "string" && key && !allowed.has(key)) allowed.set(key, { source, tid: null }); };
+        if (sources.includes("whatsapp_owner")) for (const key of Array.isArray(scope?.whatsapp) ? scope.whatsapp : []) add(key, "whatsapp_owner");
+        if (sources.includes("main") && scope?.main) add(scope.main, "main");
+      }
+      for (const k of keys) if (!allowed.has(k.qualified)) allowed.set(k.qualified, { source: "app", tid: k.tid });
+      const all = [...allowed.keys()];
+      if (!all.length) return res.json({ ok: true, results: [], truncated: cut }); // an incomplete session list with nothing found is never a definitive "no matches"
       const results = [];
       let i = 0;
-      for (; i < keys.length && results.length < SEARCH_LIMIT; i += SEARCH_BATCH) {
-        const batch = keys.slice(i, i + SEARCH_BATCH);
-        const byKey = new Map(batch.map((k) => [k.qualified, k.tid]));
-        const r = await gatewayCall("sessions.search", { query: q, sessionKeys: [...byKey.keys()], limit: SEARCH_LIMIT });
-        for (const x of Array.isArray(r?.results) ? r.results : []) {
-          const tid = byKey.get(x?.sessionKey);
-          if (!tid || (x.role !== "user" && x.role !== "assistant") || !MESSAGE_ID_RE.test(String(x.messageId))) continue;
-          const snippet = ctx.cleanSnippet(x.snippet);
-          if (snippet) results.push({ tid, messageId: x.messageId, role: x.role, at: Number(x.timestamp) || 0, snippet });
+      for (; i < all.length && (scoped || results.length < limit); i += batchSize) {
+        if (i > 0 && expired()) { cut = true; break; } // out of time: what was gathered so far, flagged truncated (never unscoped)
+        const batch = all.slice(i, i + batchSize);
+        let r;
+        try { r = await gatewayCall("sessions.search", { query: q, sessionKeys: batch, limit }); } catch (err) {
+          if (!scoped || i === 0) throw err; // nothing could be read: the usual error; a later batch failing keeps what was gathered
+          log?.warn?.("app-bridge", `threads search: batch failed (${err?.code ?? "error"}), partial answer`);
+          cut = true; break;
+        }
+        if (r?.indexing === true) indexing = true;
+        const rows = Array.isArray(r?.results) ? r.results : [];
+        if (scoped && rows.length >= limit) cut = true; // this call may have had more to give
+        const inBatch = new Set(batch);
+        for (const x of rows) {
+          const hit = typeof x?.sessionKey === "string" && inBatch.has(x.sessionKey) ? allowed.get(x.sessionKey) : undefined;
+          if (!hit || (x.role !== "user" && x.role !== "assistant") || !MESSAGE_ID_RE.test(String(x.messageId))) continue;
+          const snippet = safeSearchSnippet(x.snippet, ctx.cleanSnippet);
+          if (!snippet) continue;
+          const row = { tid: hit.tid, messageId: x.messageId, role: x.role, at: Number(x.timestamp) || 0, snippet };
+          results.push(scoped ? { source: hit.source, ...row } : row);
         }
       }
-      res.json({ ok: true, results: results.slice(0, SEARCH_LIMIT), truncated: i < keys.length });
+      // scoped: newest first across all sources (the sort is stable: equal times keep the owner-side-first order)
+      if (scoped) results.sort((a, b) => b.at - a.at);
+      const truncated = scoped ? results.length > limit || cut || i < all.length : i < all.length;
+      res.json({ ok: true, results: results.slice(0, limit), truncated, ...(indexing ? { indexing: true } : {}) });
     } catch (err) {
       if (err?.refused) return reply(res, 400, "rejected");
       failRead(res, err, "search");
@@ -585,10 +646,14 @@ export function registerThreadRoutes(router, ctx) {
     const k = keysOf(req, res); if (!k) return;
     const limit = Math.min(Math.max(intOr(req.query.limit, 50), 1), HISTORY_MAX_LIMIT);
     const before = req.query.before === undefined ? null : String(req.query.before);
+    const around = req.query.around === undefined ? null : String(req.query.around);
+    if (around !== null && before !== null) return bad(res, "around_and_before"); // one anchor at a time
     const legacyPaging = k.tid === "legacy" && ctx.legacyHistory; // the legacy conversation crosses its resets (Codex f0b6276)
     if (before !== null && !(legacyPaging ? LEGACY_CURSOR_RE : MESSAGE_ID_RE).test(before)) return bad(res, "bad_cursor");
+    if (around !== null && !MESSAGE_ID_RE.test(around)) return bad(res, "bad_cursor"); // a plain message id (no reset-ledger cursor)
     if (!link?.isUp?.()) return linkDown(res);
     try {
+      if (around !== null) return res.json(await aroundWindow(k, around, Math.min(Math.max(intOr(req.query.limit, AROUND_DEFAULT_LIMIT), AROUND_MIN_LIMIT), HISTORY_MAX_LIMIT), legacyPaging));
       if (legacyPaging && before !== null) {
         // the legacy /history?before= translation, unchanged: the reset-ledger cursor ("<resetId>" | "<messageId>.<resetId>" | id)
         // and anchoredPage(), which continues into the conversation before the previous reset this bridge made
@@ -610,6 +675,38 @@ export function registerThreadRoutes(router, ctx) {
       res.json({ ok: true, thread: k.tid, messages, earlier, found });
     } catch (err) { failRead(res, err, "history"); }
   });
+
+  /**
+   * B6 (history.around.v1): up to `n` rows centred on message `id` (n/2 before, n/2 after) from ONE anchored chat.history read, so a
+   * search hit in the old part of a conversation opens at its message in one request. The same row mapping as paging back.
+   *   earlier  id of the oldest row of the window when older rows exist (pass it as `before`), else null
+   *   later    id of the newest row of the window when newer rows exist (pass it as `around`: the window it returns overlaps by one
+   *            row and the caller drops repeats by id), null at the newest end
+   *   found    false (and no rows) when the id is not a row of this conversation
+   * The engine says whether the window starts/ends at the transcript's edge (anchor.hasOlder / anchor.hasNewer); an older engine
+   * that does not is read conservatively: more rows on a side exist when the read had at least a page's worth on that side.
+   * The legacy conversation reuses anchoredPage() (reset-aware, a fixed window).
+   */
+  async function aroundWindow(k, id, n, legacyPaging) {
+    if (legacyPaging && ctx.legacyHistory.around) {
+      const p = await ctx.legacyHistory.around(id);
+      return { ok: true, thread: k.tid, messages: ctx.mapRows(k.qualified, p.messages), earlier: p.earlier, later: p.later ?? null, found: p.found };
+    }
+    const r = await link.request("chat.history", { sessionKey: k.qualified, limit: Math.min(2 * n + 1, CHAT_HISTORY_MAX), messageId: id }, { timeoutMs: READ_TIMEOUT_MS });
+    const raw = Array.isArray(r?.messages) ? r.messages : [];
+    const at = raw.findIndex((m) => m?.__openclaw?.id === id);
+    if (at < 0) return { ok: true, thread: k.tid, messages: [], earlier: null, later: null, found: false };
+    const nBefore = Math.floor(n / 2); const nAfter = n - 1 - nBefore;
+    const from = Math.max(0, at - nBefore); const to = Math.min(raw.length, at + nAfter + 1);
+    const rows = raw.slice(from, to);
+    const ids = rows.map((m) => m?.__openclaw?.id).filter((x) => typeof x === "string" && MESSAGE_ID_RE.test(x));
+    const olderLeft = typeof r?.anchor?.hasOlder === "boolean" ? r.anchor.hasOlder : at >= Math.max(nBefore, 1);
+    const newerLeft = typeof r?.anchor?.hasNewer === "boolean" ? r.anchor.hasNewer : raw.length - 1 - at >= Math.max(nAfter, 1);
+    // trimmed rows are rows too: the engine's own edge flags only speak for what it did NOT send
+    const earlier = (from > 0 || olderLeft) && ids.length ? ids[0] : null;
+    const later = (to < raw.length || newerLeft) && ids.length ? ids.at(-1) : null;
+    return { ok: true, thread: k.tid, messages: ctx.mapRows(k.qualified, rows), earlier, later, found: true };
+  }
 
   const findMessage = async (key, messageId) => {
     const r = await link.request("chat.history", { sessionKey: key, messageId, limit: 1 }, { timeoutMs: READ_TIMEOUT_MS });
