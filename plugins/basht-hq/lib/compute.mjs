@@ -6,6 +6,8 @@ import { createHash } from 'node:crypto';
 // arithmetic. The only inexact step is an explicit rounding to `dp` decimal places, and it is always HALF-UP ON THE MAGNITUDE (half
 // away from zero: 2.5 -> 3, -2.5 -> -3; the same as Python's Decimal ROUND_HALF_UP and the usual invoice rule).
 //
+// "No floating point" means: no number VALUE is ever a float. Scale / dp counters are small JS integers (Math.max, Number.isInteger), harmless.
+//
 // Inputs are validated before any arithmetic: strings only (a JSON number would already have been through a float), `^-?\d+(\.\d+)?$`
 // (no exponent, NaN, Infinity, hex, spaces, thousands separators), at most 20 decimals and 30 integer digits per number AND at most 52
 // characters in all (so padding zeros cannot make a number huge), at most 5000 values. A RESULT must fit the same limits (else
