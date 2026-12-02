@@ -89,7 +89,7 @@ const sigDigits = (intPart, fracPart) => (intPart + fracPart).replace(/^0+/, '')
 
 /** Scans `text` and returns [{ raw, canon, digits, start, end }]. strict = apply the "is this a number the agent is asserting?" filters
  *  (identifiers, years, dates, percentages, version-like tokens, < 4 significant digits). lenient (evidence side) = every numeric token. */
-export function extractNumbers(text, { strict = true } = {}) {
+export function extractNumbers(text, { strict = true, pieces = !strict } = {}) {
   const src = mapDigits(String(text ?? '').normalize('NFKC').replace(IGNORABLE, ''));
   if (src.length > LIMITS.MAX_TEXT) throw new GateInputError('text_too_large');
   const out = []; const n = src.length; let i = 0;
@@ -100,11 +100,12 @@ export function extractNumbers(text, { strict = true } = {}) {
   };
   while (i < n) {
     if (!isDigit(src[i])) { i++; continue; }
-    const start = i; let j = i; let dots = 0; let commas = 0;
-    while (j < n) {
+    const start = i; let j = i; let dots = 0; let commas = 0; let group = 0; let first = true; let inFrac = false;
+    while (j < n) {                                                      // a comma is a thousands separator ONLY between digit groups of exactly 3 (CSV commas end the token)
       const c = src[j];
-      if (isDigit(c)) j++;
-      else if ((c === '.' || c === ',') && j + 1 < n && isDigit(src[j + 1])) { if (c === '.') dots++; else commas++; j++; }
+      if (isDigit(c)) { j++; group++; }
+      else if (c === '.' && isDigit(src[j + 1])) { dots++; inFrac = true; j++; group = 0; }
+      else if (c === ',' && !inFrac && isDigit(src[j + 1]) && isDigit(src[j + 2]) && isDigit(src[j + 3]) && !isDigit(src[j + 4]) && (first ? group >= 1 && group <= 3 : group === 3)) { commas++; first = false; group = 0; j++; }
       else break;
     }
     const token = src.slice(start, j); i = j;
@@ -127,19 +128,14 @@ export function extractNumbers(text, { strict = true } = {}) {
       { let a = j; while (a < n && src[a] === ' ') a++;
         const tail = src.slice(a, a + 6).toLowerCase(); if (NON_MONEY_UNIT.some((u) => tail.startsWith(u))) continue; }
     }
-    // grammar: groups of exactly 3 after the first (1..3) when commas are present; at most one dot
     if (dots > 1) {                                                          // lenient (evidence side): keep every piece
-      if (!strict) for (const piece of token.split(/[.,]/u)) if (piece) push(piece, piece, '', start, j);
+      if (!strict) for (const piece of token.split('.')) if (piece) push(piece, piece.replace(/,/g, ''), '', start, j);
       continue;
     }
     const dot = token.indexOf('.');
-    const intRaw = dot < 0 ? token : token.slice(0, dot); const frac = dot < 0 ? '' : token.slice(dot + 1);
-    if (commas > 0) {
-      const groups = intRaw.split(',');
-      const ok = groups[0].length >= 1 && groups[0].length <= 3 && groups.slice(1).every((g) => g.length === 3);
-      if (ok && !frac.includes(',')) { push(token, groups.join(''), frac, start, j); continue; }
-      for (const piece of token.replace('.', ',').split(',')) if (piece) push(piece, piece, '', start, j);   // "1,5" / "12,34": separate integers
-      continue;
+    const intRaw = (dot < 0 ? token : token.slice(0, dot)).replace(/,/g, ''); const frac = dot < 0 ? '' : token.slice(dot + 1);
+    if (pieces && commas > 0) {                                             // evidence side: "A1,3,12070.59" is a CSV row as well as, maybe, 3,120 -> keep the pieces too
+      const pieces = token.split(','); for (const pc of pieces) { const d = pc.indexOf('.'); push(pc, d < 0 ? pc : pc.slice(0, d), d < 0 ? '' : pc.slice(d + 1), start, j); }
     }
     if (dot < 0 && strict) {
       const v = Number(token);
@@ -268,8 +264,9 @@ export function classifyTask(task) {
       }
     }
     // advertising licence needs BOTH an advertising word and a licence word unless a specific marker matched above
-    const cat = fold(String(t.category ?? '')).replace(/\s+/g, '-');
-    for (const k of Object.keys(CATEGORY_CLASSES)) if (cat === fold(k) || cat === fold(k).replace(/_/g, '-')) for (const cls of CATEGORY_CLASSES[k]) hit(cls, 'category:' + k);
+    const catKey = (x) => fold(String(x ?? '')).replace(/\s+/g, '-').replace(/_/g, '-').replace(/^ال(?=.{3})/u, '');
+    const cat = catKey(t.category);
+    if (cat) for (const k of Object.keys(CATEGORY_CLASSES)) if (cat === catKey(k)) for (const cls of CATEGORY_CLASSES[k]) hit(cls, 'category:' + k);
     const adWord = /(?:اعلان|دعايه|ترويج|حمله اعلانيه)/u.test(text) || tokens.some((x) => x.startsWith('advertis') || x === 'ad' || x === 'ads' || x === 'sponsored');
     const licWord = /(?:ترخيص|رخصه|تراخيص|ترخيصها|موافقه الهيئه)/u.test(text) || tokens.some((x) => x.startsWith('licen'));
     if (adWord && licWord) hit('advertising_licence', 'advertising+licence');
@@ -410,7 +407,7 @@ export function checkNumbers(journal, text, opts = {}) {
 }
 
 // ---- N-2 ------------------------------------------------------------------------------------------------------------------------------
-const canonOfString = (s) => { const t = extractNumbers(String(s ?? '').trim(), { strict: false }); return t.length === 1 ? t[0].canon : null; };
+const canonOfString = (s) => { const t = extractNumbers(String(s ?? '').trim(), { strict: false, pieces: false }); return t.length === 1 ? t[0].canon : null; };
 /** recompute(journal, formulas) -> { ok, checked, mismatches:[{label, claimed, recomputed?, detail}] }
  *  formulas = [{ args: <hq__compute arguments>, claimed: '12,070.59', label? }]. The journal's own compute events that carry `inputs` are re-run too
  *  (a recorded result / hash that does not reproduce is a mismatch) unless an event says `recompute:false`. Arithmetic is lib/compute.mjs only. */
