@@ -124,6 +124,27 @@ class ReviewRegressions(unittest.TestCase):
         r = self.run_x(d, "docx", env={"BASHT_OFFICE_NO_KERNEL_SANDBOX": "1", "OFFICE_REQUIRE_SANDBOX": "audit-hook-only"})
         self.assertEqual(r["sandbox"]["level"], "audit-hook-only")
 
+    def test_nothing_is_read_inside_a_document_before_the_isolation_is_proven(self):
+        """Owner decision (2026-12-02), no exceptions: the Python PARENT does not look inside a document either (zip directory, OLE header,
+        PDF tail) until a worker has shown the required isolation. On an unconfined host every document kind, valid or hostile, gets the
+        same answer, never the verdict its structure would have earned (which would prove the parent had read it)."""
+        unconfined = {"BASHT_OFFICE_NO_KERNEL_SANDBOX": "1"}
+        downgrade = {**unconfined, "OFFICE_REQUIRE_SANDBOX": "audit-hook-only"}
+        cases = {
+            "docx": self.write("junk.docx", b"PK\x03\x04" + b"\x00" * 64),                       # a zip header with no directory: corrupt
+            "xlsx": self.write("junk.xlsx", b"PK\x03\x04" + os.urandom(64)),
+            "xls": self.write("junk.xls", bytes.fromhex("d0cf11e0a1b11ae1") + b"\x00" * 600),     # an OLE header with nothing behind it
+            "pdf": self.write("polyglot.pdf", b"%PDF-1.7\n" + b"PK\x03\x04" + b"\x00" * 64),     # a PDF/ZIP polyglot: unsafe on its structure
+        }
+        for kind, path in cases.items():
+            with self.subTest(kind=kind):
+                r = self.run_x(path, kind, env=unconfined)
+                self.assertEqual((r["ok"], r["error"], r["reason"]), (False, "engine_unavailable", "sandbox_required"))
+                # the same file with the downgrade is judged on its structure: that verdict is what must NOT leak before the proof
+                v = self.run_x(path, kind, env=downgrade)
+                self.assertNotEqual(v.get("reason"), "sandbox_required")
+                self.assertNotIn(v["error"], (None, "engine_unavailable"), "the fixture must be refused on its structure when it may be read")
+
     def test_poc_in_a_real_worker_after_the_window(self):
         """The reviewer's poc_worker.py, inside the worker: the escape file must not appear."""
         d = tempfile.mkdtemp(prefix="bx-poc-", dir=self.tmp)

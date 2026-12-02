@@ -800,6 +800,18 @@ def required_sandbox():
 SANDBOX_KEYS = ("auditHook", "dlopenClosed", "noNewPrivs", "seccomp", "landlock", "uid")
 
 
+def prove_sandbox(python, tmp, deadline):
+    """Owner decision (2026-12-02), no exceptions: this parent does not look INSIDE a document either (zip directory, XML parts, OLE
+    streams, PDF tail) until a real worker has just shown the required isolation on this host. A probe worker never reads a document;
+    its answer is the level it actually installed (landlock + seccomp = kernel). Lower than required: refuse (reason sandbox_required)."""
+    need = required_sandbox()
+    wout = os.path.join(tmp, "probe-out")
+    os.mkdir(wout, 0o700)
+    r = run_worker(python, {"kind": "probe", "src": "", "out": wout, "tmp": tmp, "deadline_s": 30}, tmp, min(deadline, now() + 40))
+    if SANDBOX_RANK[sandbox_summary(r.get("sandbox"))["level"]] < SANDBOX_RANK[need]:
+        raise Reject("sandbox_required")
+
+
 def sandbox_summary(sb):
     sb = sb if isinstance(sb, dict) else {}
     out = {k: sb.get(k) for k in SANDBOX_KEYS}
@@ -874,6 +886,11 @@ def extract(a):
             raise Reject("busy")
         tmp = tempfile.mkdtemp(prefix="bx-")
         os.chmod(tmp, 0o700)
+        if kind not in TEXT_KINDS:
+            # before ANY look inside the document: no isolation proven here = nothing is analysed (the same on the upload and the re-read path)
+            if not a.python or not os.access(a.python, os.X_OK):
+                raise Reject("engine_unavailable")
+            prove_sandbox(a.python, tmp, deadline)
         try:
             src, sha, size = private_copy(a.input, tmp, kind)
         except OSError:                           # missing, a symlink (O_NOFOLLOW), a directory, unreadable

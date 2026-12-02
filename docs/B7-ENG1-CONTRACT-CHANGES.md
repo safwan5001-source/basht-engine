@@ -21,9 +21,10 @@ Each item: what was built, why. None is imposed on another package silently; ite
    kept. Any other non-UTF-8 text is refused `unsupported_type`; NUL bytes outside UTF-16 are binary. `not_utf8_text` is no longer emitted
    by the bridge. **API/WEB**: show `transcoded` ("converted to UTF-8"); it is not a coverage loss.
 9. **Text warning threshold.** 55,000 characters for text kinds as for PDF (§2.3 states it for PDF), so the warning is conservative.
-10. **PDF without the pre-check library.** If clawpdf cannot be loaded from the OpenClaw installation, PDF uploads answer 503
-    `engine_unavailable` and `pdf` is left out of `attachments.files.kinds`, rather than accepting a PDF whose truncation cannot be told
-    (§0: no silent truncation).
+10. **PDF without the confined extractor (superseded 2026-12-02, owner decision).** There is no PDF pre-check library any more. A PDF is read only
+    by the confined extractor; where it is not available under the required isolation, PDF uploads answer 503 `engine_unavailable` and `pdf`
+    is left out of `attachments.files.kinds` (§0: no silent truncation). A PDF's pages, text layer and warnings come from the extractor's meta, and the model
+    receives its derived text (never the PDF itself).
 11. **Scanned PDF.** Warned `scanned_images_only` (§2.3 wording; the lab's `scanned_unreadable` is not emitted because the bridge does not
     know whether the model has vision). With an extractor reporting `ocr: true`, the extractor is called with `kind:"pdf"` and its OCR text
     is sent as `doc-<n>.md` instead of the PDF (`files.ocr.v1` advertised only then). **ENG-2**: support `kind:"pdf"`.

@@ -1,9 +1,8 @@
-// B7 (CONTRACT §1, §2.3): the byte sniff (closed list of kinds, bytes over names), the text and PDF pre-checks, the Extract shape.
-// The PDF pre-check runs against a fake clawpdf always, and against the REAL clawpdf when it can be found (the engine's installation,
-// or BASHT_TEST_CLAWPDF_DIR); fixtures are built at run time.
+// B7 (CONTRACT §1, §2.3): the byte sniff (closed list of kinds, bytes over names), the text pre-check, the Extract shape. There is no
+// PDF pre-check here any more: a PDF is read ONLY by the confined extractor (src/files-pdf-confined.test.mjs, tools/office/tests).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ENGINE_MAX_CHARS, TEXT_WARN_CHARS, WARNING_CODES, cleanExtract, defaultClawpdfDirs, findClawpdfUrl, loadClawpdf, precheckPdf, precheckPdfIsolated, precheckText, sniffKind, zipNames } from "./files-precheck.js";
+import { ENGINE_MAX_CHARS, TEXT_WARN_CHARS, WARNING_CODES, cleanExtract, precheckText, sniffKind, zipNames } from "./files-precheck.js";
 import { docx, makeOle, makePdf, makeZip, pptx, xlsx } from "./fixtures/files-fixtures.mjs";
 
 const B = (s) => Buffer.from(s);
@@ -66,49 +65,4 @@ test("cleanExtract keeps the closed Extract shape only (unknown codes and fields
   assert.deepEqual(cleanExtract(null, "docx"), { kind: "docx", truncated: false, warnings: [] });
   assert.equal(cleanExtract({ nextCursor: "../../etc" }, "docx").nextCursor, undefined);
   assert.equal(WARNING_CODES.length, 13); assert.ok(WARNING_CODES.includes("transcoded"));
-});
-
-/** A fake clawpdf: pages of text ("" = no text layer). */
-const fakeLib = (pages, { fail } = {}) => ({
-  async openPdf() {
-    if (fail) throw Object.assign(new Error(fail === "password" ? "PDF requires a password" : "bad xref"), { name: fail === "password" ? "PdfPasswordError" : "PdfFormatError" });
-    return { pageCount: pages.length, getPageText: (n) => pages[n - 1], destroy() {} };
-  },
-});
-
-test("PDF pre-check (fake clawpdf): pages_truncated over 20 pages, text_truncated from 55,000 chars, scanned_images_only without a text layer", async () => {
-  const pdf = makePdf(["x"]);
-  assert.deepEqual((await precheckPdf(pdf, fakeLib(["hello"]))).extract, { kind: "pdf", truncated: false, warnings: [], pages: 1, pagesRead: 1, chars: 5, charsRead: 5, textLayer: "full" });
-  const thirty = (await precheckPdf(pdf, fakeLib(Array(30).fill("page")))).extract;
-  assert.deepEqual([thirty.pages, thirty.pagesRead, thirty.warnings, thirty.truncated], [30, 20, ["pages_truncated"], true]);
-  const big = (await precheckPdf(pdf, fakeLib(Array(10).fill("y".repeat(6000))))).extract;
-  assert.deepEqual([big.chars, big.charsRead, big.warnings], [60000, 60000, ["text_truncated"]]);
-  const scan = (await precheckPdf(pdf, fakeLib(Array(25).fill("")))).extract;
-  assert.deepEqual([scan.textLayer, scan.warnings], ["none", ["pages_truncated", "scanned_images_only"]]);
-  const mixed = (await precheckPdf(pdf, fakeLib(["a", "", "b"]))).extract;
-  assert.deepEqual([mixed.textLayer, mixed.warnings], ["partial", ["scanned_images_only"]], "text pages + a scanned page: flagged, never complete (Codex P2)");
-  assert.deepEqual(await precheckPdf(pdf, fakeLib([], { fail: "password" })), { error: "encrypted" });
-  assert.deepEqual(await precheckPdf(pdf, fakeLib([], { fail: "format" })), { error: "corrupt" });
-  assert.deepEqual(await precheckPdf(pdf, fakeLib([])), { error: "corrupt" });
-});
-
-const clawDirs = process.env.BASHT_TEST_CLAWPDF_DIR ? [process.env.BASHT_TEST_CLAWPDF_DIR, ...defaultClawpdfDirs()] : defaultClawpdfDirs();
-const realLib = await loadClawpdf(clawDirs);
-test("PDF pre-check with the REAL clawpdf (the engine's own library): run-time fixtures", { skip: realLib ? false : "clawpdf not installed here (set BASHT_TEST_CLAWPDF_DIR)" }, async () => {
-  const one = (await precheckPdf(makePdf(["hello world"]), realLib)).extract;
-  assert.deepEqual([one.pages, one.textLayer, one.warnings], [1, "full", []]);
-  const many = (await precheckPdf(makePdf(Array.from({ length: 30 }, (_, i) => `page ${i + 1}`)), realLib)).extract;
-  assert.deepEqual([many.pages, many.pagesRead, many.warnings], [30, 20, ["pages_truncated"]]);
-  const lines = Array.from({ length: 60 }, () => "w".repeat(95)).join("\n"); // ~5,700 chars a page
-  const dense = (await precheckPdf(makePdf(Array(12).fill(lines)), realLib)).extract;
-  assert.ok(dense.chars >= 55_000, String(dense.chars)); assert.deepEqual(dense.warnings, ["text_truncated"]);
-  const scan = (await precheckPdf(makePdf(["", "", ""]), realLib)).extract;
-  assert.deepEqual([scan.textLayer, scan.warnings], ["none", ["scanned_images_only"]]);
-  assert.deepEqual(await precheckPdf(Buffer.from("%PDF-1.4\ngarbage"), realLib), { error: "corrupt" });
-  // the production path: the same library in a worker thread (review fix 9), a 2,000-page PDF built at run time
-  const url = findClawpdfUrl(clawDirs);
-  assert.ok(url);
-  const huge = (await precheckPdfIsolated(makePdf(Array.from({ length: 2000 }, (_, i) => `p${i}`)), url)).extract;
-  assert.deepEqual([huge.pages, huge.pagesRead, huge.warnings], [2000, 20, ["pages_truncated"]]);
-  assert.deepEqual(await precheckPdfIsolated(Buffer.from("%PDF-1.4\ngarbage"), url), { error: "corrupt" });
 });

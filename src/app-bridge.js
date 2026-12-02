@@ -481,7 +481,6 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   // counting reads over the persistent link (runs). No TTS call, no write.
   const runsProbe = createRunsProbe({ link, now });
   router.get("/status", async (_req, res) => {
-    if (filesOpen()) await filesService.pdfReady(); // the advertised kinds say whether PDF can be pre-checked (loaded once)
     const guard = readVoiceGuard(configPath, { stateDir });
     const version = link?.serverVersion?.() ?? null;
     res.json({

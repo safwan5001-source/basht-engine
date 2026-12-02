@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { FOOTER_MAX_CHARS, FOOTER_RE, buildFooter, createFilesService } from "./app-bridge-files.js";
 import { STAGED_TTL_MS, createFilesStore } from "./files-store.js";
-import { decodeText, precheckPdfIsolated, precheckText, sniffKind, textForSend } from "./files-precheck.js";
+import { decodeText, precheckText, sniffKind, textForSend } from "./files-precheck.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const tmp = (p = "basht-rv-") => fs.mkdtempSync(path.join(os.tmpdir(), p));
@@ -44,7 +44,7 @@ test("fix 1 (route, UV_THREADPOOL_SIZE=1, busy pool, repeated): a client cutting
     import express from "express";
     import { createFilesService, registerFileRoutes } from ${JSON.stringify(pathToFileURL(path.join(HERE, "app-bridge-files.js")).href)};
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "basht-rv-route-"));
-    const service = createFilesService({ stateDir: dir, sweeper: false, pdfLib: null });
+    const service = createFilesService({ stateDir: dir, sweeper: false });
     const app = express(); const r = express.Router();
     registerFileRoutes(r, { service, isOpen: () => true, closed: (res) => res.status(404).end(), hashMatchesSignature: () => true, signatureRejected: (res) => res.status(401).end() });
     app.use(r);
@@ -94,7 +94,7 @@ test("fix 3: buildFooter <= 900 characters with 3 Office files full of warnings;
 test("fix 8: a staged file held by a send survives the sweeper past its expiry until the send is answered; expiry checked once at prepare", async () => {
   let t = 1_000_000_000;
   const dir = tmp();
-  const svc = createFilesService({ stateDir: dir, now: () => t, sweeper: false, pdfLib: null });
+  const svc = createFilesService({ stateDir: dir, now: () => t, sweeper: false });
   const st = svc.store;
   const w = st.beginUpload(); await w.append(Buffer.from("held text")); const fin = w.finish();
   st.commitStaged({ id: fin.id, kind: "txt", size: fin.size, sha256: fin.sha256, extract: { kind: "txt", truncated: false, warnings: [] } });
@@ -119,7 +119,7 @@ test("fix 8: a staged file held by a send survives the sweeper past its expiry u
 
 test("fix 5: the message-total rule — native kinds count their ORIGINAL size (also when transcoded), Office the derived text sent", async () => {
   const dir = tmp();
-  const svc = createFilesService({ stateDir: dir, sweeper: false, pdfLib: null });
+  const svc = createFilesService({ stateDir: dir, sweeper: false });
   const st = svc.store;
   const cp = Buffer.from([0xc7, 0xe1, 0xd3, 0xe1, 0xc7, 0xe3, 0x2c, 0x31, 0x0a]); // Windows-1256 "السلام,1"
   const w = st.beginUpload(); await w.append(cp); const fin = w.finish();
@@ -152,37 +152,6 @@ test("encodings: BOM -> UTF-8/UTF-16, else strict UTF-8, else plausible Windows-
   }
   for (const bad of [Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x20, 0xe0]), Buffer.from([0xff, 0xfe, 0x41]), Buffer.concat([Buffer.from("MZ"), Buffer.alloc(30)]), Buffer.from([0x41, 0x01, 0xc7, 0xe1, 0xd3])]) {
     assert.deepEqual(sniffKind(bad, "txt"), { error: "unsupported_type" }, bad.toString("hex"));
-  }
-});
-
-test("fix 9: the PDF pre-check runs in a worker: a stalling PDF is ended at the timeout (corrupt) and the event loop keeps running", async () => {
-  const dir = tmp();
-  const lib = path.join(dir, "fake-clawpdf.mjs");
-  // a fake library: a PDF carrying %SLOW makes it spin for ever (what a crafted PDF could do to PDFium); %BOOM throws at load
-  fs.writeFileSync(lib, `export async function openPdf(u8) {
-    const s = Buffer.from(u8).toString("latin1");
-    if (s.includes("%SLOW")) { for (;;) { /* stall */ } }
-    return { pageCount: s.includes("%MANY") ? 40 : 1, getPageText: () => (s.includes("%SCAN") ? "" : "text"), destroy() {} };
-  }`);
-  const url = pathToFileURL(lib).href;
-  let ticks = 0; const iv = setInterval(() => { ticks++; }, 20);
-  const t0 = Date.now();
-  const r = await precheckPdfIsolated(Buffer.from("%PDF-1.4 %SLOW"), url, { timeoutMs: 500 });
-  clearInterval(iv);
-  assert.deepEqual(r, { error: "corrupt", timedOut: true });
-  assert.ok(Date.now() - t0 < 5000);
-  assert.ok(ticks >= 10, `the main loop kept running (${ticks} ticks)`);
-  assert.deepEqual((await precheckPdfIsolated(Buffer.from("%PDF-1.4 %MANY"), url)).extract.warnings, ["pages_truncated"]);
-  assert.deepEqual((await precheckPdfIsolated(Buffer.from("%PDF-1.4 %SCAN"), url)).extract.warnings, ["scanned_images_only"]);
-  assert.deepEqual(await precheckPdfIsolated(Buffer.from("%PDF-1.4"), pathToFileURL(path.join(dir, "missing.mjs")).href), { error: "engine_unavailable" });
-  // through the service: the default path is the worker (a module URL), bounded by pdfTimeoutMs
-  const svc = createFilesService({ stateDir: dir, sweeper: false, pdfLib: url, pdfTimeoutMs: 500 });
-  const st = svc.store;
-  for (const [body, want] of [["%PDF-1.4 %SLOW", { error: "corrupt" }], ["%PDF-1.4 ok", null]]) {
-    const w = st.beginUpload(); await w.append(Buffer.from(body)); w.finish();
-    const got = await svc.inspect(w.partPath, null);
-    if (want) assert.deepEqual(got, want); else assert.equal(got.kind, "pdf");
-    await w.abort();
   }
 });
 

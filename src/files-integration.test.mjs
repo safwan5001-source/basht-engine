@@ -16,7 +16,7 @@ import express from "express";
 import { createAppBridge } from "./app-bridge.js";
 import { FOOTER_RE, footerCoverage, footerLine } from "./app-bridge-files.js";
 import { createFilesDeps, filesStagedSweepMode, startFilesSweepers } from "./files-wiring.js";
-import { OPEN_GATE, fakeLink, fakePdfLib, fakeWriteLink } from "./fixtures/files-bridge-fixtures.mjs";
+import { OPEN_GATE, fakeLink, fakeWriteLink } from "./fixtures/files-bridge-fixtures.mjs";
 import { makePdf, xlsx } from "./fixtures/files-fixtures.mjs";
 
 const APP_TOKEN = "synthetic-app-token-0123456789abcdef0123";
@@ -73,7 +73,7 @@ async function serve(router) {
 async function wired({ env = { BASHT_THREADS: "on", BASHT_FILES: "on" }, extractor, deps } = {}) {
   const stateDir = tmp("basht-int-state-"); const workspaceDir = tmp("basht-int-ws-");
   const c = common(stateDir, workspaceDir, env);
-  const filesDeps = deps ?? { ...createFilesDeps({ env, stateDir, workspaceDir, ...(extractor !== undefined ? { extractor } : {}) }), pdfLib: fakePdfLib, sweeper: false };
+  const filesDeps = deps ?? { ...createFilesDeps({ env, stateDir, workspaceDir, ...(extractor !== undefined ? { extractor } : {}) }), sweeper: false };
   const router = createAppBridge({ ...c, filesDeps });
   const s = await serve(router);
   return { ...s, router, stateDir, workspaceDir, writeLink: c.writeLink, link: c.link, staging: path.join(stateDir, "app-staging"), store: path.join(stateDir, "app-files") };
@@ -157,7 +157,7 @@ test("flag off: the bridge wired like server.js has the same route table and /st
 test("files.v1 only behind the threads readiness gate (fail closed): closed, throwing, absent gate or missing taint mark = no files", async () => {
   const stateDir = tmp("basht-int-gate-"); const ws = tmp("basht-int-gatews-");
   const env = { BASHT_THREADS: "on", BASHT_FILES: "on" };
-  const deps = { ...createFilesDeps({ env, stateDir, workspaceDir: ws, extractor: fakeExtractor() }), pdfLib: fakePdfLib, sweeper: false };
+  const deps = { ...createFilesDeps({ env, stateDir, workspaceDir: ws, extractor: fakeExtractor() }), sweeper: false };
   const gates = {
     closed: { isOpen: () => false, reason: () => "not_verified_yet", status: () => ({ state: "failed", verified: false, reason: "not_verified_yet", checks: [] }) },
     throwing: { isOpen: () => { throw new Error("x"); }, reason: () => null, status: () => ({ state: "failed", verified: false, reason: null, checks: [] }) },

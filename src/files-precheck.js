@@ -1,17 +1,14 @@
 // BASHT app files (B7, CONTRACT §1 and §2.3): what an uploaded document IS (by its bytes, never by its name or declared type) and how
 // much of it the engine will read (the pre-check), as the closed `Extract` shape. Pure helpers over a file path; no network, no
-// child process, no logging. The PDF pre-check uses clawpdf, the PDFium WASM library the engine itself extracts PDFs with (lab L3:
-// predictions matched the engine's own notices 7/7), loaded from the engine's installation, never bundled here.
+// child process, no logging. A PDF is NOT parsed here (owner decision, 2026-12-02: no untrusted document is analysed outside the
+// confined extractor): it is only recognised by its magic bytes; its pages, text layer and text come from the extractor (tools/office),
+// which refuses to open anything unless the required isolation is proven.
 import fs from "node:fs";
-import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { Worker } from "node:worker_threads";
 import { KINDS, OFFICE_KINDS } from "./files-store.js";
 
 /** The engine's caps (OpenClaw 2026.11.10: DEFAULT_INPUT_FILE_MAX_CHARS, INBOUND_FILE_EXTRACTION_DEFAULT_MAX_PAGES). */
 export const ENGINE_MAX_CHARS = 60_000;
-export const ENGINE_PDF_MAX_PAGES = 20;
-/** clawpdf counts more characters than the engine's page assembly (lab L3): from this many on, the text MAY be cut. */
+/** The engine's text counting is generous (lab L3): from this many characters on, a text MAY be cut. */
 export const TEXT_WARN_CHARS = 55_000;
 export const WARNING_CODES = Object.freeze(["text_truncated", "pages_truncated", "rows_truncated", "sheets_truncated", "scanned_unreadable", "scanned_images_only",
   "ocr_used", "not_utf8_text", "formulas_uncached", "hidden_content", "external_links_ignored", "dde_neutralised",
@@ -157,97 +154,4 @@ export function precheckText(buf, kind) {
   if (d.transcoded) warnings.push("transcoded");
   if (chars >= TEXT_WARN_CHARS) warnings.push("text_truncated");
   return { extract: cleanExtract({ warnings, chars, charsRead: Math.min(chars, ENGINE_MAX_CHARS) }, kind) };
-}
-
-/** Where clawpdf can be: a resolvable package, else under the engine's global installation (npm -g nests its dependencies). */
-export function defaultClawpdfDirs() {
-  const roots = [path.join(path.dirname(process.execPath), "..", "lib", "node_modules", "openclaw"), "/usr/local/lib/node_modules/openclaw", "/usr/lib/node_modules/openclaw"];
-  return [...new Set(roots.flatMap((r) => [path.join(r, "node_modules", "clawpdf"), path.join(r, "..", "clawpdf")]))];
-}
-
-/** The clawpdf module ({openPdf}) or null. Tried once per call; the caller caches. */
-export async function loadClawpdf(dirs = defaultClawpdfDirs()) {
-  try { const m = await import("clawpdf"); if (typeof m.openPdf === "function") return m; } catch { /* not resolvable from here */ }
-  for (const d of dirs) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8"));
-      if (pkg?.name !== "clawpdf") continue;
-      const entry = pkg.exports?.["."]?.import ?? pkg.exports?.["."]?.default ?? pkg.module ?? pkg.main;
-      if (typeof entry !== "string") continue;
-      const m = await import(pathToFileURL(path.join(d, entry)).href);
-      if (typeof m.openPdf === "function") return m;
-    } catch { /* next */ }
-  }
-  return null;
-}
-
-/** The URL of clawpdf's module entry (for the worker), or null. Nothing is imported here. */
-export function findClawpdfUrl(dirs = defaultClawpdfDirs()) {
-  try { const u = import.meta.resolve?.("clawpdf"); if (typeof u === "string" && u.startsWith("file:")) return u; } catch { /* not resolvable from here */ }
-  for (const d of dirs) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8"));
-      if (pkg?.name !== "clawpdf") continue;
-      const entry = pkg.exports?.["."]?.import ?? pkg.exports?.["."]?.default ?? pkg.module ?? pkg.main;
-      if (typeof entry !== "string" || !fs.statSync(path.join(d, entry)).isFile()) continue;
-      return pathToFileURL(path.join(d, entry)).href;
-    } catch { /* next */ }
-  }
-  return null;
-}
-
-export const PDF_PRECHECK_TIMEOUT_MS = 20_000;
-/**
- * Review fix 9: precheckPdf in a worker thread (module `libUrl`, i.e. clawpdf), bounded: after `timeoutMs` the worker is terminated and
- * the answer is {error:"corrupt"} (a PDF that cannot be pre-checked in time is not accepted); a worker that dies or cannot load the
- * library: {error:"engine_unavailable"}. The bytes are copied once into the worker (transferred, not shared).
- */
-export function precheckPdfIsolated(buf, libUrl, { timeoutMs = PDF_PRECHECK_TIMEOUT_MS } = {}) {
-  return new Promise((resolve) => {
-    const ab = new Uint8Array(buf).buffer; // a private copy, transferred to the worker
-    let done = false; let timer = null;
-    let w;
-    const finish = (r) => { if (done) return; done = true; clearTimeout(timer); w?.terminate().catch(() => {}); resolve(r); };
-    try {
-      w = new Worker(new URL("./files-precheck-worker.js", import.meta.url), { workerData: { libUrl, buf: ab }, transferList: [ab],
-        resourceLimits: { maxOldGenerationSizeMb: 256 }, stdout: true, stderr: true });
-    } catch { finish({ error: "engine_unavailable" }); return; }
-    timer = setTimeout(() => finish({ error: "corrupt", timedOut: true }), timeoutMs);
-    timer.unref?.();
-    w.once("message", (r) => finish(r && (r.extract || r.error) ? r : { error: "engine_unavailable" }));
-    w.once("error", () => finish({ error: "engine_unavailable" }));
-    w.once("exit", () => finish({ error: "engine_unavailable" }));
-  });
-}
-
-/**
- * The PDF pre-check (lab bin/precheck.mjs, ported): pages, the first ENGINE_PDF_MAX_PAGES pages' text, the text layer. Returns
- * {extract} or {error: encrypted | corrupt}. Warnings: pages_truncated (> 20 pages), text_truncated (>= 55,000 characters, clawpdf
- * counting), scanned_images_only (no text layer on some or all pages: a text-only model gets nothing for them, a vision model only page images).
- */
-export async function precheckPdf(buf, lib) {
-  let pdf;
-  try { pdf = await lib.openPdf(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)); } catch (err) {
-    return refuse(/password/i.test(`${err?.name} ${err?.message}`) ? "encrypted" : "corrupt");
-  }
-  try {
-    const pages = pdf.pageCount;
-    if (!Number.isSafeInteger(pages) || pages < 1) return refuse("corrupt");
-    const pagesRead = Math.min(pages, ENGINE_PDF_MAX_PAGES);
-    let chars = 0; let withText = 0;
-    for (let n = 1; n <= pagesRead; n++) {
-      let t = "";
-      try { t = typeof pdf.getPageText === "function" ? pdf.getPageText(n) : pdf.text({ pages: [n] }); } catch { t = ""; }
-      chars += t.length; if (t.trim()) withText += 1;
-    }
-    const textLayer = withText === 0 ? "none" : withText === pagesRead ? "full" : "partial";
-    const warnings = [];
-    if (pages > ENGINE_PDF_MAX_PAGES) warnings.push("pages_truncated");
-    if (chars >= TEXT_WARN_CHARS) warnings.push("text_truncated");
-    // some pages (or all) have no text: a text-only model gets nothing for them. A MIXED document (text cover + scanned pages) is flagged too, never "complete" (Codex P2)
-    if (textLayer !== "full") warnings.push("scanned_images_only");
-    return { extract: cleanExtract({ warnings, pages, pagesRead, chars, charsRead: Math.min(chars, ENGINE_MAX_CHARS), textLayer }, "pdf") };
-  } catch { return refuse("corrupt"); } finally {
-    try { if (pdf?.[Symbol.asyncDispose]) await pdf[Symbol.asyncDispose](); else pdf?.destroy?.(); } catch { /* gone */ }
-  }
 }

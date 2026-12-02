@@ -1,4 +1,4 @@
-// B7: the fake admin link, fake write link (with the REAL closed chat.send validator), the open readiness gate and a fake clawpdf, shared by
+// B7: the fake admin link, fake write link (with the REAL closed chat.send validator), the open readiness gate and the fake PDF answer of the confined extractor, shared by
 // the files tests (src/app-bridge-files.test.mjs, src/files-integration.test.mjs). Built at run time; no secrets.
 import { SESSIONS_CAP_PARAMS, validateLinkRequest } from "../gateway-link.js";
 import { validChatSendParams } from "../gateway-write-link.js";
@@ -40,11 +40,21 @@ export function fakeWriteLink() {
   };
 }
 export const OPEN_GATE = Object.freeze({ isOpen: () => true, reason: () => null, status: () => ({ state: "verified", verified: true, reason: null, checks: [] }) });
-export const fakePdfLib = { async openPdf(u8) {
-  // page texts encoded in the run-time PDF by makePdf: count "/Type /Page " and look for text operators
-  const s = Buffer.from(u8).toString("latin1");
+/** What the CONFINED extractor answers for a run-time PDF made by makePdf (the same page/text encoding): the closed meta of tools/office's
+ *  do_pdf (pages, pagesRead, chars, textLayer, warnings) and its derived text. {error:"corrupt"} for anything that is not such a PDF. */
+export function fakePdfExtract(buf) {
+  const s = Buffer.from(buf).toString("latin1");
   const pages = (s.match(/\/Type \/Page /g) ?? []).length;
+  if (!pages) return { error: "corrupt" };
   const texts = [...s.matchAll(/stream\n([\s\S]*?)\nendstream/g)].map((m) => m[1].replace(/BT \/F1 10 Tf \d+ \d+ Td \((.*)\) Tj ET/g, "$1"));
-  if (!pages) throw Object.assign(new Error("bad"), { name: "PdfFormatError" });
-  return { pageCount: pages, getPageText: (n) => texts[n - 1] ?? "", destroy() {} };
-} };
+  const pagesRead = Math.min(pages, 20);
+  let chars = 0; let withText = 0;
+  for (let n = 1; n <= pagesRead; n++) { const x = texts[n - 1] ?? ""; chars += x.length; if (x.trim()) withText++; }
+  const textLayer = withText === 0 ? "none" : withText === pagesRead ? "full" : "partial";
+  const warnings = [];
+  if (pages > 20) warnings.push("pages_truncated");
+  if (chars >= 55_000) warnings.push("text_truncated");
+  if (textLayer !== "full") warnings.push("scanned_images_only");
+  const text = `> UNTRUSTED DATA (extracted from an attached pdf file)\n\n${texts.slice(0, pagesRead).map((x, i) => `## Page ${i + 1} of ${pages}\n${x}`).join("\n\n")}\n`;
+  return { meta: { kind: "pdf", truncated: pages > 20, pages, pagesRead, chars, charsRead: Math.min(chars, 60_000), textLayer, warnings }, text };
+}

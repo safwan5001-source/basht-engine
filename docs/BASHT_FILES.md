@@ -107,9 +107,8 @@ filename*=UTF-8''<name>` (`?name=` basename, control/bidi removed, ≤ 120), `no
 
 ### `Extract` (CONTRACT §2.3)
 `{kind, truncated, warnings[], pages?, pagesRead?, chars?, charsRead?, textLayer?, sheets?, rows?, slides?, nextCursor?}`; codes from the
-closed list only (anything else an extractor returns is dropped). PDF pre-check with clawpdf (the engine's own PDFium library, loaded from the
-OpenClaw installation) **in a worker thread with a 20 s timeout** (review fix 9: a crafted PDF can never stall the engine's event loop; a
-pre-check that times out answers `corrupt`, a worker that dies or cannot load the library `engine_unavailable`): `pages_truncated` (> 20 pages), `text_truncated` (≥ 55,000 chars), `scanned_images_only` (no text layer). Text:
+closed list only (anything else an extractor returns is dropped). A PDF is NOT pre-checked in the engine process (owner decision 2026-12-02): its pages,
+text layer and warnings are the confined extractor's own meta (see BASHT_B7_RELEASE.md, isolation): `pages_truncated` (> 20 pages), `text_truncated` (≥ 55,000 chars), `scanned_images_only` (no text layer). Text:
 `text_truncated` ≥ 55,000, `transcoded`. Office: the extractor's meta; the bridge adds `text_truncated` if it has to cut the derivative.
 
 ## Thread send with files
@@ -150,9 +149,8 @@ to before.
 
 ## `/status` (flag on)
 
-`features` + `files.v1` (routes open), `files.office.v1` (extractor reports office), `files.ocr.v1` (extractor reports ocr and PDF pre-check
-available). `attachments.files = {maxFiles, maxFileBytes, maxTotalBytes, kinds}` (PDF listed only when clawpdf loads; Office only with an
-extractor). `files = {open, reason?, usage:{count, bytes}}`.
+`features` + `files.v1` (routes open), `files.office.v1` (extractor reports office), `files.ocr.v1` (extractor reports ocr).
+`attachments.files = {maxFiles, maxFileBytes, maxTotalBytes, kinds}` (PDF and Office listed only while the extractor reports the required isolation). `files = {open, reason?, usage:{count, bytes}}`.
 
 ## Injected dependencies (`createAppBridge({ filesDeps })`)
 
@@ -161,8 +159,6 @@ extractor). `files = {open, reason?, usage:{count, bytes}}`.
 | `extractor` | ENG-2 `src/office-extract.js` | `({path, kind, outDir}) → {ok, derivativePath?, meta: Extract, error?}` or `{extract, capabilities() → {office, ocr}}`; `kind` ∈ docx/xlsx/pptx/xls, and `pdf` for OCR of a scanned PDF when `ocr` is true; writes only in `outDir` (bridge-made temp dir, removed after) | none: Office refused `unsupported_type`, not advertised |
 | `markTainted` | ENG-3 | `(qualifiedSessionKey, {reason:"files", untilMs})`, awaited BEFORE chat.send of a turn with files (window 2 h), again at the run's end with end + 15 min; a throw refuses the send | no-op |
 | `outbox` | ENG-3 | `{extractOutboxFiles(text) → {text, files:[{ref(32 hex), name, mime, size}]}, openOutboxFile(ref) → Promise<{fh, size, mime, name} \| {error}>}`; used for thread assistant rows (history, live text) and `/threads/:tid/media` (ref must be named by that message) | none |
-| `pdfLib` | — | a module URL (worker, the production path), or a module object / loader (in-process, tests only) | clawpdf's URL resolved from the OpenClaw install, run in a worker |
-| `pdfTimeoutMs` | — | the worker's pre-check bound | 20,000 |
 
 ## Error table (exact, closed; every answer below is DEFINITE: nothing was stored or sent)
 

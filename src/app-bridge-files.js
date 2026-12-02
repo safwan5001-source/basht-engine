@@ -17,7 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ID_RE, KINDS, NATIVE_KINDS, OFFICE_KINDS, createFilesStore, publicMeta, sendBytesOf } from "./files-store.js";
-import { PDF_PRECHECK_TIMEOUT_MS, WARNING_CODES, cleanExtract, findClawpdfUrl, precheckPdf, precheckPdfIsolated, precheckText, readAll, sniffKind, textForSend } from "./files-precheck.js";
+import { WARNING_CODES, cleanExtract, precheckText, readAll, sniffKind, textForSend } from "./files-precheck.js";
 import { CURSOR_RE as EXTRACT_CURSOR_RE } from "./office-extract.js";
 
 export const FILES_FLAG = "BASHT_FILES";
@@ -176,27 +176,19 @@ const EXTRACT_INTERNAL = new Set(["bad_cursor", "aborted"]);
 
 /**
  * The files service (store + validation + send preparation), shared by the /files routes and the thread send.
- * @param {{ stateDir: string, extractor?: any, pdfLib?: any | (() => Promise<any>), now?: () => number, log?: any, store?: any,
+ * @param {{ stateDir: string, extractor?: any, now?: () => number, log?: any, store?: any,
  *           sweeper?: boolean, extractWaitMs?: number }} o
  *   extractor: ENG-2's src/office-extract.js — a function ({path, kind, outDir}) => {ok, derivativePath?, meta, error?}, or an object
  *     { extract(same), capabilities() => {office, ocr} }. Absent: Office kinds are refused (unsupported_type), files.office.v1 is not
- *     advertised. pdfLib: the clawpdf module or a loader; absent: loaded from the engine's installation (src/files-precheck.js).
+ *     advertised. A PDF is a document like the Office kinds (owner decision, 2026-12-02): it is opened ONLY by this extractor (under the
+ *     isolation it proved), so PDF is accepted and advertised only while `caps().office` holds; nothing else in the engine parses it.
  */
-export function createFilesService({ stateDir, extractor, pdfLib, now = Date.now, log, store, sweeper = true, extractWaitMs = EXTRACT_WAIT_MS,
-  pdfTimeoutMs = PDF_PRECHECK_TIMEOUT_MS }) {
+export function createFilesService({ stateDir, extractor, now = Date.now, log, store, sweeper = true, extractWaitMs = EXTRACT_WAIT_MS }) {
   const st = store ?? createFilesStore({ stateDir, now, log });
   st.init();
   if (sweeper) st.startSweeper();
   const ex = normaliseExtractor(extractor);
   const slot = createSlot();
-  // Review fix 9: by default (and whenever `pdfLib` is a module URL) the pre-check runs in a worker thread with a timeout; an injected
-  // module object or loader (tests) runs in this thread.
-  const pdfUrl = typeof pdfLib === "string" ? pdfLib : pdfLib === undefined ? undefined : null;
-  let pdf = pdfLib && typeof pdfLib === "object" ? Promise.resolve({ lib: pdfLib }) : null;
-  const pdfLoader = typeof pdfLib === "function" ? async () => { const m = await pdfLib(); return m ? { lib: m } : null; }
-    : async () => { const u = pdfUrl === undefined ? findClawpdfUrl() : pdfUrl; return u ? { url: u } : null; };
-  const loadPdf = () => (pdf ??= Promise.resolve().then(pdfLoader).catch(() => null).then((m) => { if (!m) log?.warn?.("app-files", "PDF pre-check library (clawpdf) not found: PDF uploads are refused"); return m; }));
-  let pdfKnown = null;
   const caps = () => (ex ? ex.caps() : { office: false, ocr: false });
 
   return {
@@ -204,12 +196,12 @@ export function createFilesService({ stateDir, extractor, pdfLib, now = Date.now
     slot,
     caps,
     extractWaitMs,
-    async pdfReady() { const m = await loadPdf(); pdfKnown = !!m; return pdfKnown; },
-    /** The kinds an upload may have right now (PDF only with its pre-check, Office only with an extractor). */
+    /** The kinds an upload may have right now: the text kinds always (decoded, never parsed); PDF and Office only while the extractor
+     *  is available under the required isolation (`caps().office`, which the wiring ties to a proven sandbox level). */
     kinds() {
-      return [...NATIVE_KINDS.filter((k) => k !== "pdf" || pdfKnown !== false), ...(caps().office ? OFFICE_KINDS : [])];
+      return [...NATIVE_KINDS.filter((k) => k !== "pdf" || caps().office), ...(caps().office ? OFFICE_KINDS : [])];
     },
-    features() { const c = caps(); return ["files.v1", ...(c.office ? ["files.office.v1"] : []), ...(c.ocr && pdfKnown !== false ? ["files.ocr.v1"] : [])]; },
+    features() { const c = caps(); return ["files.v1", ...(c.office ? ["files.office.v1"] : []), ...(c.ocr ? ["files.ocr.v1"] : [])]; },
     limits() { return { ...FILE_LIMITS, kinds: this.kinds() }; },
     usage() { const u = st.usage(); return { count: u.count, bytes: u.bytes }; },
 
@@ -225,26 +217,14 @@ export function createFilesService({ stateDir, extractor, pdfLib, now = Date.now
       if (s.error) return { error: s.error };
       const kind = s.kind;
       if (kind === "pdf") {
-        const lib = await loadPdf();
-        pdfKnown = !!lib;
-        if (!lib) return { error: "engine_unavailable" };
-        const r = lib.url ? await precheckPdfIsolated(buf, lib.url, { timeoutMs: pdfTimeoutMs }) : await precheckPdf(buf, lib.lib);
-        if (r.timedOut) log?.warn?.("app-files", "PDF pre-check timed out: refused");
-        if (r.error) return { error: r.error };
-        // a scanned PDF (or one with scanned pages among text pages: textLayer "partial") and an OCR-capable extractor: the text layer where there is one and
-        // OCR text for the pages without it is what the model gets (the original is kept). Without OCR the pre-check's scanned_images_only stands.
-        if (r.extract.textLayer !== "full" && ex && caps().ocr) {
-          const o = await this.runExtractor(partPath, "pdf");
-          if (!o.error) {
-            return { kind, extract: cleanExtract({ ...o.meta, ...r.extract,
-              // what the OCR derivative really covers (not the pre-check's counters): pages / characters read, and where it continues
-              ...(o.meta?.pagesRead !== undefined ? { pagesRead: o.meta.pagesRead } : {}), ...(o.meta?.charsRead !== undefined ? { charsRead: o.meta.charsRead } : {}),
-              nextCursor: o.meta?.nextCursor, warnings: [...r.extract.warnings, ...(o.meta?.warnings ?? [])] }, "pdf"),
-              derivativePath: o.derivativePath, csvPaths: o.csvPaths, cleanup: o.cleanup };
-          }
-          o.cleanup?.();
-        }
-        return { kind, extract: r.extract, cleanup: () => {} };
+        // owner decision (2026-12-02): no untrusted document is analysed outside the confined extractor, a PDF included. Without it (not
+        // installed, or the required isolation not proven) the PDF is refused; with it, the extractor's text (and OCR for pages without a
+        // text layer) is what the model gets, the original is kept for download and never goes to the engine.
+        if (!ex || !caps().office) return { error: "engine_unavailable" };
+        const o = await this.runExtractor(partPath, "pdf");
+        if (o.error) return o;
+        if (!o.derivativePath) { o.cleanup(); return { error: "corrupt" }; }
+        return { kind, extract: cleanExtract(o.meta, "pdf"), derivativePath: o.derivativePath, csvPaths: o.csvPaths, cleanup: o.cleanup };
       }
       if (NATIVE_KINDS.includes(kind)) {
         const r = precheckText(buf, kind);
@@ -330,6 +310,7 @@ export function createFilesService({ stateDir, extractor, pdfLib, now = Date.now
         if (!h) return { status: 400, error: "bad_request", reason: FILE_SEND_REASON, filesReason: "file_not_found" };
         let data;
         try { data = fs.readFileSync(h.fd); } finally { fs.closeSync(h.fd); }
+        if (!derived && rec.kind === "pdf") return { status: 400, error: "bad_request", reason: FILE_SEND_REASON, filesReason: "file_not_found" }; // a PDF is only ever sent as the extractor's text
         if (!derived && data.length !== rec.size) return { status: 400, error: "bad_request", reason: FILE_SEND_REASON, filesReason: "file_not_found" };
         // THE message-total rule (B7 alignment; the API counts the same field): each file by its `sendBytes` (what goes into the frame:
         // derived text for Office / OCR-read PDFs, the UTF-8 copy for a transcoded text, else the original); images are added by the caller

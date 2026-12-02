@@ -53,7 +53,7 @@ the engine's `files.v1`; the web needs the API's capability).
    legacy and thread sends unchanged; `[protection-plugins] … already in place` (E0 idempotency).
 4. **Set `BASHT_FILES=on` (redeploy).** Check, once the threads gate verifies: `features` contains `files.v1`, `files.office.v1`,
    `files.ocr.v1`; `attachments.files = {maxFiles:3, maxFileBytes:15000000, maxTotalBytes:18874368, kinds:[pdf,txt,md,csv,json,docx,xlsx,pptx,xls]}`
-   (pdf only when clawpdf loads); `files = {open:true, usage}`; logs `[staged-sweep] started (dry-run)` and
+   (the document kinds, pdf included, only while the extractor reports the required isolation; with `kernel` not proven, `kinds` is `[txt,md,csv,json]`); `files = {open:true, usage}`; logs `[staged-sweep] started (dry-run)` and
    `[skill-sync] …basht-office-documents…`; `ls /data/workspace/skills/basht-office-documents/SKILL.md` says v3.
 5. **API then web** with their own `BASHT_FILES=on`.
 6. **Persona (manual):** the B7 persona section is create-if-absent; the production workspace's `AGENTS.md` already exists and is never
@@ -152,14 +152,15 @@ Record: engine commit, image digest, times of the DB snapshot and volume backup,
    LSM list and MUST be proven by the probe itself. Step before enabling: ship the image with BASHT_FILES off, run `safe_extract.py --probe` (or read
    `sandboxLevel()`) in production, and enable only if it reports `kernel`.
    **Exact scope of the requirement (independent review, 2026-12-02 — stated, not widened):**
-   - *Covered, fail-closed (the worker refuses before it opens a document; `engine_unavailable`, reason `sandbox_required`):* every parse by the Python extractor —
-     DOCX, XLSX, XLS, PPTX, scanned-PDF OCR and the page text of a PDF read through `basht-extract` (the re-read path), upload and re-read alike.
-   - *Not covered by it (different mechanisms, unchanged):* (a) a PDF with a text layer is checked at upload by the PDF library (PDFium compiled to WASM, in a
-     Node worker thread of the engine with a timeout, the reader OpenClaw already uses) and sent natively; (b) txt / md / csv / json are only decoded and size-checked in
-     process (no parser); (c) before the worker refuses, the Python parent reads the zip's directory and scans its XML parts under fixed limits (entries, sizes, ratio,
-     no DTD) with the standard library — bounded, and the same code that runs on a confined host.
-   - **Open owner decision:** extend the requirement to (a) too (PDF upload would then be OFF wherever `kernel` is not proven; the text kinds would stay available)? Default
-     as built: no — PDF stays on its existing path.
+   - *Covered, fail-closed, no exception (owner decision 2026-12-02, widening the first reading):* EVERY analysis of an untrusted document —
+     DOCX, XLSX, XLS, PPTX and **PDF** (text layer, page count, scanned-page OCR), upload and `basht-extract` re-read alike. The Python parent now asks a probe worker
+     for the isolation it really installs BEFORE it looks inside the document at all (zip directory, XML parts, OLE header, PDF tail); the worker re-checks it before it
+     opens the file. Below the required level: `engine_unavailable`, reason `sandbox_required`, and nothing was read.
+   - *PDF specifically:* the in-process pre-check (PDFium/WASM in a Node worker thread) is REMOVED, not merely gated. A PDF is accepted, advertised (`kinds`) and
+     read only through the confined extractor, wherever `kernel` is proven; the model gets the extractor's text (OCR for pages without a text layer), exactly as for
+     Office files (`doc-N.md`, footer `basht-extract <id>`); the original PDF is kept for the owner's download and is NEVER sent to the engine. Where `kernel` is not
+     proven, PDF upload is OFF (503 `engine_unavailable`); the text kinds stay available. A regression test fails if a PDF parser appears anywhere in `src/`.
+   - *Not an analysis (unchanged):* txt / md / csv / json are only decoded (UTF-8/UTF-16/Windows-1256) and size-checked in process; no parser reads them.
    - The requirement is read from the process environment of whoever starts the extractor (the gateway for uploads; the agent's exec for `basht-extract`; the skill helpers).
      A tainted conversation cannot change it (the extractor command has no env prefix and `env` is not an accepted parameter). After an owner-approved downgrade, set
      `OFFICE_REQUIRE_SANDBOX` in BOTH the gateway and the exec environment, or the re-read path stays on `kernel` and refuses (fail-closed, the safe direction).
@@ -178,4 +179,4 @@ Record: engine commit, image digest, times of the DB snapshot and volume backup,
    `node` children (≈65 MB each, same age as the gateway); ONE `service-child-group-anchor` (the diagnostic's own command). No accumulation of anchors in
    production (the lab's one-anchor-per-turn pattern did not reproduce). Keep watching the gateway RSS (2.88 GB at 7.8 h) at the canary.
 8. **Upload deadlines (verified across layers):** browser XHR 360 s > BFF 330 s > API (120 s body + 180 s engine answer = 300 s) > engine worst case
-   (15 s slot + 130 s extractor + 20 s PDF pre-check = 165 s). A layer timing out never loses data: the same `Idempotency-Key` returns the same file.
+   (15 s slot + 130 s extractor = 145 s; the PDF pre-check worker is gone). A layer timing out never loses data: the same `Idempotency-Key` returns the same file.
