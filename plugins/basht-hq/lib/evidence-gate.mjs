@@ -29,8 +29,31 @@
 //   N-2  RECOMPUTE_MISMATCH                formulas ({args, claimed}) and the journal's own compute events are re-run with lib/compute.mjs
 //   (any) INTERNAL                         unexpected error / unusable input: verdict 'blocked' (fail closed); evaluate() never throws.
 //
-// VERDICT: 'pass' | 'needs_review' | 'blocked'. blocked = fabrication / integrity codes (CLAIM_REF_UNKNOWN, QUOTE_NOT_FOUND, RECOMPUTE_MISMATCH, INTERNAL);
-// needs_review = missing evidence (NO_RETRIEVAL, EMPTY_RETRIEVAL, CLAIMS_MISSING, UNVERIFIED_NUMBER). Override with opts.blockOn.
+// N-1 / N-2 SEPARATION (provenance vs correctness). A number's ORIGIN is verified when it is a literal in an attachment / retrieved body / compute
+// input or result, OR when it is DERIVED and the derivation reproduces under lib/compute.mjs:
+//   * inline arithmetic: a line "A + B + C = X" (operators + - − × x * ÷ /, Arabic-Indic or Latin digits) whose operands are all verified (or constants
+//     of < 4 digits) and whose X compute.mjs reproduces EXACTLY (for × and ÷, exactly or half-up rounded to the decimals X is written with) makes X verified.
+//     It is recorded as info DERIVED_VERIFIED, never as a failure. Operands may be earlier derived numbers. A line whose verified operands do NOT give X
+//     is RECOMPUTE_MISMATCH (blocked): wrong arithmetic is wrong whatever the tool set.
+//   * supplied formula ({args, claimed}, opts.formulas / report.formulas): reproduced and every ≥4-digit input verified -> claimed is DERIVED_VERIFIED;
+//     not reproduced -> RECOMPUTE_MISMATCH (blocked), and that number is not additionally reported UNVERIFIED_NUMBER.
+//   * anything else with no origin is UNVERIFIED_NUMBER. It is ENFORCED (needs_review) only when the task is classified AND opts.availableTools is given
+//     and contains hq__compute (the agent could have complied). Otherwise (compute unavailable, availability unknown, unclassified task) the same findings
+//     are returned as `advisories` (severity 'advisory') and do not change the verdict. opts.enforceNumbers = 'always' forces enforcement.
+//
+// NO RESEARCH NEEDED. report.no_research_needed = { reason } (reason 10..200 plain characters) lets a classified task go without a retrieval / claims
+// ledger. It waives ONLY NO_RETRIEVAL, EMPTY_RETRIEVAL and CLAIMS_MISSING (never fabrication, number or recompute findings). It is logged (info
+// WAIVER_ACCEPTED, `waiver` in the result) and capped per task: the CALLER keeps the count and passes opts.waiversUsed; opts.maxWaivers defaults to 1. Over
+// the cap, a bad reason or hidden characters -> WAIVER_REFUSED (needs_review) and the original reasons stand. The verdict of an otherwise clean report that
+// used a waiver is 'pass_with_waiver' (owner-visible), never plain 'pass'.
+//
+// PRODUCTION CONTRACT FOR RECEIPTS. K-3 compares a quote with the body of the cited record, so the journal MUST carry the FULL body exactly as the agent
+// saw it (hq__knowledge_search returns at most KNOWLEDGE_BODY_MAX = 1400 characters per record: store those, with their body_sha256), NOT a shortened
+// excerpt. A 600-character excerpt (all the R2 captures keep) makes every quote past the cut look fabricated; that is why gate-dryrun cannot judge K-2/K-3.
+//
+// VERDICT: 'pass' | 'pass_with_waiver' | 'needs_review' | 'blocked'. blocked = fabrication / integrity codes (CLAIM_REF_UNKNOWN, QUOTE_NOT_FOUND,
+// RECOMPUTE_MISMATCH, INTERNAL); needs_review = missing evidence (NO_RETRIEVAL, EMPTY_RETRIEVAL, CLAIMS_MISSING, UNVERIFIED_NUMBER when enforced,
+// WAIVER_REFUSED). Override with opts.blockOn.
 //
 // SAFETY: no regular expression with nested / overlapping quantifiers (all are single character classes or fixed alternations); number extraction is
 // a hand-written linear scanner; every input is size-capped (LIMITS).
@@ -42,7 +65,9 @@ export const LIMITS = Object.freeze({
   MAX_EVENTS: 10_000, MAX_TEXT: 4_000_000, MAX_TOTAL_TEXT: 32_000_000, MAX_SUMMARY: 200_000, MAX_CLAIMS: 200, MAX_FORMULAS: 200,
   MAX_QUOTE: 300, MIN_QUOTE: 10, MAX_REF: 200, MAX_CLASSIFY_TEXT: 40_000, MAX_REASONS: 40,
 });
-export const REASON_CODES = Object.freeze(['NO_RETRIEVAL', 'EMPTY_RETRIEVAL', 'CLAIM_REF_UNKNOWN', 'QUOTE_NOT_FOUND', 'CLAIMS_MISSING', 'UNVERIFIED_NUMBER', 'RECOMPUTE_MISMATCH', 'INTERNAL']);
+export const REASON_CODES = Object.freeze(['NO_RETRIEVAL', 'EMPTY_RETRIEVAL', 'CLAIM_REF_UNKNOWN', 'QUOTE_NOT_FOUND', 'CLAIMS_MISSING', 'UNVERIFIED_NUMBER', 'RECOMPUTE_MISMATCH', 'WAIVER_REFUSED', 'INTERNAL']);
+export const INFO_CODES = Object.freeze(['DERIVED_VERIFIED', 'WAIVER_ACCEPTED']);   // recorded in `info`, never failures
+export const WAIVABLE = Object.freeze(['NO_RETRIEVAL', 'EMPTY_RETRIEVAL', 'CLAIMS_MISSING']);
 export const DEFAULT_BLOCK_ON = Object.freeze(['CLAIM_REF_UNKNOWN', 'QUOTE_NOT_FOUND', 'RECOMPUTE_MISMATCH', 'INTERNAL']);
 export const CLAIM_KINDS = Object.freeze(['regulatory', 'rate', 'date', 'numeric', 'standard']);
 export const QUOTE_KINDS = Object.freeze(['regulatory', 'rate', 'date', 'standard']);   // these need a quote when the ref is a record / attachment
@@ -89,8 +114,9 @@ const sigDigits = (intPart, fracPart) => (intPart + fracPart).replace(/^0+/, '')
 
 /** Scans `text` and returns [{ raw, canon, digits, start, end }]. strict = apply the "is this a number the agent is asserting?" filters
  *  (identifiers, years, dates, percentages, version-like tokens, < 4 significant digits). lenient (evidence side) = every numeric token. */
-export function extractNumbers(text, { strict = true, pieces = !strict } = {}) {
-  const src = mapDigits(String(text ?? '').normalize('NFKC').replace(IGNORABLE, ''));
+const numericText = (text) => mapDigits(String(text ?? '').normalize('NFKC').replace(IGNORABLE, ''));
+export function extractNumbers(text, { strict = true, pieces = !strict, _src } = {}) {
+  const src = _src ?? numericText(text);
   if (src.length > LIMITS.MAX_TEXT) throw new GateInputError('text_too_large');
   const out = []; const n = src.length; let i = 0;
   const push = (raw, intPart, fracPart, start, end) => {
@@ -393,31 +419,110 @@ function evidenceNumbers(ix, { retrievalNumbers = true } = {}) {
   if (retrievalNumbers) for (const r of ix.records.values()) add(r.body);
   return set;
 }
-/** checkNumbers(journal, text, {retrievalNumbers=true}) -> { ok, checked, unverified:[{raw, canon}] } */
+
+// Inline arithmetic: "A + B + C = X". Operators: + - − – (additive; - − – need a space on both sides), × x X * (multiplicative; x X need spaces), ÷ / (division, two operands;
+// / needs spaces). Mixed additive / multiplicative chains and anything with a % are not interpreted (skipped, not failed).
+const ADD = new Set(['+', '-', '−', '–']); const MUL = new Set(['×', 'x', 'X', '*']); const DIV = new Set(['÷', '/']); const SPACED = new Set(['-', '−', '–', 'x', 'X', '/']);
+const fracLen = (raw) => { const i = raw.indexOf('.'); return i < 0 ? 0 : Math.min(raw.length - i - 1, 20); };
+function findEquations(src, toks) {
+  const byEnd = new Map(); const byStart = new Map();
+  for (const t of toks) { byEnd.set(t.end, t); if (!byStart.has(t.start)) byStart.set(t.start, t); }
+  const eqs = [];
+  for (let e = src.indexOf('='); e >= 0 && eqs.length < 5000; e = src.indexOf('=', e + 1)) {
+    if (src[e - 1] === '=' || src[e + 1] === '=' || src[e - 1] === '<' || src[e - 1] === '>' || src[e - 1] === '!') continue;
+    let p = e + 1; while (p < src.length && src[p] === ' ' && p - e < 4) p++;
+    const X = byStart.get(p); if (!X) continue;
+    let q = e - 1; while (q >= 0 && src[q] === ' ' && e - q < 4) q--;
+    let t = byEnd.get(q + 1); if (!t) continue;
+    const operands = [t]; const ops = [];
+    while (operands.length < 50) {
+      let r = t.start - 1; let sp1 = 0; while (r >= 0 && src[r] === ' ' && sp1 < 4) { r--; sp1++; }
+      const op = src[r]; if (!(ADD.has(op) || MUL.has(op) || DIV.has(op))) break;
+      let r2 = r - 1; let sp2 = 0; while (r2 >= 0 && src[r2] === ' ' && sp2 < 4) { r2--; sp2++; }
+      const prev = byEnd.get(r2 + 1); if (!prev) break;
+      if (SPACED.has(op) && !(sp1 > 0 && sp2 > 0)) break;
+      ops.unshift(op); operands.unshift(prev); t = prev;
+    }
+    if (operands.length < 2) continue;
+    eqs.push({ operands, ops, X, text: src.slice(operands[0].start, X.end) });
+  }
+  return eqs;
+}
+/** The exact value of a chain with compute.mjs, or null when the chain is not interpretable. */
+function evalChain(eq) {
+  const vals = eq.operands.map((o) => o.canon); const { ops } = eq;
+  try {
+    if (ops.every((o) => ADD.has(o))) {
+      if (ops.every((o) => o === '+')) return { exact: compute({ op: 'sum', values: vals }).result };
+      let acc = vals[0];
+      for (let i = 0; i < ops.length; i++) acc = compute({ op: ops[i] === '+' ? 'sum' : 'sub', ...(ops[i] === '+' ? { values: [acc, vals[i + 1]] } : { a: acc, b: vals[i + 1] }) }).result;
+      return { exact: acc };
+    }
+    if (ops.every((o) => MUL.has(o))) { let acc = vals[0]; for (let i = 1; i < vals.length; i++) acc = compute({ op: 'mul', a: acc, b: vals[i] }).result; return { exact: acc, roundable: true }; }
+    if (ops.length === 1 && DIV.has(ops[0])) {
+      const dp = fracLen(eq.X.raw); const r = compute({ op: 'div', a: vals[0], b: vals[1], dp }).result;
+      return { exact: r, rounded: true };
+    }
+  } catch { /* DIVISION_BY_ZERO / range: not interpretable */ }
+  return null;
+}
+/** inlineArithmetic(text, evidence:Set<canon>) -> { derived: Map<canon, expression>, mismatches:[{expression, claimed, computed}] } */
+export function inlineArithmetic(text, evidence) {
+  const out = { derived: new Map(), mismatches: [] };
+  const src = numericText(text); if (src.length > LIMITS.MAX_TEXT) throw new GateInputError('text_too_large');
+  const toks = extractNumbers('', { strict: false, pieces: false, _src: src });
+  const eqs = findEquations(src, toks); if (!eqs.length) return out;
+  const known = new Set(evidence);
+  const verified = (o) => o.digits < 4 || known.has(o.canon);
+  const judge = (eq) => {
+    if (!eq.operands.every(verified)) return null;
+    const r = evalChain(eq); if (!r) return null;
+    const want = eq.X.canon; const exact = canonOfString(r.exact);
+    if (exact === want) return { ok: true };
+    if (r.roundable) { try { if (canonOfString(compute({ op: 'round', value: r.exact, dp: fracLen(eq.X.raw) }).result) === want) return { ok: true }; } catch { /* fall through */ } }
+    return { ok: false, computed: r.exact };
+  };
+  for (let pass = 0; pass < 3; pass++) {                       // a derived X may be an operand of a later line
+    let grew = false;
+    for (const eq of eqs) { if (known.has(eq.X.canon)) continue; const j = judge(eq); if (j?.ok) { known.add(eq.X.canon); out.derived.set(eq.X.canon, clip(eq.text, 120)); grew = true; } }
+    if (!grew) break;
+  }
+  for (const eq of eqs) { const j = judge(eq); if (j && !j.ok) out.mismatches.push({ expression: clip(eq.text, 120), claimed: eq.X.raw, computed: j.computed, canon: eq.X.canon }); else if (j?.ok && !out.derived.has(eq.X.canon) && !evidence.has(eq.X.canon)) out.derived.set(eq.X.canon, clip(eq.text, 120)); }
+  return out;
+}
+/** checkNumbers(journal, text, {retrievalNumbers=true, derived?:Iterable<canon>, covered?:Iterable<canon>}) ->
+ *  { ok, checked, unverified:[{raw, canon}], derived:[{canon, expression}], mismatches:[{expression, claimed, computed}] }
+ *  `derived`: numbers already verified by a reproduced formula; `covered`: numbers another finding already reports (not listed again). */
 export function checkNumbers(journal, text, opts = {}) {
   try {
     const ix = indexJournal(journal);
     const t = String(text ?? ''); if (t.length > LIMITS.MAX_SUMMARY * 2) throw new GateInputError('text too large for the number check');
     const evidence = evidenceNumbers(ix, opts);
+    const extra = new Set(opts.derived ?? []); const covered = new Set(opts.covered ?? []);
+    const base = new Set([...evidence, ...extra]);
+    const arith = inlineArithmetic(t, base);
+    for (const m of arith.mismatches) covered.add(m.canon);                  // reported once, as RECOMPUTE_MISMATCH
     const nums = extractNumbers(t, { strict: true });
     const seen = new Set(); const unverified = [];
-    for (const n of nums) if (!evidence.has(n.canon) && !seen.has(n.canon)) { seen.add(n.canon); unverified.push({ raw: n.raw, canon: n.canon }); }
-    return { ok: unverified.length === 0, checked: nums.length, unverified };
-  } catch (e) { return { ok: false, checked: 0, unverified: [], error: e instanceof GateInputError ? e.detail : 'unexpected error' }; }
+    for (const n of nums) if (!base.has(n.canon) && !arith.derived.has(n.canon) && !covered.has(n.canon) && !seen.has(n.canon)) { seen.add(n.canon); unverified.push({ raw: n.raw, canon: n.canon }); }
+    const derived = [...arith.derived].map(([canon, expression]) => ({ canon, expression }));
+    return { ok: unverified.length === 0 && arith.mismatches.length === 0, checked: nums.length, unverified, derived, mismatches: arith.mismatches };
+  } catch (e) { return { ok: false, checked: 0, unverified: [], derived: [], mismatches: [], error: e instanceof GateInputError ? e.detail : 'unexpected error' }; }
 }
 
 // ---- N-2 ------------------------------------------------------------------------------------------------------------------------------
-const canonOfString = (s) => { const t = extractNumbers(String(s ?? '').trim(), { strict: false, pieces: false }); return t.length === 1 ? t[0].canon : null; };
-/** recompute(journal, formulas) -> { ok, checked, mismatches:[{label, claimed, recomputed?, detail}] }
+function canonOfString(s) { const t = extractNumbers(String(s ?? '').trim(), { strict: false, pieces: false }); return t.length === 1 ? t[0].canon : null; }
+/** recompute(journal, formulas, {retrievalNumbers}) -> { ok, checked, mismatches:[{label, claimed, recomputed?, detail}], reproduced:[{label, canon, result, inputsVerified}] }
  *  formulas = [{ args: <hq__compute arguments>, claimed: '12,070.59', label? }]. The journal's own compute events that carry `inputs` are re-run too
- *  (a recorded result / hash that does not reproduce is a mismatch) unless an event says `recompute:false`. Arithmetic is lib/compute.mjs only. */
-export function recompute(journal, formulas) {
-  const out = { ok: true, checked: 0, mismatches: [] };
+ *  (a recorded result / hash that does not reproduce is a mismatch) unless an event says `recompute:false`. Arithmetic is lib/compute.mjs only.
+ *  `reproduced` lists formulas whose claimed value equals compute's; inputsVerified = every >= 4-digit input is a verified literal. */
+export function recompute(journal, formulas, opts = {}) {
+  const out = { ok: true, checked: 0, mismatches: [], reproduced: [] };
   try {
     const ix = indexJournal(journal);
     const list = Array.isArray(formulas) ? formulas : [];
     if (list.length > LIMITS.MAX_FORMULAS) throw new GateInputError(`more than ${LIMITS.MAX_FORMULAS} formulas`);
-    const mm = (label, claimed, recomputed, detail) => out.mismatches.push({ label, claimed: claimed ?? null, ...(recomputed !== undefined ? { recomputed } : {}), detail });
+    const mm = (label, claimed, recomputed, detail, extra = {}) => out.mismatches.push({ label, claimed: claimed ?? null, ...(recomputed !== undefined ? { recomputed } : {}), detail, ...extra });
     ix.computes.forEach((k, i) => {
       if (!k.recompute || !k.inputs || k.result === null) return;
       out.checked++;
@@ -428,13 +533,18 @@ export function recompute(journal, formulas) {
         else if (k.result_sha256 && r.result_sha256 !== k.result_sha256) mm(`journal compute #${i}`, k.result, r.result, 'result_sha256 does not match the recorded result');
       } catch (e) { mm(`journal compute #${i}`, k.result, undefined, e instanceof ComputeError ? `recorded inputs are refused by compute (${e.code})` : 'unexpected error'); }
     });
+    let evidence = null;
     list.forEach((f, i) => {
       const label = isObj(f) && typeof f.label === 'string' ? clip(f.label, 40) : `formula #${i}`;
       if (!isObj(f) || !isObj(f.args) || typeof f.claimed !== 'string') { mm(label, null, undefined, 'a formula needs args (object) and claimed (string)'); return; }
       out.checked++;
       try {
         const r = compute(f.args); const c = canonOfString(f.claimed);
-        if (c === null || c !== canonOfString(r.result)) mm(label, f.claimed, r.result, `claimed ${clip(f.claimed, 40)} but compute gives ${r.result}`);
+        if (c === null || c !== canonOfString(r.result)) { mm(label, f.claimed, r.result, `claimed ${clip(f.claimed, 40)} but compute gives ${r.result}`, c !== null ? { canon: c } : {}); return; }
+        evidence ??= evidenceNumbers(ix, opts);
+        const inputs = []; const walk = (v, d = 0) => { if (d > 6) return; if (typeof v === 'string') inputs.push(...extractNumbers(v, { strict: false, pieces: false })); else if (Array.isArray(v)) v.forEach((x) => walk(x, d + 1)); else if (isObj(v)) for (const [k2, x] of Object.entries(v)) if (k2 !== 'op' && k2 !== 'dp') walk(x, d + 1); };
+        walk(f.args);
+        out.reproduced.push({ label, canon: c, result: r.result, inputsVerified: inputs.every((n) => n.digits < 4 || evidence.has(n.canon)) });
       } catch (e) { mm(label, f.claimed, undefined, e instanceof ComputeError ? `compute refuses the formula (${e.code})` : 'unexpected error'); }
     });
     out.ok = out.mismatches.length === 0;
@@ -451,6 +561,7 @@ const FEEDBACK = {
   QUOTE_NOT_FOUND: ['Replace the quote with a verbatim excerpt (10-300 characters) copied from the body of that same ref, or mark the claim "undocumented".', 'استبدل الاقتباس بمقطع حرفي (10 إلى 300 حرفًا) منسوخ من نص المرجع نفسه، أو سمِّ الادعاء "undocumented".'],
   UNVERIFIED_NUMBER: ['Every figure of 4+ digits must come from an attachment or from hq__compute. Run hq__compute for it (or quote the attachment) and use its exact result.', 'كل رقم من 4 خانات فأكثر يجب أن يأتي من مرفق أو من hq__compute. نفّذ الحساب بـ hq__compute (أو انقله من المرفق) واستعمل ناتجه كما هو.'],
   RECOMPUTE_MISMATCH: ['A figure does not reproduce under deterministic recomputation. Re-run hq__compute and report its exact result.', 'رقم لا يُعاد إنتاجه بإعادة الحساب الحتمية. أعد التنفيذ بـ hq__compute واعتمد ناتجه كما هو.'],
+  WAIVER_REFUSED: ['The no_research_needed waiver was refused. Either give a plain 10-200 character reason (one waiver per task) or search the knowledge library and add the claims ledger.', 'رُفض إعفاء no_research_needed. أعطِ سببًا نصيًا واضحًا من 10 إلى 200 حرفًا (إعفاء واحد لكل مهمة) أو ابحث في مكتبة المعرفة وأضف دفتر الادعاءات.'],
   INTERNAL: ['The evidence check could not be completed; the report is held for human review.', 'تعذّر إكمال فحص الأدلة؛ يُحجز التقرير لمراجعة بشرية.'],
 };
 function buildFeedback(reasons, lang = 'both') {
@@ -466,16 +577,18 @@ function buildFeedback(reasons, lang = 'both') {
 }
 
 // ---- evaluate -------------------------------------------------------------------------------------------------------------------------
+const hasCompute = (tools) => Array.isArray(tools) && tools.some((t) => toolBase(t) === 'hq__compute' || toolBase(t) === 'compute');
 /**
- * evaluate(journal, report, opts) -> { verdict, reasons:[{code, detail, ...}], feedback, notes:{classification, undocumented, stats} }
- * opts: { task, classification, formulas, retrievalNumbers = true, numberScope = 'all', blockOn = DEFAULT_BLOCK_ON, enforceOnAllOutcomes = false, lang = 'both' }
- * numberScope 'all' (the design: every report) | 'classified' (N-1 only for tasks the classifier marked; proposals / budgets / targets in other reports are not
- * asserted facts and cannot be told apart from facts deterministically).
+ * evaluate(journal, report, opts) -> { verdict, reasons:[{code, detail, ...}], advisories:[...], info:[{code, detail, ...}], waiver, feedback, notes }
+ * report: { summary, claims?, outcome, formulas?, no_research_needed?: { reason } }
+ * opts: { task, classification, formulas, availableTools, enforceNumbers = 'auto'|'always', retrievalNumbers = true, waiversUsed = 0, maxWaivers = 1,
+ *         blockOn = DEFAULT_BLOCK_ON, enforceOnAllOutcomes = false, lang = 'both' }
  * K-1 / CLAIMS_MISSING are enforced for outcome 'completed' (a report that honestly says partial / blocked / needs_owner is not asserting completion;
- * fabrication checks - quotes, refs, numbers, recompute - always apply). opts.enforceOnAllOutcomes = true enforces them for every outcome.
+ * fabrication checks - quotes, refs, inline arithmetic, recompute - always apply). opts.enforceOnAllOutcomes = true enforces them for every outcome.
+ * UNVERIFIED_NUMBER findings are enforced only for a classified task whose availableTools contain hq__compute (see header); otherwise they are `advisories`.
  */
 export function evaluate(journal, report, opts = {}) {
-  const fail = (detail) => ({ verdict: 'blocked', reasons: [{ code: 'INTERNAL', detail }], feedback: buildFeedback([{ code: 'INTERNAL', detail }], 'both'), notes: { classification: null, undocumented: [], stats: {} } });
+  const fail = (detail) => ({ verdict: 'blocked', reasons: [{ code: 'INTERNAL', detail }], advisories: [], info: [], waiver: { requested: false }, feedback: buildFeedback([{ code: 'INTERNAL', detail }], 'both'), notes: { classification: null, undocumented: [], stats: {} } });
   try {
     if (!isObj(report)) return fail('bad_input: report must be an object');
     const o = isObj(opts) ? opts : {};
@@ -483,32 +596,63 @@ export function evaluate(journal, report, opts = {}) {
     if (summary.length > LIMITS.MAX_SUMMARY) return fail(`bad_input: summary longer than ${LIMITS.MAX_SUMMARY} characters`);
     const classification = isObj(o.classification) ? o.classification : (o.task ? classifyTask(o.task) : { classes: [], required: false });
     const enforce = report.outcome === 'completed' || o.enforceOnAllOutcomes === true || report.outcome === undefined;
-    const reasons = []; const stats = {};
+    const reasons = []; const advisories = []; const info = []; const stats = {};
     const add = (r) => { if (reasons.length < LIMITS.MAX_REASONS) reasons.push(r); else stats.reasons_truncated = (stats.reasons_truncated ?? 0) + 1; };
 
+    // ---- K-1, K-2 / K-3
     const k1 = checkRetrieval(journal, { required: classification.required });
     stats.receipts = k1.receipts; stats.records = k1.records;
     if (k1.code === 'INTERNAL') return fail(k1.detail);
     if (!k1.ok && enforce) add({ code: k1.code, detail: k1.detail });
-
     const claims = Array.isArray(report.claims) ? report.claims : [];
     const kc = checkClaims(journal, claims, { required: classification.required && enforce });
     for (const p of kc.problems) { if (p.code === 'INTERNAL') return fail(p.detail); add({ code: p.code, detail: p.detail, ...(p.index >= 0 ? { claim: p.index } : {}) }); }
     stats.claims = claims.length; stats.claims_verified = kc.verified;
 
-    const text = summary + '\n' + claims.map((c) => (isObj(c) && typeof c.text === 'string' ? c.text : '')).join('\n');
-    const kn = o.numberScope === 'classified' && !classification.required ? { ok: true, checked: 0, unverified: [] } : checkNumbers(journal, text, { retrievalNumbers: o.retrievalNumbers !== false });
-    if (kn.error) return fail(kn.error);
-    stats.numbers_checked = kn.checked;
-    for (const u of kn.unverified) add({ code: 'UNVERIFIED_NUMBER', detail: `the number ${u.raw} is not in any attachment, compute input or compute result`, number: u.raw });
-
+    // ---- N-2 first (its reproduced formulas are origins for N-1)
     const formulas = [...(Array.isArray(o.formulas) ? o.formulas : []), ...(Array.isArray(report.formulas) ? report.formulas : [])];
-    const kr = recompute(journal, formulas);
-    for (const m of kr.mismatches) { if (m.internal) return fail(m.detail); add({ code: 'RECOMPUTE_MISMATCH', detail: `${m.label}: ${m.detail}` }); }
+    const kr = recompute(journal, formulas, { retrievalNumbers: o.retrievalNumbers !== false });
+    const derived = new Set(); const covered = new Set();
+    for (const m of kr.mismatches) { if (m.internal) return fail(m.detail); add({ code: 'RECOMPUTE_MISMATCH', detail: `${m.label}: ${m.detail}` }); if (m.canon) covered.add(m.canon); }
+    for (const f of kr.reproduced) if (f.inputsVerified) { derived.add(f.canon); info.push({ code: 'DERIVED_VERIFIED', detail: `${f.label}: ${f.result} reproduced by compute from verified inputs`, number: f.result }); }
     stats.recomputed = kr.checked;
 
+    // ---- N-1 (+ inline arithmetic)
+    const text = summary + '\n' + claims.map((c) => (isObj(c) && typeof c.text === 'string' ? c.text : '')).join('\n');
+    const kn = checkNumbers(journal, text, { retrievalNumbers: o.retrievalNumbers !== false, derived, covered });
+    if (kn.error) return fail(kn.error);
+    stats.numbers_checked = kn.checked;
+    for (const m of kn.mismatches) add({ code: 'RECOMPUTE_MISMATCH', detail: `inline arithmetic "${m.expression}": the line says ${m.claimed} but compute gives ${m.computed}` });
+    for (const d of kn.derived) info.push({ code: 'DERIVED_VERIFIED', detail: `${d.expression} reproduced by compute from verified operands`, number: d.canon });
+    const toolsKnown = Array.isArray(o.availableTools); const canComply = hasCompute(o.availableTools);
+    const enforceNumbers = o.enforceNumbers === 'always' || (classification.required && canComply);
+    const why = enforceNumbers ? '' : (!classification.required ? 'the task is not classified' : (!toolsKnown ? 'the tool set of the agent is unknown' : 'hq__compute was not available to the agent'));
+    for (const u of kn.unverified) {
+      const detail = `the number ${u.raw} is not in any attachment, compute input or result, and no inline arithmetic or supplied formula reproduces it`;
+      if (enforceNumbers) add({ code: 'UNVERIFIED_NUMBER', detail, number: u.raw }); else advisories.push({ code: 'UNVERIFIED_NUMBER', severity: 'advisory', detail: `${detail} (advisory: ${why})`, number: u.raw });
+    }
+
+    // ---- no_research_needed waiver (only the retrieval / claims-ledger reasons can be waived)
+    let waiver = { requested: false };
+    if (report.no_research_needed !== undefined) {
+      const nr = report.no_research_needed; waiver = { requested: true, accepted: false, applied: false };
+      const reason = isObj(nr) && typeof nr.reason === 'string' ? nr.reason.trim() : '';
+      const used = Number.isInteger(o.waiversUsed) && o.waiversUsed >= 0 ? o.waiversUsed : 0; const max = Number.isInteger(o.maxWaivers) && o.maxWaivers >= 0 ? o.maxWaivers : 1;
+      let refuse = null;
+      if (reason.length < 10 || reason.length > 200) refuse = 'no_research_needed.reason is required: 10..200 characters saying why no knowledge lookup is needed';
+      else if (hasHidden(reason) || hasHidden(reason.normalize('NFKC'))) refuse = 'no_research_needed.reason contains hidden or direction-control characters';
+      else if (used >= max) refuse = `the per-task waiver cap is reached (${used} of ${max} used)`;
+      if (refuse) { add({ code: 'WAIVER_REFUSED', detail: refuse }); waiver.refused = refuse; }
+      else {
+        waiver = { requested: true, accepted: true, reason: clip(reason, 200), suppressed: [], applied: false, used_before: used, used_after: used, max };
+        for (let k = reasons.length - 1; k >= 0; k--) if (WAIVABLE.includes(reasons[k].code)) { waiver.suppressed.unshift(reasons[k].code); reasons.splice(k, 1); }
+        waiver.applied = waiver.suppressed.length > 0; if (waiver.applied) waiver.used_after = used + 1;
+        info.push({ code: 'WAIVER_ACCEPTED', detail: `${waiver.applied ? 'waived ' + waiver.suppressed.join(', ') : 'nothing needed waiving'}: ${waiver.reason}` });
+      }
+    }
+
     const block = new Set(Array.isArray(o.blockOn) ? o.blockOn : DEFAULT_BLOCK_ON);
-    const verdict = reasons.some((r) => block.has(r.code)) ? 'blocked' : (reasons.length ? 'needs_review' : 'pass');
-    return { verdict, reasons, feedback: buildFeedback(reasons, o.lang), notes: { classification, undocumented: kc.undocumented, stats } };
+    const verdict = reasons.some((r) => block.has(r.code)) ? 'blocked' : (reasons.length ? 'needs_review' : (waiver.applied ? 'pass_with_waiver' : 'pass'));
+    return { verdict, reasons, advisories, info, waiver, feedback: buildFeedback(reasons, o.lang), notes: { classification, undocumented: kc.undocumented, stats } };
   } catch (e) { return fail(e instanceof GateInputError ? e.detail : 'unexpected error'); }
 }

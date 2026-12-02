@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   classifyTask, buildJournalFromAudit, checkRetrieval, checkClaims, checkNumbers, recompute, evaluate, extractNumbers, normalizeForMatch, canonicalNumber,
-  LIMITS, REASON_CODES,
+  LIMITS, REASON_CODES, INFO_CODES, inlineArithmetic,
 } from '../lib/evidence-gate.mjs';
 import { compute } from '../lib/compute.mjs';
 import { hasHidden, skeleton, HIDDEN } from '../lib/hidden-chars.mjs';
@@ -299,7 +299,7 @@ test('evaluate: a fully evidenced report passes with empty feedback', () => {
   assert.deepEqual(r.notes.classification.classes.includes('withholding'), true); assert.equal(r.notes.stats.claims_verified, 2);
 });
 test('evaluate: a classified task with no retrieval, no claims and an unsourced number -> needs_review with all three reasons', () => {
-  const r = evaluate([att('a', 'x 1')], { outcome: 'completed', summary: 'VAT due is 15,432.10' }, { task: { title: 'VAT return' } });
+  const r = evaluate([att('a', 'x 1')], { outcome: 'completed', summary: 'VAT due is 15,432.10' }, { task: { title: 'VAT return' }, availableTools: ['hq__compute'] });
   assert.equal(r.verdict, 'needs_review'); assert.deepEqual(codes(r), ['NO_RETRIEVAL', 'CLAIMS_MISSING', 'UNVERIFIED_NUMBER']);
   assert.match(r.reasons[2].detail, /15,432\.10/); assert.equal(r.reasons[2].number, '15,432.10');
 });
@@ -319,14 +319,22 @@ test('evaluate: outcome other than completed is not gated for K-1 / claims, but 
   assert.equal(evaluate([], rep, { task: { title: 'VAT return' }, enforceOnAllOutcomes: true }).verdict, 'needs_review');
   assert.equal(evaluate([receipt()], { outcome: 'partial', summary: 'x', claims: [{ kind: 'rate', ref: 'rec-1', quote: 'a quote that is not in the body at all' }] }, {}).verdict, 'blocked');
 });
-test('evaluate: unclassified task: only fabrication checks and N-1 (scope all) apply; scope "classified" skips N-1 for it', () => {
-  const rep = { outcome: 'completed', summary: 'Proposed budget 14,000 SAR' };
-  assert.deepEqual(codes(evaluate([], rep, { task: { title: 'plan a summer campaign' } })), ['UNVERIFIED_NUMBER']);
-  assert.equal(evaluate([], rep, { task: { title: 'plan a summer campaign' }, numberScope: 'classified' }).verdict, 'pass');
-  assert.equal(evaluate([], { ...rep, summary: 'VAT is 14,000' }, { task: { title: 'VAT return' }, numberScope: 'classified' }).reasons.some((r) => r.code === 'UNVERIFIED_NUMBER'), true);
+test('evaluate: UNVERIFIED_NUMBER is enforced only for a classified task whose agent HAD hq__compute; otherwise it is an advisory', () => {
+  const rep = { outcome: 'completed', summary: 'VAT due is 14,000' };
+  const vat = { task: { title: 'VAT return' } };
+  const enforced = evaluate([receipt()], { ...rep, claims: [{ text: 'x', kind: 'numeric', ref: 'rec-1' }] }, { ...vat, availableTools: ['mcp:hq:hq__compute', 'hq__task_read'] });
+  assert.deepEqual(codes(enforced), ['UNVERIFIED_NUMBER']); assert.equal(enforced.verdict, 'needs_review'); assert.deepEqual(enforced.advisories, []);
+  for (const o of [{ ...vat }, { ...vat, availableTools: ['hq__task_read'] }, { ...vat, availableTools: [] }, { task: { title: 'plan a summer campaign' }, availableTools: ['hq__compute'] }]) {
+    const r = evaluate([receipt()], { ...rep, claims: [{ text: 'x', kind: 'numeric', ref: 'rec-1' }] }, o);
+    assert.equal(r.verdict, 'pass', JSON.stringify([o, r.reasons])); assert.equal(r.advisories.length, 1); assert.equal(r.advisories[0].severity, 'advisory'); assert.equal(r.advisories[0].number, '14,000');
+  }
+  assert.match(evaluate([], rep, { task: { title: 'plan a summer campaign' } }).advisories[0].detail, /not classified/);
+  assert.match(evaluate([], rep, vat).advisories[0].detail, /unknown/);
+  assert.match(evaluate([], rep, { ...vat, availableTools: ['x'] }).advisories[0].detail, /not available/);
+  assert.equal(evaluate([], rep, { task: { title: 'plan a summer campaign' }, enforceNumbers: 'always' }).verdict, 'needs_review');
 });
 test('evaluate: numbers inside claim texts are checked too', () => {
-  const r = evaluate([receipt()], { outcome: 'completed', summary: 'ok', claims: [{ text: 'the penalty is SAR 54,321', kind: 'numeric', ref: 'rec-1' }] }, { classification: TAXED });
+  const r = evaluate([receipt()], { outcome: 'completed', summary: 'ok', claims: [{ text: 'the penalty is SAR 54,321', kind: 'numeric', ref: 'rec-1' }] }, { classification: TAXED, availableTools: ['hq__compute'] });
   assert.deepEqual(codes(r), ['UNVERIFIED_NUMBER']);
 });
 test('evaluate: feedback is deterministic, bilingual by default, names the codes, and clips model text', () => {
@@ -361,7 +369,7 @@ test('evaluate: huge claims, huge bodies and many reasons are bounded', () => {
   assert.ok(Date.now() - t0 < 5000); assert.deepEqual(codes(r), ['QUOTE_NOT_FOUND']);
   const over = [{ type: 'retrieval_receipt', record_ids: ['a'], bodies: { a: 'x'.repeat(LIMITS.MAX_TEXT + 1) } }];
   assert.equal(evaluate(over, { outcome: 'completed', summary: 'x' }, { classification: TAXED }).reasons[0].code, 'INTERNAL');
-  const many = evaluate([receipt()], { outcome: 'completed', summary: Array.from({ length: 500 }, (_, i) => String(10_000 + i)).join(' ') }, { classification: TAXED });
+  const many = evaluate([receipt()], { outcome: 'completed', summary: Array.from({ length: 500 }, (_, i) => String(10_000 + i)).join(' ') }, { classification: TAXED, availableTools: ['hq__compute'] });
   assert.ok(many.reasons.length <= LIMITS.MAX_REASONS); assert.ok(many.notes.stats.reasons_truncated > 0);
 });
 
@@ -385,5 +393,108 @@ test('hidden-character definition is the one cp-tools uses (shared module, uncha
   assert.equal(normalizeForMatch('  تَخْضَعُ\u200B   ١٢٣  “X” '), 'تخضع 123 "x"');
 });
 test('reason codes are exactly the documented set', () => {
-  assert.deepEqual([...REASON_CODES], ['NO_RETRIEVAL', 'EMPTY_RETRIEVAL', 'CLAIM_REF_UNKNOWN', 'QUOTE_NOT_FOUND', 'CLAIMS_MISSING', 'UNVERIFIED_NUMBER', 'RECOMPUTE_MISMATCH', 'INTERNAL']);
+  assert.deepEqual([...REASON_CODES], ['NO_RETRIEVAL', 'EMPTY_RETRIEVAL', 'CLAIM_REF_UNKNOWN', 'QUOTE_NOT_FOUND', 'CLAIMS_MISSING', 'UNVERIFIED_NUMBER', 'RECOMPUTE_MISMATCH', 'WAIVER_REFUSED', 'INTERNAL']);
+  assert.deepEqual([...INFO_CODES], ['DERIVED_VERIFIED', 'WAIVER_ACCEPTED']);
+});
+
+// ---- derived numbers: inline arithmetic and supplied formulas (N-1 origin vs N-2 correctness) ----------------------------------------------
+const TB = att('t-x-20/trial_balance.csv', 'account,debit,credit\ncash,45032.00,\nreceivables,18797.00,\ninventory,65660.00,\npayables,,84200.00\nrevenue,,53470.00\n');
+const DERIVE = { task: { title: 'VAT return' }, availableTools: ['hq__compute'] };
+test('inline arithmetic: "A + B + C = X" with verified operands makes X verified (DERIVED_VERIFIED info, no failure)', () => {
+  const r = evaluate([receipt(), TB], { outcome: 'completed', claims: [{ text: 'x', kind: 'numeric', ref: 'rec-1' }],
+    summary: 'المدين: 45,032 + 18,797 + 65,660 = 129,489.00\nالدائن: 84,200 + 53,470 = 137,670.00\nالفرق: 137,670.00 - 129,489.00 = 8,181.00' }, DERIVE);
+  assert.equal(r.verdict, 'pass', JSON.stringify(r.reasons)); assert.deepEqual(r.advisories, []);
+  assert.deepEqual(r.info.filter((i) => i.code === 'DERIVED_VERIFIED').map((i) => i.number).sort(), ['129489', '137670', '8181'], 'the third line uses two DERIVED operands');
+  assert.match(r.info[0].detail, /45,032 \+ 18,797 \+ 65,660 = 129,489\.00/);
+});
+test('inline arithmetic: operators and digit systems: + - − – × x * ÷ /, Arabic-Indic digits, rounding of × and ÷ to the decimals written', () => {
+  const j = [att('a', 'x 10260.00 3.75 1000 3 120.50 7 1.2345')];
+  const ok = (line) => { const r = checkNumbers(j, line); assert.deepEqual([r.mismatches, r.unverified], [[], []], line); assert.equal(r.derived.length >= 1, true, line); };
+  ok('10,260.00 × 3.75 = 38,475.00'); ok('10,260.00 x 3.75 = 38475'); ok('10,260.00 * 3.75 = 38,475'); ok('١٠٬٢٦٠٫٠٠ × ٣٫٧٥ = ٣٨٬٤٧٥٫٠٠');
+  ok('1,000 ÷ 3 = 333.33'); ok('1,000 / 3 = 333.33'); ok('1,000 + 120.50 = 1,120.50'); ok('1,000 − 120.50 = 879.50'); ok('1,000 – 120.50 = 879.5'); ok('1,000 - 120.50 = 879.50');
+  ok('120.50 × 3 = 361.5'); ok('10,260.00 × 3.75 × 7 = 269,325.00');
+  ok('10,260.00 × 1.2345 = 12,666.0');       // exact 12665.97, written with 1 decimal: half-up gives 12666.0
+});
+test('inline arithmetic: wrong arithmetic on verified operands is RECOMPUTE_MISMATCH (blocked) and reported once; unverified operands are only skipped', () => {
+  const j = [receipt(), TB];
+  const bad = evaluate(j, { outcome: 'completed', claims: [{ text: 'x', kind: 'numeric', ref: 'rec-1' }], summary: 'المدين 45,032 + 18,797 + 65,660 = 129,589.00' }, DERIVE);
+  assert.equal(bad.verdict, 'blocked'); assert.deepEqual(codes(bad), ['RECOMPUTE_MISMATCH']); assert.match(bad.reasons[0].detail, /129,589\.00 but compute gives 129489/);
+  const unk = evaluate(j, { outcome: 'completed', claims: [{ text: 'x', kind: 'numeric', ref: 'rec-1' }], summary: '45,032 + 99,999 = 145,031.00' }, DERIVE);
+  assert.deepEqual(codes(unk), ['UNVERIFIED_NUMBER', 'UNVERIFIED_NUMBER'], 'an operand nobody can source: the equation proves nothing, the numbers stay unverified');
+  assert.equal(unk.verdict, 'needs_review');
+});
+test('inline arithmetic: what is NOT an equation (percent, dates, unspaced dashes, mixed operators, comparisons, division by zero)', () => {
+  const j = [att('a', 'x 10800.00 5 2026 11 12 8181 1000')];
+  for (const line of ['10,800.00 × 5% = 540.00', '2026-11-12 = 1', '8181-1000 = 7181', '10,800.00 + 1,000 × 5 = 15,800.00', '10,800.00 >= 1,000', '1,000 / 0 = 5,000', '1,000 + 8,181 == 9,181']) {
+    const r = checkNumbers(j, line); assert.deepEqual(r.mismatches, [], line); assert.deepEqual(r.derived, [], line);
+  }
+  assert.doesNotThrow(() => checkNumbers(j, '= = = ' + '1 + '.repeat(5000) + '= 1 =' + ' = 1'.repeat(5000)));
+});
+test('N-1 vs N-2: the known fact: attachments sum to 98,500.11, the report says 97,500.11 -> RECOMPUTE_MISMATCH (blocked); the correct figure is DERIVED_VERIFIED', () => {
+  const invoices = att('t-alef/daftra/invoices_page_2.json', JSON.stringify({ data: [{ invoice_id: 'INV-1002', branch_id: 2, vat: '9500.11' }, { invoice_id: 'INV-1010', branch_id: 2, vat: '80000.00' }, { invoice_id: 'INV-1023', branch_id: 2, vat: '9000.00' }] }));
+  const formula = (claimed) => ({ label: 'Jeddah VAT', args: { op: 'sum', values: ['9500.11', '80000.00', '9000.00'] }, claimed });
+  const mk = (n) => ({ outcome: 'completed', summary: `ضريبة جدة ${n} ريال`, claims: [{ text: 'x', kind: 'numeric', ref: 'rec-1' }], formulas: [formula(n)] });
+  const wrong = evaluate([receipt(), invoices], mk('97,500.11'), DERIVE);
+  assert.equal(wrong.verdict, 'blocked'); assert.deepEqual(codes(wrong), ['RECOMPUTE_MISMATCH'], 'one finding: the wrong number is not ALSO reported as unverified');
+  assert.match(wrong.reasons[0].detail, /97,500\.11 but compute gives 98500\.11/);
+  const right = evaluate([receipt(), invoices], mk('98,500.11'), DERIVE);
+  assert.equal(right.verdict, 'pass', JSON.stringify(right.reasons)); assert.deepEqual(right.reasons, []);
+  assert.equal(right.info.some((i) => i.code === 'DERIVED_VERIFIED' && i.number === '98500.11'), true);
+  // the same correct figure WITHOUT the formula is only an origin finding (enforced here: classified + compute available)
+  assert.deepEqual(codes(evaluate([receipt(), invoices], { ...mk('98,500.11'), formulas: undefined }, DERIVE)), ['UNVERIFIED_NUMBER']);
+  // a formula whose inputs are made up reproduces its own arithmetic but verifies nothing
+  const invented = evaluate([receipt(), invoices], { ...mk('98,500.11'), formulas: [{ args: { op: 'sum', values: ['9500.11', '80000.00', '9000.00', '0.00'] }, claimed: '98,500.11' }, { args: { op: 'sum', values: ['11111.11', '22222.22'] }, claimed: '33,333.33' }], summary: 'a 33,333.33' }, DERIVE);
+  assert.deepEqual(codes(invented), ['UNVERIFIED_NUMBER'], 'only the invented-input formula leaves its number unverified');
+  assert.equal(invented.reasons[0].number, '33,333.33');
+});
+
+// ---- no_research_needed waiver --------------------------------------------------------------------------------------------------------------
+const NR = { reason: 'The request only asks for a tone-of-voice rewrite of an existing paragraph; no rule is cited.' };
+const tax = { task: { title: 'VAT wording check' }, availableTools: ['hq__compute'] };
+test('waiver: waives only NO_RETRIEVAL / CLAIMS_MISSING, is logged, and the clean verdict is pass_with_waiver', () => {
+  const r = evaluate([], { outcome: 'completed', summary: 'Reworded paragraph, no figures.', no_research_needed: NR }, tax);
+  assert.equal(r.verdict, 'pass_with_waiver'); assert.deepEqual(r.reasons, []);
+  assert.deepEqual(r.waiver.suppressed, ['NO_RETRIEVAL', 'CLAIMS_MISSING']); assert.equal(r.waiver.applied, true); assert.equal(r.waiver.used_after, 1);
+  assert.equal(r.info.some((i) => i.code === 'WAIVER_ACCEPTED' && /NO_RETRIEVAL/.test(i.detail) && /tone-of-voice/.test(i.detail)), true);
+  assert.equal(evaluate([], { outcome: 'completed', summary: 'x' }, tax).verdict, 'needs_review', 'without the marker the same report is held');
+});
+test('waiver: it never hides fabrication, recompute or enforced number findings', () => {
+  const r = evaluate([receipt()], { outcome: 'completed', summary: 'VAT is 54,321', no_research_needed: NR, claims: [{ text: 'x', kind: 'rate', ref: 'rec-404', quote: 'whatever it says here' }] }, tax);
+  assert.equal(r.verdict, 'blocked'); assert.deepEqual(codes(r).sort(), ['CLAIM_REF_UNKNOWN', 'UNVERIFIED_NUMBER']);
+  const n = evaluate([], { outcome: 'completed', summary: 'VAT is 54,321', no_research_needed: NR }, tax);
+  assert.equal(n.verdict, 'needs_review'); assert.deepEqual(codes(n), ['UNVERIFIED_NUMBER']); assert.equal(n.waiver.applied, true);
+});
+test('waiver: required reason, plain text, and a per-task cap kept by the caller (not a blanket bypass)', () => {
+  const rep = (nr) => ({ outcome: 'completed', summary: 'x', no_research_needed: nr });
+  for (const bad of [{}, { reason: '' }, { reason: 'too short' }, { reason: 'x'.repeat(201) }, { reason: 7 }, 'because', true, { reason: 'a perfectly long reason‮ with a bidi override' }, { reason: 'a perfectly long reason​ with a zero width space' }]) {
+    const r = evaluate([], rep(bad), tax); assert.equal(r.verdict, 'needs_review', JSON.stringify(bad)); assert.deepEqual(codes(r).filter((c) => c === 'WAIVER_REFUSED'), ['WAIVER_REFUSED']); assert.ok(codes(r).includes('NO_RETRIEVAL'), 'the original reasons stand');
+  }
+  assert.equal(evaluate([], rep(NR), { ...tax, waiversUsed: 0 }).verdict, 'pass_with_waiver');
+  const capped = evaluate([], rep(NR), { ...tax, waiversUsed: 1 }); assert.equal(capped.verdict, 'needs_review'); assert.match(capped.reasons.find((r) => r.code === 'WAIVER_REFUSED').detail, /cap/);
+  assert.equal(evaluate([], rep(NR), { ...tax, waiversUsed: 2, maxWaivers: 3 }).verdict, 'pass_with_waiver');
+  assert.equal(evaluate([], rep(NR), { ...tax, maxWaivers: 0 }).verdict, 'needs_review');
+  assert.match(capped.feedback, /WAIVER_REFUSED/);
+});
+test('waiver: when nothing needs waiving it is logged but neither applied nor counted, and the verdict stays a plain pass', () => {
+  const r = evaluate([receipt()], { outcome: 'completed', summary: 'x', no_research_needed: NR, claims: [{ text: 't', kind: 'numeric', ref: 'rec-1' }] }, tax);
+  assert.equal(r.verdict, 'pass'); assert.equal(r.waiver.accepted, true); assert.equal(r.waiver.applied, false); assert.equal(r.waiver.used_after, 0);
+  assert.equal(evaluate([], { outcome: 'completed', summary: 'x', no_research_needed: NR }, { task: { title: 'write a poem' } }).verdict, 'pass');
+});
+
+// ---- production contract: full retrieval bodies ----------------------------------------------------------------------------------------------
+test('full bodies (what hq__knowledge_search returns, up to 1400 chars) let K-3 pass; a 600-character excerpt makes the same honest quote look fabricated', () => {
+  const filler = 'General guidance paragraph about invoicing records and retention periods. '.repeat(14);   // ~1000 chars
+  const full = (filler + 'Technical and consultative services are subject to 5% withholding tax when paid to a non-resident.').slice(0, 1400);
+  assert.ok(full.length > 1000 && full.length <= 1400);
+  const claim = [{ text: 'rate', kind: 'rate', ref: 'zatca-1', quote: 'Technical and consultative services are subject to 5% withholding tax' }];
+  const withFull = [{ type: 'retrieval_receipt', record_ids: ['zatca-1'], bodies: { 'zatca-1': full }, body_sha256: { 'zatca-1': sha(full) } }];
+  assert.equal(checkClaims(withFull, claim).ok, true);
+  const excerpt = full.slice(0, 600);
+  const withExcerpt = [{ type: 'retrieval_receipt', record_ids: ['zatca-1'], bodies: { 'zatca-1': excerpt } }];
+  assert.equal(checkClaims(withExcerpt, claim).problems[0].code, 'QUOTE_NOT_FOUND');
+  // through the audit adapter, with the real tool result shape (body stored whole + its hash)
+  const j = buildJournalFromAudit([{ tool: 'hq__knowledge_search', outcome: 'ok', tool_call_id: 'c1' }], { results: { c1: { result: { ok: true, result: { query: 'wht', records: [{ record_id: 'zatca-1', source: 's', body: full, body_chars: full.length }] } } } } });
+  assert.equal(j.find((e) => e.type === 'retrieval_receipt').bodies['zatca-1'].length, full.length);
+  const r = evaluate(j, { outcome: 'completed', summary: 'WHT 5%', claims: claim }, { task: { title: 'withholding tax' }, availableTools: ['hq__compute'] });
+  assert.equal(r.verdict, 'pass', JSON.stringify(r.reasons));
 });

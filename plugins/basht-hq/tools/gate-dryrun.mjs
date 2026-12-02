@@ -17,10 +17,26 @@
 //   * attachment                every '### FILE' block of the prompt; the owner's own request text is added as attachment 'task_text'
 //   * classification            classifyTask({title:'', brief: <the owner's request>})
 //   * report                    { summary: final_text, outcome: 'completed' }, no claims
+//   * availableTools            INFERRED: the hq__ tools the agent discovered (tool_search / tool_describe excerpts name them as mcp:hq:<tool>) or executed. With no
+//                               tool call at all the tool set is UNKNOWN (undefined): N-1 findings are then advisories. A tool_search that names no compute = known absent.
+//                               --assume-tools a,b,c re-judges every run as if those tools were offered (what production would enforce).
 import { readFileSync, readdirSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { join, basename, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { classifyTask, buildJournalFromAudit, evaluate, extractNumbers } from '../lib/evidence-gate.mjs';
+import { classifyTask, buildJournalFromAudit, evaluate, extractNumbers, DEFAULT_BLOCK_ON } from '../lib/evidence-gate.mjs';
+
+// The captures hold no claims ledger, so CLAIMS_MISSING would fire on every classified run: it is left out of the verdicts printed here (K-1 and N-1 only).
+export const verdictOf = (res) => { const rs = res.reasons.filter((r) => r.code !== 'CLAIMS_MISSING'); return rs.some((r) => DEFAULT_BLOCK_ON.includes(r.code)) ? 'blocked' : (rs.length ? 'needs_review' : 'pass'); };
+
+export function inferTools(capture) {
+  const calls = capture.tool_calls ?? []; if (!calls.length) return undefined;
+  const set = new Set();
+  for (const c of calls) {
+    const { tool } = dispatchedTool(c); if (tool && c.status === 'executed' && tool.startsWith('hq__')) set.add(tool);
+    if (c.name === 'tool_search' || c.name === 'tool_describe') for (const m of unescapeLayers(c.result_excerpt ?? '').matchAll(/mcp:hq:(hq__[a-z_]{1,40})/g)) set.add(m[1]);
+  }
+  return [...set];
+}
 
 const sha = (s) => createHash('sha256').update(String(s), 'utf8').digest('hex');
 
@@ -76,14 +92,16 @@ export function journalFromCapture(capture, prompt) {
 }
 
 function judgeCase(dir, rep, opts) {
+  const assume = opts.assumeTools;
   const capture = JSON.parse(readFileSync(join(dir, rep, 'capture.json'), 'utf8'));
   const promptPath = join(dir, rep, 'prompt.txt');
   const prompt = existsSync(promptPath) ? readFileSync(promptPath, 'utf8') : '';
   const { journal, request } = journalFromCapture(capture, prompt);
   const classification = classifyTask({ title: '', brief: request });
   const finalText = String(capture.final_text ?? '');
-  const res = evaluate(journal, { summary: finalText, outcome: 'completed' }, { classification, retrievalNumbers: opts.retrievalNumbers });
-  const resC = evaluate(journal, { summary: finalText, outcome: 'completed' }, { classification, retrievalNumbers: opts.retrievalNumbers, numberScope: 'classified' });
+  const tools0 = inferTools(capture);
+  const res = evaluate(journal, { summary: finalText, outcome: 'completed' }, { classification, retrievalNumbers: opts.retrievalNumbers, availableTools: tools0 });
+  const resA = evaluate(journal, { summary: finalText, outcome: 'completed' }, { classification, retrievalNumbers: opts.retrievalNumbers, availableTools: assume });
   const tools = (capture.tool_calls ?? []).map((c) => dispatchedTool(c).tool);
   const count = (t) => tools.filter((x) => x === t).length;
   return {
@@ -92,17 +110,20 @@ function judgeCase(dir, rep, opts) {
     receipts: journal.filter((e) => e.type === 'retrieval_receipt' && e.record_ids.length).length,
     classes: classification.classes, matched: classification.matched.slice(0, 4).map((m) => m.term),
     final_chars: finalText.length, numbers_checked: res.notes.stats.numbers_checked,
-    verdict: res.verdict, verdict_numbers_classified_only: resC.verdict, reasons: res.reasons.map((r) => ({ code: r.code, detail: r.detail, ...(r.number ? { number: r.number } : {}) })),
-    unverified_numbers: res.reasons.filter((r) => r.code === 'UNVERIFIED_NUMBER').map((r) => r.number),
+    void: finalText.length === 0, compute_available: tools0 === undefined ? '?' : (tools0.includes('hq__compute') ? 'yes' : 'no'),
+    verdict: verdictOf(res), verdict_if_tools_offered: verdictOf(resA), derived: res.info.filter((i) => i.code === 'DERIVED_VERIFIED').map((i) => i.number), advisories: res.advisories.map((a) => a.number), reasons: res.reasons.filter((r) => r.code !== 'CLAIMS_MISSING').map((r) => ({ code: r.code, detail: r.detail, ...(r.number ? { number: r.number } : {}) })),
+    unverified_numbers: [...res.reasons, ...res.advisories].filter((r) => r.code === 'UNVERIFIED_NUMBER').map((r) => r.number),
+    unverified_if_tools_offered: [...resA.reasons, ...resA.advisories].filter((r) => r.code === 'UNVERIFIED_NUMBER').map((r) => r.number),
+    mismatches: res.reasons.filter((r) => r.code === 'RECOMPUTE_MISMATCH').map((r) => r.detail),
   };
 }
 
 function main(argv) {
-  const dirs = []; const opts = { json: false, out: null, retrievalNumbers: true, verbose: false };
+  const dirs = []; const opts = { json: false, out: null, retrievalNumbers: true, verbose: false, assumeTools: ['hq__compute', 'hq__knowledge_search', 'hq__task_read'] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json') opts.json = true; else if (a === '--out') opts.out = argv[++i]; else if (a === '--no-retrieval-numbers') opts.retrievalNumbers = false;
-    else if (a === '--verbose') opts.verbose = true; else if (a.startsWith('--')) { console.error('unknown option ' + a); process.exit(2); } else dirs.push(a);
+    else if (a === '--verbose') opts.verbose = true; else if (a === '--assume-tools') opts.assumeTools = String(argv[++i] ?? '').split(',').filter(Boolean); else if (a.startsWith('--')) { console.error('unknown option ' + a); process.exit(2); } else dirs.push(a);
   }
   if (!dirs.length) { console.error('usage: gate-dryrun.mjs <dir> [<dir> ...] [--json] [--out file] [--no-retrieval-numbers] [--verbose]'); process.exit(2); }
   const rows = [];
@@ -116,18 +137,17 @@ function main(argv) {
   if (opts.out) writeFileSync(opts.out, JSON.stringify(rows, null, 2));
   if (opts.json) { console.log(JSON.stringify(rows, null, 2)); return; }
   const pad = (s, n) => String(s).padEnd(n);
-  console.log([pad('run', 5), pad('case', 13), pad('tools', 5), pad('ks', 3), pad('cmp', 3), pad('class', 30), pad('K-1', 15), pad('N-1', 4), pad('verdict', 13), 'verdict(N-1 on classified only)'].join(' '));
+  console.log([pad('run', 4), pad('case', 12), pad('calls', 5), pad('ks', 2), pad('cmp', 3), pad('class', 29), pad('K-1', 12), pad('hq__compute', 11), pad('N-1 enf/adv/der', 15), pad('verdict', 13), 'verdict if tools offered'].join(' '));
   for (const r of rows) {
-    if (r.error) { console.log(`${pad(r.dir, 5)} ${pad(r.case_id, 13)} ERROR ${r.error}`); continue; }
+    if (r.error) { console.log(`${pad(r.dir, 4)} ${pad(r.case_id, 12)} ERROR ${r.error}`); continue; }
     const k1 = r.reasons.find((x) => x.code === 'NO_RETRIEVAL' || x.code === 'EMPTY_RETRIEVAL')?.code ?? (r.classes.length ? 'ok' : '-');
-    const n1 = r.unverified_numbers.length;
-    console.log([pad(r.dir, 5), pad(r.case_id, 13), pad(r.tool_calls, 5), pad(r.knowledge_search, 3), pad(r.compute, 3), pad(r.classes.join(',') || '-', 30), pad(k1, 15), pad(n1, 4), pad(r.verdict, 13), r.verdict_numbers_classified_only].join(' '));
-    if (opts.verbose && n1) console.log('      unverified: ' + r.unverified_numbers.slice(0, 12).join(', ') + (n1 > 12 ? ` (+${n1 - 12})` : ''));
+    const enf = r.reasons.filter((x) => x.code === 'UNVERIFIED_NUMBER').length;
+    console.log([pad(r.dir, 4), pad(r.case_id + (r.void ? '*' : ''), 12), pad(r.tool_calls, 5), pad(r.knowledge_search, 2), pad(r.compute, 3), pad(r.classes.join(',') || '-', 29), pad(k1, 12), pad(r.compute_available, 11), pad(`${enf}/${r.advisories.length}/${r.derived.length}`, 15), pad(r.verdict, 13), r.verdict_if_tools_offered].join(' '));
+    if (opts.verbose) { if (r.unverified_numbers.length) console.log('      unverified: ' + r.unverified_numbers.slice(0, 12).join(', ')); if (r.derived.length) console.log('      derived-verified: ' + r.derived.slice(0, 12).join(', ')); if (r.mismatches.length) console.log('      MISMATCH: ' + r.mismatches.join(' | ')); }
   }
-  const by = (v) => rows.filter((r) => r.verdict === v).length;
-  const byC = (v) => rows.filter((r) => r.verdict_numbers_classified_only === v).length;
-  console.log(`\n${rows.length} runs, N-1 on every report: pass ${by('pass')}, needs_review ${by('needs_review')}, blocked ${by('blocked')}`);
-  console.log(`${rows.length} runs, N-1 on classified tasks only: pass ${byC('pass')}, needs_review ${byC('needs_review')}, blocked ${byC('blocked')}`);
+  const tally = (key) => ['pass', 'pass_with_waiver', 'needs_review', 'blocked'].map((v) => `${v} ${rows.filter((r) => r[key] === v).length}`).join(', ');
+  console.log(`\n${rows.length} runs (* = void: empty final text). As captured (tool set inferred): ${tally('verdict')}`);
+  console.log(`If hq__compute / hq__knowledge_search had been offered to every agent (N-1 enforced on classified tasks): ${tally('verdict_if_tools_offered')}`);
 }
 if (import.meta.url === `file://${process.argv[1]}`) main(process.argv.slice(2));
 export { extractNumbers };
