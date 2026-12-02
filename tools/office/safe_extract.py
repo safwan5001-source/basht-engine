@@ -87,7 +87,12 @@ DDE_XML = re.compile(rb"<f[ >][^<]{0,400}?(?:\w+\|'|\bDDE\w*\s*\()|<ddeLink\b|\b
 # a formula element, with or without a namespace prefix (<f>, <f t=..>, <s:f>) and with any white space (a newline, a tab) before its attributes:
 # conservative on purpose, because "no formulas" makes the worker skip the formula pass (an uncached formula would then vanish silently)
 FORMULA_TAG = re.compile(rb"<(?:[A-Za-z_][\w.\-]*:)?f[\s>/]")
-HIDDEN_XML = re.compile(rb'<(?:row|col)\b[^>]*\shidden\s*=\s*"(?:1|true)"|<p:sld\b[^>]*\sshow\s*=\s*"(?:0|false)"', re.I)
+# a hidden row/column (xlsx) or hidden slide (pptx), whatever the XML spelling: an optional namespace prefix on the element (<s:row>, <p:sld>),
+# either quote character on the value (hidden='1'), white space around "=", and a quoted value that itself holds a ">" (valid XML). Attribute text can
+# never hold a raw "<" (XML escapes it), so the attribute scan stops at the next tag: linear in the part, not quadratic on an unterminated quote.
+_ATTRS = rb"""(?:[^<>"']|"[^"<]*"|'[^'<]*')*?"""
+HIDDEN_XML = re.compile(rb"""<(?:[A-Za-z_][\w.\-]*:)?(?:row|col)\b""" + _ATTRS + rb"""\shidden\s*=\s*(?:"(?:1|true)"|'(?:1|true)')"""
+                        rb"""|<(?:[A-Za-z_][\w.\-]*:)?sld\b""" + _ATTRS + rb"""\sshow\s*=\s*(?:"(?:0|false)"|'(?:0|false)')""", re.I)
 HIDDEN_PARTS = ("xl/", "ppt/slides/")                  # docx hidden text / tracked deletions are detected by the worker; "xl/": ANY part (a workbook may
                                                        # keep its sheets anywhere under xl/ — the relationships say where — and zip names are case-sensitive)
 

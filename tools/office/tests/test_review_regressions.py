@@ -479,6 +479,50 @@ class ReviewRegressions(unittest.TestCase):
         wb.save(path)
         return path
 
+    def _rewrite_part(self, src, dst, part, fn):
+        with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zo:
+            for i in zi.infolist():
+                d = zi.read(i.filename)
+                zo.writestr(i.filename, fn(d) if i.filename == part else d)
+        return dst
+
+    def test_hidden_rows_columns_and_slides_are_found_in_any_xml_spelling(self):
+        """Codex P2 (PR #3): hidden='1' (single quotes) and a prefixed element (<s:row hidden="1">) were not seen by the preflight, so hidden values
+        were shown as ordinary data with no warning. Every equivalent spelling now raises hidden_content; a visible sheet raises none."""
+        import openpyxl
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws["A1"], ws["A2"], ws["A3"] = "shown", "SECRET-ROW", "shown too"
+        ws.row_dimensions[2].hidden = True
+        plain = self._save(wb, "hidden-plain.xlsx")
+        part = "xl/worksheets/sheet1.xml"
+        self.assertIn("hidden_content", self.run_x(plain, "xlsx")["meta"]["warnings"])
+
+        def single(d):
+            return d.replace(b'hidden="1"', b"hidden='1'")
+
+        def prefixed(d):
+            d = re.sub(rb"<(/?)([A-Za-z]\w*)", rb"<\1s:\2", d)
+            return d.replace(b'xmlns="', b'xmlns:s="', 1)
+        for name, fn in (("single", single), ("prefixed", prefixed), ("both", lambda d: single(prefixed(d)))):
+            var = self._rewrite_part(plain, os.path.join(self.tmp, "hidden-%s.xlsx" % name), part, fn)
+            with zipfile.ZipFile(var) as z:
+                self.assertTrue(b"hidden" in z.read(part), name)
+            r = self.run_x(var, "xlsx")
+            self.assertTrue(r["ok"], (name, r))
+            self.assertIn("hidden_content", r["meta"]["warnings"], name)
+        wb2 = openpyxl.Workbook()
+        wb2.active["A1"] = "all visible"
+        self.assertNotIn("hidden_content", self.run_x(self._save(wb2, "visible.xlsx"), "xlsx")["meta"]["warnings"])
+        # a hidden slide spelled with single quotes
+        deck = self._pptx_with_frames("hidden-slide.pptx", smartart_text=None)
+        with zipfile.ZipFile(deck) as z:
+            sld = z.read("ppt/slides/slide1.xml")
+        hid = self._rewrite_part(deck, os.path.join(self.tmp, "hidden-slide-2.pptx"), "ppt/slides/slide1.xml",
+                                 lambda d: d.replace(b"<p:sld ", b"<p:sld show='0' ", 1))
+        self.assertIn("hidden_content", self.run_x(hid, "pptx")["meta"]["warnings"])
+        self.assertNotIn("hidden_content", self.run_x(deck, "pptx")["meta"]["warnings"])
+
     def test_formula_in_a_relocated_sheet_part_is_reported(self):
         """Independent review (PR #3): the formula/hidden scan covered only xl/worksheets/; a workbook may keep a sheet elsewhere under xl/."""
         import openpyxl
