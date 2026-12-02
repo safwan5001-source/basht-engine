@@ -370,6 +370,34 @@ class ReviewRegressions(unittest.TestCase):
         r2 = self.run_x(self._save(wb2, "few-comments.xlsx"), "xlsx")
         self.assertNotIn("text_truncated", r2["meta"]["warnings"])
 
+    def test_xlsx_comments_that_do_not_fit_the_chunk_are_reported_with_a_valid_cursor(self):
+        """Codex P2 (PR #3), its exact scenario: one sheet whose rows fit but whose 150 comments x 450 characters do not. The block used to be dropped whole
+        and the continuation became «x1:1» (bad_cursor). Now: as many comments as fit, the rest said in the text, text_truncated, and no invalid cursor."""
+        import openpyxl
+        from openpyxl.comments import Comment
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws["A1"] = "total"
+        for i in range(150):
+            ws.cell(row=2 + i, column=1, value=i).comment = Comment(("c%03d " % i) + "x" * 445, "a")
+        path = self._save(wb, "fat-comments.xlsx")
+        r = self.run_x(path, "xlsx")
+        self.assertTrue(r["ok"], r)
+        _, body = self.body(r)
+        self.assertIn("text_truncated", r["meta"]["warnings"])
+        self.assertIn("NOT read", body, "what did not fit is said in the text")
+        self.assertIn("c000", body, "the comments that fit ARE shown")
+        cursor = r["meta"].get("nextCursor")
+        self.assertIsNone(cursor, "a single sheet: nothing follows, and no continuation is advertised that skips content")
+        # with a second sheet the continuation (if any) must be a valid one
+        ws2 = wb.create_sheet("second")
+        ws2["A1"] = "next"
+        r2 = self.run_x(self._save(wb, "fat-comments-2.xlsx"), "xlsx")
+        c2 = r2["meta"].get("nextCursor")
+        if c2:
+            r3 = self.run_x(self._save(wb, "fat-comments-2.xlsx"), "xlsx", "--cursor", c2)
+            self.assertTrue(r3["ok"], r3)
+
     def _save(self, wb, name):
         path = os.path.join(self.tmp, name)
         wb.save(path)

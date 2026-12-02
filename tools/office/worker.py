@@ -367,6 +367,7 @@ def _sheet_targets(zf):
 
 
 COMMENT_SHOWN, COMMENT_CHARS, COMMENT_SCAN = 200, 500, 2000
+COMMENT_NOTICE_UNITS = 220      # room reserved for the closing «NOT read» line of a comment block
 
 
 def _comments(zf, part):
@@ -543,21 +544,38 @@ def do_xlsx():
         if cpart and in_chunk:
             cm, more = _comments(zf, cpart)
             if cm:
+                # The comment block is sized to the room that is LEFT in this chunk: it is never handed to out.add() unless it fits (a block that does not
+                # fit would be dropped whole and the continuation would skip it — unreachable, and for the last sheet an invalid cursor). What is not
+                # shown is said in the text, the warning is raised and the notes carry it (Codex P2, PR #3).
+                head = "\nCell comments (sheet %d):\n" % (si + 1)
+                room = out.budget - out.n - 1
+                used = u16(head) + COMMENT_NOTICE_UNITS
                 lines, cut = [], 0
                 for ref, t in cm[:COMMENT_SHOWN]:
                     tt = md_cell(t)
-                    if len(tt) > COMMENT_CHARS:
-                        cut += 1
+                    was_cut = len(tt) > COMMENT_CHARS
+                    if was_cut:
                         tt = tt[:COMMENT_CHARS] + " ⟨… this comment was cut here⟩"
-                    lines.append("- %s: %s" % (md_cell(ref), tt))
-                hidden = max(0, len(cm) - COMMENT_SHOWN)
-                if hidden or more:     # a fixed limit is never a silent one: the text says it, the warning is raised, the notes carry it
-                    lines.append("⟨… %s further comments of this sheet were NOT read⟩" % (("%d+" % (len(cm) - COMMENT_SHOWN)) if more else str(hidden)))
-                if hidden or more or cut:
+                    line = "- %s: %s" % (md_cell(ref), tt)
+                    if used + u16(line) + 1 > room:
+                        break
+                    used += u16(line) + 1
+                    lines.append(line)
+                    cut += 1 if was_cut else 0
+                missing = len(cm) - len(lines)
+                lost = bool(missing or more)
+                added = False
+                if lines and not out.full:
+                    if lost:
+                        lines.append("⟨… %s further comments of this sheet were NOT read (over the limit or no room left in this reading)⟩" % (
+                            ("%d+" % missing) if more else str(missing)))
+                    added = out.add(head + "\n".join(lines), "x%d:%d" % (si + 1, 1))
+                if not added:
+                    lost = True                      # nothing of the block could be shown
+                if lost or cut:
                     WARN.add("text_truncated")
-                    NOTES.append("sheet %d: some cell comments were not read in full (%d cut at %d characters; %s not shown)" % (
-                        si + 1, cut, COMMENT_CHARS, ("more than %d" % COMMENT_SHOWN) if (hidden or more) else "none"))
-                out.add("\nCell comments (sheet %d):\n" % (si + 1) + "\n".join(lines), "x%d:%d" % (si + 1, 1))
+                    NOTES.append("sheet %d: cell comments not read in full (%d shown%s, %d cut at %d characters)" % (
+                        si + 1, len(lines) if added else 0, " of at least %d" % (len(cm) + (1 if more else 0)) if lost else "", cut, COMMENT_CHARS))
         if stop_all:
             break
     names = zf.namelist()
