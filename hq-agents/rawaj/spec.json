@@ -24,8 +24,6 @@
   "tools": {
    "profile": "minimal",
    "alsoAllow": [
-    "web_search",
-    "web_fetch",
     "view_image",
     "pdf",
     "hq__task_read",
@@ -38,7 +36,8 @@
     "hq__note_put",
     "hq__compute",
     "hq__escalate",
-    "hq__task_report"
+    "hq__task_report",
+    "broker__web_fetch_allowlisted"
    ],
    "deny": [
     "group:runtime",
@@ -113,7 +112,6 @@
     "hq__evidence_request",
     "hq__oversight_alert",
     "hq__audit_read",
-    "broker__web_fetch_allowlisted",
     "broker__daftra_read*",
     "broker__daftra_report*",
     "broker__daftra_invoice_pdf",
@@ -130,7 +128,11 @@
     "broker__ads_*",
     "read",
     "memory_search",
-    "memory_get"
+    "memory_get",
+    "group:web",
+    "web_search",
+    "web_fetch",
+    "x_search"
    ],
    "fs": {
     "workspaceOnly": true
