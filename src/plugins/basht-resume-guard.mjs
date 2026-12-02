@@ -850,6 +850,10 @@ function readMarkAt(file, now) {
     const until = j?.until;
     if (typeof until !== "number" || !Number.isFinite(until)) return { tainted: true, why: "file_garbled", sticky: true };
     const sticky = j?.sticky === true;
+    // owner decision (2026-12-02): the window is NOT enough. A conversation that ever received a document (sticky mark) stays tainted for live
+    // owner turns too: the document stays in the model's context, and an instruction hidden in it can steer a later turn. Reads, the extractor and
+    // plain chat stay free; acting tools ask. The owner works freely in a NEW conversation (documents never cross conversations).
+    if (sticky) return { tainted: true, why: "sticky", until, sticky };
     return until > now ? { tainted: true, why: "window", until, sticky } : { tainted: false, why: "expired", until, sticky };
   } catch { return { tainted: true, why: "file_unreadable", sticky: true }; } finally { try { fs.closeSync(fd); } catch { /* closed */ } }
 }
@@ -1184,7 +1188,10 @@ export function createGuard(config, log = () => {}) {
           }
         }
         if (tst?.tainted) {
-          const cannotAskT = typeof ctx?.trigger === "string" && ctx.trigger !== "user";
+          // the run's own trigger decides when the call carries none (a memory flush or cron run cannot show a card); an unseen run: as before
+          const ridT = ctx?.runId ?? event?.runId;
+          const trigT = typeof ctx?.trigger === "string" ? ctx.trigger : nonEmpty(ridT) ? runs.get(ridT)?.trigger : undefined;
+          const cannotAskT = typeof trigT === "string" ? trigT !== "user" : tst.sticky === true; // unknown trigger: a sticky (document) conversation fails closed
           log(`attachment taint (${cannotAskT ? "blocked" : "asked"}): ${String(toolName).slice(0, 40)}`);
           if (cannotAskT) {
             return { block: true, blockReason: "Blocked: this conversation recently received an attachment (untrusted content). Acting tools need the owner's approval in their own turn." };

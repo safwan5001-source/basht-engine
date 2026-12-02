@@ -433,7 +433,7 @@ test("taintGated: free names are exact (closed list), the management tools' read
   assert.equal(taintGated("evil__daftra_whoami", {}), true);
 });
 
-test("review P1: createTaintMarker writes a STICKY mark for files; after the window non-owner runs (memory, cron, event…) stay BLOCKED, owner turns unchanged", async () => {
+test("review P1: createTaintMarker writes a STICKY mark for files; after the window non-owner runs (memory, cron, event…) stay BLOCKED and live owner turns keep asking for acting tools", async () => {
   const stateDir = tmpState();
   ensureTaintDir(stateDir);
   let clock = Date.now();
@@ -451,14 +451,18 @@ test("review P1: createTaintMarker writes a STICKY mark for files; after the win
   assert.ok(asked(call(g, ownerTurn(g), "exec", { command: "id" })));
   // after the window (clock advanced well past the window and the 1 s cache)
   clock += TAINT_WINDOW_MS + 60_000;
-  assert.ok(free(call(g, ownerTurn(g), "exec", { command: "id" })), "a live owner turn after the window: unchanged");
-  assert.ok(free(call(g, ownerTurn(g), "read", { path: "MEMORY.md" })));
+  // owner decision 2026-12-02: the window is not enough; the conversation that received a document stays protected for acting tools
+  assert.ok(asked(call(g, ownerTurn(g), "exec", { command: "id" })), "a live owner turn after the window: STILL asks (the document is in the context)");
+  assert.ok(free(call(g, ownerTurn(g), "read", { path: "MEMORY.md" })), "reads and plain chat stay free");
+  assert.ok(free(call(g, ownerTurn(g), "exec", { command: "basht-extract " + "a".repeat(32) })), "the extractor stays free");
+  const OTHER = "agent:main:app:owner:" + "b".repeat(32); // a NEW conversation never saw a document: normal work, no card
+  assert.ok(free(call(g, ownerTurn(g, OTHER), "exec", { command: "id" }, { key: OTHER })), "a new conversation is untouched");
   for (const trigger of ["memory", "cron", "event", "overflow", "manual"]) {
     const r = ownerTurn(g, KEY, trigger);
     for (const [t, p] of [["exec", { command: "id" }], ["write", { path: "MEMORY.md", content: "x" }], ["message", { action: "send", message: "x" }]]) {
       const d = call(g, r, t, p, { trigger });
       assert.ok(blocked(d), `${trigger}: ${t}`);
-      assert.match(d.blockReason, /owner's own turn/);
+      assert.match(d.blockReason, /owner's (own turn|approval)/);
     }
     assert.ok(free(call(g, r, "read", { path: "MEMORY.md" }, { trigger })), "reads stay free");
   }
@@ -466,7 +470,7 @@ test("review P1: createTaintMarker writes a STICKY mark for files; after the win
   const rm = ownerTurn(g, KEY, "memory");
   assert.ok(blocked(g.before_tool_call({ toolName: "exec", params: { command: "id" }, runId: rm }, { runId: rm, sessionKey: KEY })));
   const ru = ownerTurn(g, KEY, "user");
-  assert.ok(free(g.before_tool_call({ toolName: "exec", params: { command: "id" }, runId: ru }, { runId: ru, sessionKey: KEY })));
+  assert.ok(asked(g.before_tool_call({ toolName: "exec", params: { command: "id" }, runId: ru }, { runId: ru, sessionKey: KEY })), "a live owner turn: the card (also after the window)");
   assert.ok(blocked(g.before_tool_call({ toolName: "exec", params: { command: "id" }, runId: "never-seen" }, { runId: "never-seen", sessionKey: KEY })));
   // never collected, and other sessions untouched
   clock += 365 * 24 * 60 * 60_000;

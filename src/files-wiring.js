@@ -34,17 +34,43 @@ export function filesStagedSweepMode(env = process.env) {
  * The bridge's `filesDeps` ({} with the flag off). `extractor` may be injected (tests); otherwise ENG-2's extractor on `stateDir`.
  * @param {{ env?: object, stateDir: string, workspaceDir: string, extractor?: any }} o
  */
-export function createFilesDeps({ env = process.env, stateDir, workspaceDir, extractor } = {}) {
+const SANDBOX_RANK = { "audit-hook-only": 0, seccomp: 1, kernel: 2 };
+/** Owner decision (2026-12-02): documents are parsed ONLY under real isolation. Required level: OFFICE_REQUIRE_SANDBOX (default "kernel";
+ *  "seccomp" or "audit-hook-only" are explicit, documented downgrades). Anything unknown or lower than required: the extractor is OFF. */
+export function requiredSandbox(env = process.env) {
+  const v = String(env?.OFFICE_REQUIRE_SANDBOX ?? "kernel").trim();
+  return v in SANDBOX_RANK ? v : "kernel";
+}
+
+export function createFilesDeps({ env = process.env, stateDir, workspaceDir, extractor, officeFactory = createOfficeExtractor, log } = {}) {
   if (!filesEnabled(env)) return {};
   // review F8: the taint dir exists from the start (0700), so the guard can read a MISSING dir as tainted (someone removed it to open
   // the gate). A failure here is not fatal: the guard then treats every app session as tainted (fail closed) until it exists.
   try { ensureTaintDir(stateDir); } catch { /* fail closed in the guard */ }
   let ex = extractor;
   if (ex === undefined) {
-    const office = createOfficeExtractor({ stateDir, ...(env?.OFFICE_PYTHON?.trim() ? { python: env.OFFICE_PYTHON.trim() } : {}) });
+    const office = officeFactory({ stateDir, ...(env?.OFFICE_PYTHON?.trim() ? { python: env.OFFICE_PYTHON.trim() } : {}) });
+    const required = requiredSandbox(env);
+    let probing = null, probedAt = 0;
+    const levelOk = () => (SANDBOX_RANK[office.sandboxLevel?.()?.level] ?? -1) >= SANDBOX_RANK[required];
+    // the worker's confinement is READ from the extractor (a probe in this environment), never assumed; until it reports the level the
+    // extractor is off, and a failed probe is retried at most once a minute
+    const ensureProbe = () => {
+      if (levelOk() || probing || Date.now() - probedAt < 60_000 || !office.officeAvailable()) return;
+      probedAt = Date.now();
+      probing = Promise.resolve(office.probeOffice()).catch(() => null).finally(() => {
+        probing = null;
+        log?.info?.("files", `office sandbox level=${office.sandboxLevel?.()?.level ?? "unknown"} required=${required} ${levelOk() ? "ok" : "OFF"}`);
+      });
+    };
+    ensureProbe();
     ex = {
-      extract: (a) => office.extractFile(a),
-      capabilities: () => { const o = office.officeAvailable(); return { office: o, ocr: o && office.ocrAvailable() }; },
+      extract: async (a) => {
+        ensureProbe();
+        if (!levelOk()) return { ok: false, error: "engine_unavailable", meta: {} }; // never parse a document without the required isolation
+        return office.extractFile(a);
+      },
+      capabilities: () => { ensureProbe(); const o = office.officeAvailable() && levelOk(); return { office: o, ocr: o && office.ocrAvailable() }; },
     };
   }
   return {

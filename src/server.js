@@ -802,7 +802,7 @@ const appBridge = createAppBridge({
   signing: signingConfigFromEnv(process.env, (msg) => log.warn("app-bridge", msg)),
   // B7 documents (src/files-wiring.js): {} unless BASHT_FILES=on; then the safe extractor, the guard's taint mark and the outbox.
   // The files routes and files.v1 open only while the threads readiness gate is open (fail closed).
-  filesDeps: createFilesDeps({ env: process.env, stateDir: STATE_DIR, workspaceDir: WORKSPACE_DIR }),
+  filesDeps: createFilesDeps({ env: process.env, stateDir: STATE_DIR, workspaceDir: WORKSPACE_DIR, log: { info: (t, m) => console.log(`[${t}] ${m}`) } }),
 });
 // B7 (BASHT_FILES=on and the bridge on only): the sweeper of the engine's openclaw-staged-* copies, per BASHT_STAGED_SWEEP (default
 // dry-run: counts only). The bridge's own app-staging sweeper starts with its files store. Flag off: nothing starts.
