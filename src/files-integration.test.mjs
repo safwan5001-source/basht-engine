@@ -334,8 +334,10 @@ test("end to end (real extractor): upload a DOCX through POST /files, send it, t
   const env = { BASHT_THREADS: "on", BASHT_FILES: "on", OFFICE_PYTHON };
   const b = await wired({ env });
   try {
-    const st = (await b.call("GET", "/status")).json;
-    assert.ok(st.features.includes("files.office.v1"), "the real extractor is advertised");
+    // owner decision 2026-12-02: the extractor is advertised only once its confinement was PROBED at the required level (async, a second or two)
+    let st = (await b.call("GET", "/status")).json;
+    for (let i = 0; i < 100 && !st.features.includes("files.office.v1"); i++) { await new Promise((r) => setTimeout(r, 150)); st = (await b.call("GET", "/status")).json; }
+    assert.ok(st.features.includes("files.office.v1"), "the real extractor is advertised once the isolation probe reported the required level");
     const bytes = fs.readFileSync(docxPath);
     const up = await b.upload(bytes, `?idem=${IDEM}&ext=docx`, { "x-basht-content-sha256": sha(bytes) });
     assert.equal(up.status, 201, JSON.stringify(up.json));
