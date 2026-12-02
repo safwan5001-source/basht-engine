@@ -50,7 +50,7 @@ export const PROTECTED = Object.freeze(["main"]); export const MASK = "__OPENCLA
 export const JOURNAL_FILE = "hq-agents.journal.json", JOURNAL_TTL_MS = 24 * 3600_000; const JOURNAL_MAX_BYTES = 1 << 20, FUTURE_SKEW_MS = 60_000;
 const SEED_ONCE = ["name", "identity", "workspace", "model", "skills", "memory", "params"]; const ENFORCED = ["tools", "subagents"]; const ENTRY_KEYS = [...SEED_ONCE, ...ENFORCED];
 const TOOL_KEYS = ["profile", "allow", "alsoAllow", "deny", "fs", "elevated", "agentToAgent"]; const PROFILES = ["minimal", "messaging", "coding", "full"];   // tightest first
-const SEG_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/, SAFE_ITEM = /^[A-Za-z0-9_.:*/-]{1,128}$/, HID_ITEM = /^[A-Za-z0-9_-]{1,64}$/, PFX_ITEM = /^[A-Za-z0-9:_-]{1,64}$/, REF_RE = /^\$\{[A-Z][A-Z0-9_]{1,63}\}$/;
+const SEG_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/, SAFE_ITEM = /^[A-Za-z0-9_.:*/-]{1,128}$/, HID_ITEM = /^[A-Za-z0-9_-]{1,64}$/, PFX_ITEM = /^hook:[A-Za-z0-9:_-]{0,58}$/, REF_RE = /^\$\{[A-Z][A-Z0-9_]{1,63}\}$/;
 const SECRET_SHAPES = /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|\bgh[pousr]_[A-Za-z0-9]{16,}|\bgithub_pat_|\bxox[abeposr]-|\bAKIA[0-9A-Z]{12,}|\beyJ[A-Za-z0-9_-]{8,}\.|\bBearer\s+\S{8,}/;
 const SECRETISH_KEY = /token|secret|passw|credential|api[_-]?key|authori[sz]ation|bearer|private[_-]?key|cookie/i, ENVISH_KEY = /^(env|environment|headers)$/i;
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -81,14 +81,17 @@ const validToken = (env) => { const t = env?.[HOOKS_TOKEN_ENV]; return typeof t 
 
 // ---- values that may be persisted or written: shape, secrets, allow-list ----
 /** Does anything in v look like a redaction marker, a secret shape, a literal under a secret-ish key, or a literal env/headers value? (a ${VAR} reference is fine) */
-export function looksSecret(v, key = "", envish = false) {
-  if (typeof v === "string") return v.includes(MASK) || SECRET_SHAPES.test(v) || (v !== "" && !REF_RE.test(v) && (SECRETISH_KEY.test(key) || envish));
-  if (Array.isArray(v)) return v.some((x) => looksSecret(x, key, envish));
-  if (isObj(v)) return Object.entries(v).some(([k, x]) => looksSecret(x, k, envish || ENVISH_KEY.test(k)));
+export function looksSecret(v, key = "", envish = false, secrets = []) {
+  if (typeof v === "string") return v.includes(MASK) || SECRET_SHAPES.test(v) || (v !== "" && !REF_RE.test(v) && (SECRETISH_KEY.test(key) || envish)) || secrets.some((x) => v.includes(x));   // secrets: the values of this process's secret-named env vars (a RESOLVED ${VAR})
+  if (Array.isArray(v)) return v.some((x) => looksSecret(x, key, envish, secrets));
+  if (isObj(v)) return Object.entries(v).some(([k, x]) => looksSecret(x, k, envish || ENVISH_KEY.test(k), secrets));
   return false;
 }
+const SECRET_ENV_NAME = /TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL|PRIVATE_?KEY|AUTH/i;
+/** Values of the secret-named env vars (12+ chars): if one shows up inside a value read back from the CLI, the CLI printed a resolved ${VAR}. Never logged or stored. */
+export const secretValues = (env) => Object.entries(env ?? {}).filter(([k, v]) => SECRET_ENV_NAME.test(k) && typeof v === "string" && v.length >= 12).map(([, v]) => v);
 const depthOf = (v, d = 0) => (d > 12 ? d : Array.isArray(v) ? Math.max(d, ...v.map((x) => depthOf(x, d + 1))) : isObj(v) ? Math.max(d, ...Object.values(v).map((x) => depthOf(x, d + 1))) : d);
-const plain = (v) => { try { return JSON.stringify(v).length <= 65536 && depthOf(v) <= 8 && !looksSecret(v); } catch { return false; } };
+const plain = (v, secrets = []) => { try { return JSON.stringify(v).length <= 65536 && depthOf(v) <= 8 && !looksSecret(v, "", false, secrets); } catch { return false; } };
 const strList = (v, { max = 400, item = SAFE_ITEM } = {}) => Array.isArray(v) && v.length <= max && v.every((x) => typeof x === "string" && item.test(x));
 const modelOk = (m) => isObj(m) && Object.keys(m).every((k) => k === "primary" || k === "fallbacks") && typeof m.primary === "string" && MODEL_RE.test(m.primary) && Array.isArray(m.fallbacks) && m.fallbacks.length <= 8 && m.fallbacks.every((f) => typeof f === "string" && MODEL_RE.test(f));
 export function toolValueOk(k, v) {
@@ -106,7 +109,7 @@ export function flatten(base, v, out = [], depth = 0) {
   else { out.push([base, v]); if (out.length > 500) throw new Error("more than 500 leaves"); }
   return out;
 }
-const removableReason = (e) => { if (!isObj(e)) return "the entry is not an object"; try { flatten("x", e); } catch (x) { return x.message; } if (!plain(e)) return "it contains something that looks like a secret or a resolved/masked value, or is too large"; return null; };
+const removableReason = (e, secrets) => { if (!isObj(e)) return "the entry is not an object"; try { flatten("x", e); } catch (x) { return x.message; } if (!plain(e, secrets)) return "it contains something that looks like a secret or a resolved/masked value, or is too large"; return null; };
 
 const idPat = "([a-z][a-z0-9_-]{1,31})";
 const P_ENTRY = new RegExp(`^agents\\.entries\\.${idPat}$`), P_LEAF = new RegExp(`^agents\\.entries\\.${idPat}\\.(${ENTRY_KEYS.join("|")})$`);
@@ -126,22 +129,22 @@ export function pathKind(path, known) {
 const priorOk = (p) => isObj(p) && ((p.state === "unset" && Object.keys(p).length === 1) || (p.state === "value" && Object.keys(p).length === 2 && p.value !== undefined));
 const hooksWholeOk = (v, known) => isObj(v) && Object.keys(v).sort().join() === "allowRequestSessionKey,allowedAgentIds,allowedSessionKeyPrefixes,defaultSessionKey,enabled,path,token" && v.enabled === true && v.token === HOOKS_REF && v.path === "/hooks" && v.allowRequestSessionKey === true
   && v.defaultSessionKey === "hook:hq:unbound" && strList(v.allowedAgentIds, { max: 20, item: HID_ITEM }) && v.allowedAgentIds.length > 0 && v.allowedAgentIds.every((x) => known.has(x) && !PROTECTED.includes(x)) && sameJson(v.allowedSessionKeyPrefixes, ["hook:hq:"]);
-const idsListOk = (v) => strList(v, { max: 200, item: HID_ITEM }) && !v.includes("main") && !v.includes("*");
+const idsListOk = (v) => strList(v, { max: 200, item: HID_ITEM }) && !v.includes("*") && !v.some((x) => x.toLowerCase().replace(/[^a-z0-9]/g, "") === "main");   // "Main" / "m-a-i-n" must not slip past an exact compare
 /** null when the write is one this module could have produced; else the reason. Used on the planner's own output AND on every journal entry at replay. */
 export function validateWrite(w, ctx) {
   if (!isObj(w)) return "not an object"; for (const k of Object.keys(w)) if (!["path", "value", "unset", "prior", "after"].includes(k)) return `unexpected field ${shown(k)}`;
   const k = pathKind(w.path, ctx.known); if (!k) return `path not allowed: ${shown(w.path)}`;
   if (w.unset !== undefined && typeof w.unset !== "boolean") return "unset is not a boolean"; const unset = w.unset === true;
   if (!priorOk(w.prior)) return "prior malformed"; const pU = w.prior.state === "unset", pv = w.prior.value;
-  if (w.after !== undefined && w.after !== null) { const a = w.after; if (!isObj(a) || !["unset", "value", "unknown"].includes(a.state) || (a.state === "value" ? !plain(a.value) : Object.keys(a).length !== 1)) return "re-read record malformed"; }
+  if (w.after !== undefined && w.after !== null) { const a = w.after; if (!isObj(a) || !["unset", "value", "unknown"].includes(a.state) || (a.state === "value" ? !plain(a.value, ctx.secrets) : Object.keys(a).length !== 1)) return "re-read record malformed"; }
   switch (k.kind) {
     case "entry":
-      if (unset) { if (w.value !== null) return "a removal carries a value"; if (pU) return "a removal needs the prior entry"; const r = removableReason(pv); return r ? `entry cannot be backed up safely: ${r}` : null; }
-      if (!pU) return "a create needs prior unset"; { const v = w.value; if (!isObj(v) || !Object.keys(v).every((x) => ENTRY_KEYS.includes(x))) return "entry has keys outside the allow-list"; if (v.workspace !== dirOf(ctx.dataDir, k.id)) return "workspace is not this agent's directory"; if (!modelOk(v.model)) return "model malformed"; if (v.tools !== undefined && !toolsOk(v.tools)) return "tools malformed"; if (v.subagents !== undefined && !subagentsOk(v.subagents)) return "subagents malformed"; return plain(v) ? null : "entry value looks secret or is too large"; }
+      if (unset) { if (w.value !== null) return "a removal carries a value"; if (pU) return "a removal needs the prior entry"; const r = removableReason(pv, ctx.secrets); return r ? `entry cannot be backed up safely: ${r}` : null; }
+      if (!pU) return "a create needs prior unset"; { const v = w.value; if (!isObj(v) || !Object.keys(v).every((x) => ENTRY_KEYS.includes(x))) return "entry has keys outside the allow-list"; if (v.workspace !== dirOf(ctx.dataDir, k.id)) return "workspace is not this agent's directory"; if (!modelOk(v.model)) return "model malformed"; if (v.tools !== undefined && !toolsOk(v.tools)) return "tools malformed"; if (v.subagents !== undefined && !subagentsOk(v.subagents)) return "subagents malformed"; return plain(v, ctx.secrets) ? null : "entry value looks secret or is too large"; }
     case "leaf": {
       if (unset || !pU) return "a seed leaf is created from unset"; const v = w.value;
       if (k.key === "workspace") return v === dirOf(ctx.dataDir, k.id) ? null : "workspace is not this agent's directory"; if (k.key === "model") return modelOk(v) ? null : "model malformed";
-      if (k.key === "tools") return toolsOk(v) ? null : "tools malformed"; if (k.key === "subagents") return subagentsOk(v) ? null : "subagents malformed"; if (k.key === "name" && !(typeof v === "string" && v.length <= 200)) return "name malformed"; return plain(v) ? null : "value looks secret or is too large"; }
+      if (k.key === "tools") return toolsOk(v) ? null : "tools malformed"; if (k.key === "subagents") return subagentsOk(v) ? null : "subagents malformed"; if (k.key === "name" && !(typeof v === "string" && v.length <= 200)) return "name malformed"; return plain(v, ctx.secrets) ? null : "value looks secret or is too large"; }
     case "tool":
       if (unset) return k.key === "allow" && w.value === null && !pU && toolValueOk("allow", pv) ? null : "only tools.allow can be unset, with its prior list";
       return toolValueOk(k.key, w.value) && (pU || toolValueOk(k.key, pv)) ? null : "tool policy value malformed";
@@ -366,7 +369,7 @@ async function applyInner(run, env, log, { appDir = env?.BASHT_APP_DIR || "/app"
 
   const work = async (lk) => {
     const known = new Set((await readdir(join(appDir, "hq-agents")).catch(() => [])).filter((x) => ID_RE.test(x) && !PROTECTED.includes(x)));
-    const ctx = { known, dataDir, tok: validToken(env), now, log, env, journalPath };
+    const ctx = { known, dataDir, tok: validToken(env), secrets: secretValues(env), now, log, env, journalPath };
     // 1. repair a killed run first, on every start, whatever the switches say
     const rp = await replayJournal(run, ctx);
     if (rp.state === "stop") { log.warn?.("hq-agents", rp.why); return { ...base(), error: rp.why, ...(rp.failed ? { failed: rp.failed, skipped: rp.skipped } : {}) }; }
@@ -380,7 +383,7 @@ async function applyInner(run, env, log, { appDir = env?.BASHT_APP_DIR || "/app"
       let s; try { s = JSON.parse(await io.readFile(join(appDir, "hq-agents", id, "spec.json"), "utf8")); } catch { return stop(`no readable spec for ${id}`); }
       if (!isObj(s) || s.id !== id || !isObj(s.entry) || !known.has(id)) return stop(`spec of ${id} is malformed`);
       if (s.gateway !== p.gateway) return stop(`${id} belongs to ${s.gateway}, this gateway is ${p.gateway}`);
-      if (!Object.keys(s.entry).every((k) => ENTRY_KEYS.includes(k)) || (s.entry.tools !== undefined && !toolsOk(s.entry.tools)) || (s.entry.subagents !== undefined && !subagentsOk(s.entry.subagents)) || !plain(s.entry)) return stop(`spec of ${id} has keys or values outside what this module may write`);
+      if (!Object.keys(s.entry).every((k) => ENTRY_KEYS.includes(k)) || (s.entry.tools !== undefined && !toolsOk(s.entry.tools)) || (s.entry.subagents !== undefined && !subagentsOk(s.entry.subagents)) || !plain(s.entry, ctx.secrets)) return stop(`spec of ${id} has keys or values outside what this module may write`);
       specs[id] = s;
     }
     const cur = {}; for (const id of [...p.ids, ...p.remove]) cur[id] = await readConfig(run, entryKey(id));
@@ -411,7 +414,7 @@ async function applyInner(run, env, log, { appDir = env?.BASHT_APP_DIR || "/app"
           const r = w.unset ? await run(["config", "unset", w.path]) : await setJson(run, w.path, w.value);
           if (r?.code !== 0) { log.warn?.("hq-agents", `config ${w.unset ? "unset" : "set"} ${w.path} failed (exit=${r?.code}); putting back`); return await undo(`${w.path} exit ${r?.code}`); }
           written.push(w);
-          const rr = await readConfig(run, w.path); w.after = rr.state === "unset" ? { state: "unset" } : rr.state === "value" && plain(rr.value) && !(ctx.tok && JSON.stringify(rr.value).includes(ctx.tok)) ? { state: "value", value: rr.value } : { state: "unknown" };
+          const rr = await readConfig(run, w.path); w.after = rr.state === "unset" ? { state: "unset" } : rr.state === "value" && plain(rr.value, ctx.secrets) ? { state: "value", value: rr.value } : { state: "unknown" };
           await saveJournal(ctx, gen, ts, writes);
         }
       }

@@ -278,6 +278,8 @@ test("finding 1: a FORGED journal never writes: main, unknown ids, other paths, 
     wrongWorkspace: [w("agents.entries.mizan", U, { value: { name: "x", workspace: "/data/workspace", model: { primary: "a/b", fallbacks: [] } } })],
     extraField: [{ ...w("agents.entries.mizan", U, { value: { workspace: "x" } }), cmd: "rm -rf" }],
     empty: [],
+    hooksMainCase: [w("hooks.allowedAgentIds", { state: "value", value: ["Main"] }, { value: ["mizan"] })],
+    hooksPrefixMain: [w("hooks.allowedSessionKeyPrefixes", { state: "value", value: ["agent:main:"] }, { value: ["hook:hq:"] })],
     hooksEnableTrue: [w("hooks.enabled", { state: "value", value: false }, { value: true })],
   };
   for (const [name, writes] of Object.entries(bad)) for (const env of [{}, ENV, { BASHT_HQ_AGENTS_REMOVE: "mizan" }]) {
@@ -325,6 +327,23 @@ test("finding 5: REMOVE refuses (before any write) an entry that carries literal
   const ok = { env: { K: "${SOME_REF}" }, name: "n", list: [1, { a: 1 }] }; const f = fakeClaw({ agents: { entries: { mizan: ok } }, hooks: OURS(["mizan", "rawaj"]) }, { failValidate: (c, calls) => calls.filter((x) => x[1] === "validate").length === 1 });
   const r = await applyHqAgents(f.run, { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN }, quiet, await sandbox()); assert.match(r.error, /validate/); assert.deepEqual(f.cfg.agents.entries.mizan, ok, "restored exactly, leaf by leaf");
   assert.ok(f.writes().filter((c) => c[1] === "set" && c[2].startsWith("agents.entries.mizan")).every((c) => c[2].split(".").length > 3), "no whole-entry set during the restore");
+});
+
+test("finding 5: a CLI that prints a RESOLVED ${VAR} under an innocent key is caught by comparing with this process's secret-named env values: REMOVE refuses, nothing is journaled", async () => {
+  const SECRET = "resolved-secret-value-0123456789";
+  const f = fakeClaw({ agents: { entries: { mizan: { params: { note: "see ${MY_SERVICE_API_KEY}" }, extra: "harmless" } } }, hooks: OURS(["mizan", "rawaj"]) }, { resolve: { MY_SERVICE_API_KEY: SECRET } });
+  const r = await applyHqAgents(f.run, { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN, MY_SERVICE_API_KEY: SECRET }, quiet, await sandbox());
+  assert.match(r.error, /outside what this module may write or back up/); assert.equal(f.writes().length, 0);
+  const g = fakeClaw({ agents: { entries: { mizan: { params: { note: "see ${MY_SERVICE_API_KEY}" } } } }, hooks: OURS(["mizan", "rawaj"]) }, { resolve: { MY_SERVICE_API_KEY: SECRET } }); const sb = await sandbox();
+  const r2 = await applyHqAgents(g.run, { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN }, quiet, sb); assert.equal(r2.error, undefined, "without that variable in this process there is nothing to compare with (documented residual)");
+  assert.equal(await exists(jf(sb)), false);
+});
+
+test("specs: another gateway, a mismatching id, extra keys or a secret-looking value stop BEFORE any write", async () => {
+  const sb = await sandbox(); const spec = (mut) => ({ readFile: async (p) => { const s = JSON.parse(await readFile(p, "utf8")); mut(s); return JSON.stringify(s); }, seedWorkspace });
+  const cases = { "other gateway": [(s) => { s.gateway = "TD-B"; }, /belongs to TD-B/], "id mismatch": [(s) => { s.id = "rawaj"; }, /malformed/], "extra entry key": [(s) => { s.entry.env = { K: "${X_REF}" }; }, /outside what this module may write/], "extra tools key": [(s) => { s.entry.tools.exec = { security: "full" }; }, /outside what this module may write/],
+    "bad profile": [(s) => { s.entry.tools.profile = "root"; }, /outside/], "secret value": [(s) => { s.entry.name = "Bearer abcdefghijklmnop"; }, /outside/], "bad subagents": [(s) => { s.entry.subagents = { allowAgents: ["*"], x: 1 }; }, /outside/], "not json": [null, /no readable spec/] };
+  for (const [name, [mut, re]] of Object.entries(cases)) { const f = fakeClaw({}); const io = mut ? spec(mut) : { readFile: async () => "{ nope", seedWorkspace }; const r = await run1(sb, f, { ...ENV, BASHT_HQ_AGENTS: "mizan" }, { io }); assert.match(r.error, re, name); assert.equal(f.writes().length, 0, name); }
 });
 
 test("lock (findings 3, 10): a live holder skips the run; PID-reuse, same-pid leftover, future ts, empty and partial locks are all taken over at once; nothing is left behind", async () => {
