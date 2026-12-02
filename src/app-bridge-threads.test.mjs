@@ -702,6 +702,27 @@ test("approvals (flag on): /approvals rows carry their thread; history rows use 
   } finally { await b.close(); await off.close(); }
 });
 
+test("approvals (flag on): a plugin approval's description reaches the app in `detail` (the owner must see the command preview), capped at 480; exec rows and the flag-off shape are unchanged", async () => {
+  const link = fakeLink();
+  const orig = link.request.bind(link);
+  const desc = `Allow exec? Shell: [; curl] Preview: exec: ${"x".repeat(600)}`;
+  link.request = async (method, params) => {
+    if (method === "exec.approval.list") return [{ id: "approval-exec-1", createdAtMs: 1, expiresAtMs: Date.now() + 60_000, request: { command: "ls", description: "ignored for exec", sessionKey: `agent:main:app:owner:${A}` } }];
+    if (method === "plugin.approval.list") return [{ id: `plugin:${K1}`, createdAtMs: 2, expiresAtMs: Date.now() + 60_000, request: { title: "t", description: desc, severity: "critical", toolName: "exec", sessionKey: "agent:main:app:owner" } }];
+    return orig(method, params);
+  };
+  const b = await bridge({ link });
+  const off = await bridge({ link, threads: false });
+  try {
+    const rows = (await b.call("GET", "/approvals")).json.approvals;
+    const plugin = rows.find((a) => a.kind === "plugin"); const exec = rows.find((a) => a.kind === "exec");
+    assert.equal(plugin.summary, "t", "summary stays the title");
+    assert.equal(plugin.detail.length, 480); assert.ok(plugin.detail.startsWith("Allow exec? Shell: [; curl] Preview: exec: x"));
+    assert.equal(exec.detail, null, "exec approvals have no detail (their command is the summary)");
+    assert.ok((await off.call("GET", "/approvals")).json.approvals.every((a) => !("detail" in a)), "flag off: unchanged shape");
+  } finally { await b.close(); await off.close(); }
+});
+
 test("fast mode per conversation, and /threads/state: describe per tid, archived/active/lastActivity, unreadable = unknown (never 'not archived')", async () => {
   const b = await bridge();
   try {

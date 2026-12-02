@@ -100,6 +100,7 @@ export const APPROVAL_KINDS = Object.freeze({ exec: "exec", plugin: "plugin", op
 const LIST_METHOD = { exec: "exec.approval.list", plugin: "plugin.approval.list", "system-agent": "openclaw.approval.list" };
 export const RING_SIZE = 500;
 export const MAX_SUMMARY = 300;
+export const MAX_DETAIL = 480; // the plugin approval description cap in OpenClaw (the guard uses 480)
 const SYNC_RETRY_MS = [2_000, 5_000, 15_000, 30_000];
 const BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 const CONNECT_TIMEOUT_MS = 30_000;
@@ -158,7 +159,10 @@ export function approvalView(rec, kind, { threads = false } = {}) {
     // the app offers allow-once and deny only (allow-always would mint a standing grant)
     decisions: ["allow-once", "deny"].filter((d) => decisions.includes(d)),
     // B4, threads flag on only (flag off: the shape is exactly as before)
-    ...(threads ? { thread: approvalThread(r.sessionKey), severity: str(r.severity, 20), toolName: str(r.toolName, 64) } : {}),
+    // B7: the plugin's own description (the resume guard's card text: what, flagged fragments, a redacted preview) reaches the owner in
+    // its own field: `summary` is capped at 300 and is the TITLE for a plugin approval, so the command preview never arrived (review GAP 1)
+    ...(threads ? { thread: approvalThread(r.sessionKey), severity: str(r.severity, 20), toolName: str(r.toolName, 64),
+      detail: kind === APPROVAL_KINDS.plugin ? str(r.description, MAX_DETAIL) : null } : {}),
   };
 }
 
