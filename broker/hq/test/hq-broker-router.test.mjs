@@ -45,7 +45,7 @@ function webStub(fake) {
   return { f, calls };
 }
 
-async function start({ env = {}, withModule = true, cp = 'mock', clock = { t: T0 }, base: keepBase, principal = 'BROKER', fake = new FakeDaftra() } = {}) {
+async function start({ env = {}, withModule = true, cp = 'mock', clock = { t: T0 }, base: keepBase, principal = 'BROKER', fake = new FakeDaftra(), cpWrap = (x) => x } = {}) {
   const ledger = createMockAuditLedger({ now: () => clock.t });
   const base = keepBase ?? await mkdtemp(join(tmpdir(), 'basht-hq-')); const stateDir = join(base, 'broker-data'); if (!keepBase) await mkdir(stateDir, { mode: 0o700 });
   fake.created.invoices = { 5001: { id: 5001, summary_total: '230.00' } };
@@ -60,7 +60,7 @@ async function start({ env = {}, withModule = true, cp = 'mock', clock = { t: T0
     OPERATOR_TOTP_SEED: TOTP_SEED, BROKER_STATE_DIR: stateDir, RAILWAY_PRIVATE_DOMAIN: PRIVATE_HOST, RAILWAY_PUBLIC_DOMAIN: PUBLIC_HOST, BROKER_PREAUTH_RPS: '2000', DAFTRA_WRITES_ENABLED: '1', OPERATOR_FAIL_DELAY_MS: '0', ...env };
   for (const k of Object.keys(fullEnv)) if (fullEnv[k] === undefined) delete fullEnv[k];
   const service = createBrokerService({ env: fullEnv, fetcher: web.f, now: () => clock.t, log: (l) => logs.push(l), publicHost: '127.0.0.1', privateHost: '127.0.0.1', publicPort: 0, privatePort: 0,
-    hqModule: withModule ? hqModule : undefined, hqAuditLedger: ledger, hqControlPlane: controlPlane, hqSleep: async () => {} });
+    hqModule: withModule ? hqModule : undefined, hqAuditLedger: ledger, hqControlPlane: controlPlane ? cpWrap(controlPlane) : controlPlane, hqSleep: async () => {} });
   const addr = await service.listen();
   const octx = { publicPort: addr.public.port, publicOrigin: 'http://127.0.0.1:' + addr.public.port, clock,
     totp: (o = 0) => totpCode(deriveTotpSecret(TOTP_SEED), stepAt(clock.t) + o), freshCode() { clock.t += 30_000; return totpCode(deriveTotpSecret(TOTP_SEED), stepAt(clock.t)); } };
@@ -304,6 +304,57 @@ test('H4: legacy execute path — the effect class (tenant, -, type) blocks a NE
     const res = await op.decide(b, 'resolve', { extra: { created: 'false' } });
     assert.equal(res.status, 200, res.text);
     assert.match((await c.approve(op, cId)).text, /submitted/); assert.equal(c.fake.posts.length, 3);
+  } finally { await c.stop(); }
+});
+
+// Codex P1 (PR #4, unresolvedSiblings): the in-memory index keeps READY_FOR_APPROVAL until an approval's request ends, although
+// executeProposal() already wrote SUBMITTING. A second approval of the same kind must see the first one (live disk state, and the
+// in-flight admission) and be refused, so at most one financial write of a kind is ever in flight.
+const gate = () => { let open; const g = { waiting: 0, armed: true, p: new Promise((r) => { open = r; }) }; g.release = () => { g.armed = false; open(); }; return g; };
+test('H4: a second approval of the same kind while the first awaits Daftra is refused (live state, not the stale index)', async () => {
+  const c = await start({ env: HQ_ENV });
+  try {
+    const op = await c.operator();
+    const id = async (q) => (await c.call('/v1/propose', { type: 'sales_invoice', input: inv(q) })).json.result.proposal_id;
+    const a = await id(120); const b = await id(121);
+    const daftra = gate(); const fetch0 = c.fake.fetch.bind(c.fake); let posts = 0;
+    c.fake.fetch = async (u, init = {}) => { if ((init.method ?? 'GET') !== 'GET') { posts++; daftra.waiting++; await daftra.p; } return fetch0(u, init); };
+    await op.proposalPage(a);
+    const first = op.decide(a, 'approve');
+    for (let i = 0; i < 400 && daftra.waiting === 0; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(daftra.waiting, 1, 'A is waiting for its Daftra answer');
+    const second = await c.approve(op, b);
+    assert.equal(second.status, 409, second.text); assert.match(second.text, /EFFECT_UNRESOLVED/); assert.match(second.text, new RegExp(a));
+    daftra.release();
+    assert.match((await first).text, /submitted/);
+    assert.equal(posts, 1, 'exactly one write reached Daftra');
+    assert.equal((await loadProposal(b, c.service._brokerEnv)).status, 'READY_FOR_APPROVAL', 'the refused one is untouched');
+    assert.match((await c.approve(op, b)).text, /submitted/, 'once A has an outcome B goes through'); assert.equal(posts, 2);
+  } finally { await c.stop(); }
+});
+
+test('H4: two approvals of the same kind admitted concurrently (both past the sibling check before either wrote SUBMITTING): exactly one is sent', async () => {
+  const cpGate = gate();
+  const cpWrap = (cp) => new Proxy(cp, { get(t, k) { const v = t[k]; if (k !== 'businessReserve') return typeof v === 'function' ? v.bind(t) : v;
+    return async (...args) => { if (cpGate.armed) { cpGate.waiting++; await cpGate.p; } return v.apply(t, args); }; } });
+  const c = await start({ env: HQ_ENV, cpWrap });
+  try {
+    const op = await c.operator();
+    const id = async (q) => (await c.call('/v1/propose', { type: 'sales_invoice', input: inv(q) })).json.result.proposal_id;
+    const a = await id(130); const b = await id(131);
+    await op.proposalPage(a); const hashA = op.hash;
+    const first = op.decide(a, 'approve', { hash: hashA });
+    for (let i = 0; i < 400 && cpGate.waiting === 0; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(cpGate.waiting, 1, 'A passed the sibling check and waits in the control plane (nothing written yet)');
+    assert.equal((await loadProposal(a, c.service._brokerEnv)).status, 'READY_FOR_APPROVAL', 'A has not written SUBMITTING yet');
+    await op.proposalPage(b);
+    const second = op.decide(b, 'approve');
+    const r2 = await Promise.race([second, new Promise((r) => setTimeout(() => r(null), 1500))]);
+    cpGate.release();
+    const [r1, rb] = await Promise.all([first, r2 ?? second]);
+    assert.match(r1.text, /submitted/);
+    assert.equal(rb.status, 409, rb.text); assert.match(rb.text, /EFFECT_UNRESOLVED/);
+    assert.equal(c.fake.posts.length, 1, 'exactly one write reached Daftra');
   } finally { await c.stop(); }
 });
 

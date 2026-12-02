@@ -25,6 +25,7 @@ import { applyAgentDefaults, seedPersonaFiles } from "./agent-persona.js";
 import { MIN_TOKEN_LENGTH as APP_MIN_TOKEN_LENGTH, createAppBridge, parseTranscribeOutput } from "./app-bridge.js";
 import { CONTROL_READ_RPC, CONTROL_WRITE_RPC, validateControlRpc } from "./app-control.js";
 import { createGatewayLink } from "./gateway-link.js";
+import { auditLedgerConfigFromEnv, createAuditLedgerEndpoint, startAuditLedgerServer } from "./audit-ledger-endpoint.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
 import { applyAgentAdminTools } from "./agent-admin-tools.js";
 import { applyProtectionPlugins } from "./protection-plugins.js";
@@ -780,7 +781,13 @@ async function appBridgeTranscribe(filePath) {
 // chat.send / chat.abort (src/gateway-write-link.js; its scopes are WRITE_LINK_CONFIG, D-B4-10 approved: option A).
 // Flag off: no write link is created and the admin link behaves exactly as before.
 const BASHT_THREADS_ON = threadsEnabled(process.env);
-const pendingLink = createGatewayLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log, threads: BASHT_THREADS_ON });
+// BASHT HQ audit-ledger proxy (src/audit-ledger-endpoint.js): off unless BASHT_AUDIT_LEDGER_SECRET is set. Then the link also carries
+// the two closed audit reads (audit.activity.list, audit.run.inspect) for the broker's attestation correlation; nothing else changes.
+const AUDIT_LEDGER = auditLedgerConfigFromEnv(process.env);
+for (const issue of AUDIT_LEDGER.issues) log.warn("audit-ledger", issue);
+delete process.env.BASHT_AUDIT_LEDGER_SECRET; // never inherited by the gateway, its tools or CLI children
+delete process.env.BASHT_AUDIT_LEDGER_SECRET_PREVIOUS;
+const pendingLink = createGatewayLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log, threads: BASHT_THREADS_ON, auditLedger: AUDIT_LEDGER.enabled });
 // Owner review #3 (item 1): the readiness gate. With the flag on, the thread routes and capability ids exist only while the last pass
 // verified every protection (src/threads-protection.js says exactly what a pass reads). Its only gateway RPCs are config.get and
 // plugins.inspect (read-only), plus the CLI reads `openclaw plugins inspect <id> --runtime --json` (which carries the running gateway's
@@ -828,6 +835,20 @@ delete process.env.BASHT_APP_TOKEN; // like SETUP_PASSWORD: never inherited by t
 delete process.env.BASHT_BRIDGE_SIGNING_SECRET; // same for the signing secrets
 delete process.env.BASHT_BRIDGE_SIGNING_SECRET_PREVIOUS;
 if (appBridge) app.use("/app/v1", appBridge);
+// The audit-ledger proxy forwards over the EXISTING link only. That link runs only with the app bridge (BASHT_APP_TOKEN): it is never
+// started just for the ledger, because a running link is also an approval client (see src/gateway-link.js). Without it every ledger
+// request answers 503 LEDGER_LINK_DOWN and the broker stays fail-closed (AUDIT_UNAVAILABLE).
+let auditLedgerServer = null;
+if (AUDIT_LEDGER.enabled) {
+  if (!appBridge) log.warn("audit-ledger", "BASHT_AUDIT_LEDGER_SECRET is set but the gateway link is off (BASHT_APP_TOKEN unset or too short): every ledger request is refused (503 LEDGER_LINK_DOWN)");
+  const endpoint = createAuditLedgerEndpoint({
+    secrets: AUDIT_LEDGER.secrets, allowedHosts: AUDIT_LEDGER.hosts, log, getLink: () => gatewayLink,
+    ratePerMin: Number(process.env.BASHT_AUDIT_LEDGER_RATE_PER_MIN) > 0 ? Number(process.env.BASHT_AUDIT_LEDGER_RATE_PER_MIN) : 300,
+  });
+  startAuditLedgerServer({ endpoint, port: AUDIT_LEDGER.port, host: process.env.BASHT_AUDIT_LEDGER_BIND || "::" })
+    .then((srv) => { auditLedgerServer = srv; log.info("audit-ledger", `internal audit-ledger endpoint listening on port ${AUDIT_LEDGER.port} (private network only)`); })
+    .catch((err) => log.error("audit-ledger", `audit-ledger endpoint could not listen: ${err?.code || err?.message}`));
+}
 else app.use("/app/v1", (_req, res) => res.status(404).json({ ok: false, error: "not_enabled" }));
 
 /** The bridge speaks to the gateway's chat endpoint, which OpenClaw keeps off by default. Enable it only with the bridge. */
@@ -2229,6 +2250,7 @@ async function gracefulShutdown(signal) {
   gatewayWriteLink?.stop();
 
   server.close();
+  auditLedgerServer?.close();
 
   try {
     await stopGatewayProcess({ graceMs: 25_000 });

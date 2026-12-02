@@ -138,7 +138,7 @@ export function createBrokerService(options = {}) {
   if (stateIssue) issues.push(stateIssue);
   const configured = issues.length === 0;
   const secrets = [cfg.writeKey, cfg.secret, env.BROKER_AGENT_TOKEN, env.BROKER_AGENT_TOKEN_PREVIOUS, env.OPERATOR_PASSWORD, env.OPERATOR_TOTP_SEED,
-    env.DAFTRA_API_KEY, env.DAFTRA_WRITE_API_KEY].filter((s) => typeof s === 'string' && s.length >= 6);
+    env.DAFTRA_API_KEY, env.DAFTRA_WRITE_API_KEY, env.BASHT_AUDIT_LEDGER_SECRET, env.BASHT_AUDIT_LEDGER_SECRET_PREVIOUS].filter((s) => typeof s === 'string' && s.length >= 6);
   const scrub = (text) => { let out = String(text); for (const s of secrets) if (out.includes(s)) out = out.split(s).join('[redacted]'); return out; };
   const containsSecret = (text) => secrets.some((s) => String(text).includes(s));
   const rawLog = options.log ?? ((line) => console.log(line));
@@ -214,6 +214,9 @@ export function createBrokerService(options = {}) {
   }
   // ---- BASHT HQ extension (OFF unless BROKER_HQ_ENABLED=1: with the flag unset `hq` is null and nothing below changes) -----
   const hqModule = env.BROKER_HQ_ENABLED === '1' ? options.hqModule ?? null : null;
+  // Audit correlation (BROKER_HQ_AUDIT_CORRELATION, default `activity`): options.hqAuditLedger is a test injection. In production the
+  // HQ module builds the ledger client itself from BROKER_HQ_LEDGER_URL + BASHT_AUDIT_LEDGER_SECRET (the OpenClaw wrapper's signed private
+  // audit-ledger endpoint) over THIS raw fetcher; without them HQ stays NOT ready (HQ_NOT_READY), it never runs uncorrelated.
   const hq = hqModule
     ? hqModule.createHqRouter({ env, fetcher, now, log: (o) => log(o), audit: (event, fields) => audit(event, fields), auditLedger: options.hqAuditLedger, controlPlane: options.hqControlPlane, sleep: options.hqSleep,
       stateDir: stateIssue ? undefined : cfg.stateDir, stateKey: cfg.secret ? createHash('sha256').update('hq-state-key\n' + cfg.secret).digest() : undefined })
@@ -635,14 +638,30 @@ export function createBrokerService(options = {}) {
   }
 
   const busy = new Set();
-  // HQ only (R4 H4): the other proposals that were sent but whose outcome is not recorded / not known (SUBMITTING, AMBIGUOUS)
-  async function unresolvedSiblings() {
-    const out = [];
-    for (const [id, e] of index) {
-      if (e.status !== 'SUBMITTING' && e.status !== 'AMBIGUOUS') continue;
-      try { const q = await loadProposal(id, brokerEnv); out.push({ id, type: q.type, status: q.status }); } catch { out.push({ id, type: null, status: e.status }); }
-    }
-    return out;
+  // HQ only (R4 H4): the other proposals that were sent but whose outcome is not recorded / not known (SUBMITTING, AMBIGUOUS).
+  // Codex P1 (PR #4): the in-memory index is ADVISORY and lags: executeProposal() writes SUBMITTING to disk while the index keeps
+  // READY_FOR_APPROVAL until that approval's request ends (indexRefresh in decide()'s finally). So (1) every non-terminal entry is
+  // re-read from disk, and (2) the check is serialised with ADMISSION: under one in-process lock the caller is recorded in `executing`
+  // before the lock is released, and every later check reports it as SUBMITTING until its decide() has finished and the index carries
+  // its durable state. Two different proposals of one kind can therefore never both pass (single broker process: the volume is
+  // mounted on this service only).
+  const executing = new Map();                                      // proposal id -> type, admitted past the sibling check
+  const SIBLING_LIVE = new Set(['READY_FOR_APPROVAL', 'SUBMITTING', 'AMBIGUOUS']);
+  let siblingLock = Promise.resolve();
+  function admitSiblings(self) {
+    const run = siblingLock.then(async () => {
+      const out = [];
+      for (const [id, type] of executing) if (id !== self.id) out.push({ id, type, status: 'SUBMITTING' });
+      for (const [id, e] of [...index]) {
+        if (id === self.id || executing.has(id) || !SIBLING_LIVE.has(e.status)) continue;
+        try { const q = await loadProposal(id, brokerEnv); if (q.status === 'SUBMITTING' || q.status === 'AMBIGUOUS') out.push({ id, type: q.type, status: q.status }); }
+        catch { if (e.status !== 'READY_FOR_APPROVAL') out.push({ id, type: null, status: e.status }); }
+      }
+      executing.set(self.id, self.type);                            // admitted: later checks see it until its decide() ends
+      return out;
+    });
+    siblingLock = run.catch(() => {});
+    return run;
   }
   let enrollShown = false;
   const ledgerOk = async () => { await readLedger(brokerEnv); };
@@ -685,7 +704,7 @@ export function createBrokerService(options = {}) {
       if (action === 'approve') {
         let result;
         const run = () => executeProposal({ id, phrase: approvalPhrase(brokerEnv, p), actor }, { env: brokerEnv, fetcher, now: now() });
-        try { result = hq ? await hq.guardExecution({ proposal: p, execute: run, siblings: unresolvedSiblings }) : await run(); }   // HQ: effects guard (flag-gated)
+        try { result = hq ? await hq.guardExecution({ proposal: p, execute: run, siblings: () => admitSiblings(p) }) : await run(); }   // HQ: effects guard (flag-gated)
         catch (e) {
           if (e instanceof HqRefused) { await audit('approve_refused_hq', { id, code: e.code }).catch(() => {}); return htmlA(res, e.status, 'Refused', '<div class="bad">Refused (' + esc(e.code) + '): ' + esc(e.message) + '</div><a href="' + proposalLink(id) + '">← Back</a>'); }
           await audit('approve_refused', { id, code: e.code ?? 'error' }).catch(() => {});
@@ -710,7 +729,7 @@ export function createBrokerService(options = {}) {
         await resolveProposal({ id, created, recordId: recordId || undefined, code: resolveCode(brokerEnv, id, created), actor }, { env: brokerEnv });
       } catch (e) { return htmlA(res, 409, 'Refused', '<div class="bad">Refused (' + esc(e.code ?? 'error') + '): ' + esc(scrub(e.message)) + '</div>'); }
       return htmlA(res, 200, 'Recorded', '<div class="ok">Recorded. / تم التسجيل</div><a href="/console">← Back</a>');
-    } finally { busy.delete(id); await indexRefresh(id).catch(() => {}); }
+    } finally { busy.delete(id); await indexRefresh(id).catch(() => {}); executing.delete(id); }   // the index now carries the durable state
   }
 
   async function handleConsole(req, res) {

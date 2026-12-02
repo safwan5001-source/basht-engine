@@ -46,7 +46,13 @@
 //   BROKER_HQ_ATTESTATION=optional|required   Daftra routes: verify when present (default) / refuse unattested requests
 //   BROKER_HQ_LEGACY_HOLDS=enforce|off        R4 H1 (default enforce; OWNER DECISION to turn off). Invalid values => enforce.
 //   BROKER_HQ_GATEWAYS=TD-A[,TD-B]            attesting gateways; key in BROKER_HQ_GATEWAY_SECRET_<ID> (TD_A) (+ _PREVIOUS)
-//   BROKER_HQ_AUDIT_CORRELATION=activity|activity+inspect|off   (default activity; needs an injected audit ledger client)
+//   BROKER_HQ_AUDIT_CORRELATION=activity|activity+inspect|off   (default activity; needs the Gateway audit ledger below. `off` is an
+//                                             OWNER DECISION: it removes the only check that main's exec cannot forge an attestation)
+//   BROKER_HQ_LEDGER_URL                      the OpenClaw wrapper's PRIVATE audit-ledger endpoint origin, e.g.
+//                                             http://openclaw.railway.internal:8091 (*.railway.internal or loopback only). Required
+//                                             unless correlation is off; missing => HQ NOT ready (hq-ledger-client.mjs)
+//   BASHT_AUDIT_LEDGER_SECRET (+ _PREVIOUS)   dedicated internal HMAC secret (>= 32 chars) shared with the OpenClaw service (the SAME
+//                                             value there). Not a Gateway token: it only reaches the two closed audit reads.
 //   BROKER_HQ_TENANT_ID                       control-plane tenant id of this broker's Daftra account (^[a-z][a-z0-9-]{1,47}$)
 //   BROKER_HQ_CONTROL_PLANE_URL               safwan-api origin
 //   BROKER_HQ_CP_SECRET                       executor: the control plane's HQ_BROKER_SECRET (BROKER principal). The R2.1 variables
@@ -82,6 +88,7 @@ import { createControlPlaneClient, OVERSIGHT_AGENTS, BROKER_PRINCIPAL } from './
 import { createExecutionGuard, createProposalContextStore, ExecutionRefused } from './hq-execution.mjs';
 import { createSearchService, createRateLimiter, searchProviderFromEnv, SearchRefused, SEARCH_TOOLS } from './hq-search.mjs';
 import { businessOf } from './hq-fingerprint.mjs';
+import { auditLedgerFromEnv } from './hq-ledger-client.mjs';
 
 export class HqRefused extends Error {
   constructor(status, code, message) { super(message); this.name = 'HqRefused'; this.status = status; this.code = code; }
@@ -173,7 +180,15 @@ export function createHqRouter(options = {}) {
   const audit = (event, fields) => { try { const r = options.audit?.(event, fields); if (r?.catch) r.catch(() => {}); } catch { /* never break a request */ } };
   const issues = [...cfg.issues];
   const executor = cfg.role === 'executor';
-  if (cfg.correlation !== 'off' && !options.auditLedger) issues.push('audit correlation is enabled but no Gateway audit ledger client is configured');
+  // The Gateway audit ledger for correlation: injected (tests), else the OpenClaw wrapper's signed private endpoint (hq-ledger-client.mjs,
+  // BROKER_HQ_LEDGER_URL + BASHT_AUDIT_LEDGER_SECRET) over the RAW fetcher (not the Daftra egress wrapper). Missing or invalid
+  // configuration keeps HQ NOT ready (attested requests answer HQ_NOT_READY): correlation is never silently switched off.
+  let auditLedger = options.auditLedger ?? null;
+  if (cfg.correlation !== 'off' && !auditLedger) {
+    const built = auditLedgerFromEnv(env, { fetcher: options.fetcher ?? fetch, now });
+    auditLedger = built.ledger;
+    if (!auditLedger) issues.push('audit correlation is enabled but no Gateway audit ledger client is configured: ' + built.issues.join('; '));
+  }
 
   // ---- persistent single-use caches (R4 L3) ----------------------------------------------------------------------------------
   let hqDir = null; let replay; let consumed; let contexts = null;
@@ -190,7 +205,7 @@ export function createHqRouter(options = {}) {
   // memory-only caches: refuse anything issued before this process started (a captured header cannot outlive a restart)
   const verifier = createAttestationVerifier({ keys: cfg.keys, now, replay, notBefore: replay.persistent ? null : startedAt });
   const correlator = cfg.correlation === 'off' ? createAuditCorrelator({ mode: 'off' })
-    : (options.auditLedger ? createAuditCorrelator({ ledger: options.auditLedger, mode: cfg.correlation, now, sleep: options.sleep, consumed, onConflict: (f) => audit('hq_attest_call_reused', f) }) : null);
+    : (auditLedger ? createAuditCorrelator({ ledger: auditLedger, mode: cfg.correlation, now, sleep: options.sleep, consumed, onConflict: (f) => audit('hq_attest_call_reused', f) }) : null);
   const policy = options.agentPolicy ?? createAgentPolicy();
   const dlp = createDlp({ canaries: cfg.canaries, customerNames: cfg.customerNames, now });
   let tenantHost = null; try { tenantHost = new URL(env.DAFTRA_BASE_URL).hostname.toLowerCase(); } catch { /* not configured */ }
