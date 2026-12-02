@@ -387,7 +387,10 @@ const CP_REFUSALS = Object.freeze({
   operation_caps_not_enforced: [null, 'this operation cannot be requested yet: nothing enforces its usage caps, so the owner cannot grant it. Do not retry: continue without the gated tool, or escalate to the owner.'],
   operation_not_grantable: [null, 'this operation is not in the grant vocabulary: it cannot be requested at all'],
   cross_tenant_task_needs_owner_acceptance: [null, 'this task was delegated across companies and is PROPOSED, waiting for the owner to accept it: nobody can move it until the owner does'],
-  delegation_rate_limited: [null, 'too many delegations without a parent task or across companies in the last hour: wait before delegating again. Do not retry now.'],
+  delegation_rate_limited: [null, 'too many tasks created or delegated in the last hour (every task main creates counts): wait before creating more. Do not retry now.'],
+  // round 4: an audit task opens only the grants of its own tenant; a cross-tenant audit request is refused outright
+  audit_task_not_in_grant_tenants: [null, 'the audit task of this session is not in a tenant that this grant covers: nothing was read. Run this read from an audit task of a covered tenant.'],
+  cross_tenant_audit_request_not_allowed: [null, 'an audit request cannot be delegated across companies: create it in the tenant it audits, or ask the owner'],
 });
 const TRANSIENT = new Set(['constraint_violation', 'hq_db_unavailable', 'hq_db_error']);   // nothing stored: retry with the SAME idempotency key
 const cpRefusal = (e, what = 'the control plane refused') => {

@@ -1277,6 +1277,12 @@ test('cp round 3 (C): a cross-tenant delegation is reported as PROPOSED, waiting
   assert.match(ORG_TOOLS.find((t) => t.name === 'hq__task_delegate').description, /only PROPOSED and waits for the OWNER/);
   const rl = body(await makeOrgTool(ORG_TOOLS.find((t) => t.name === 'hq__task_delegate'), ctx('main', 's'), { cp: { taskDelegate: async () => { throw cpErr('delegation_rate_limited', 429); } } }).execute('c', dl));
   assert.equal(rl.refused, 'CP_DELEGATION_RATE_LIMITED'); assert.match(rl.error, /Do not retry now/);
+  // round 4: every task main creates counts toward the limit; an audit task opens only its own tenant's grants; no cross-tenant audit requests
+  for (const [code, status, rx] of [['audit_task_not_in_grant_tenants', 403, /not in a tenant that this grant covers/], ['cross_tenant_audit_request_not_allowed', 422, /cannot be delegated across companies/]]) {
+    const r = body(await makeOrgTool(ORG_TOOLS.find((t) => t.name === 'hq__task_delegate'), ctx('main', 's'), { cp: { taskDelegate: async () => { throw cpErr(code, status); } } }).execute('c', dl));
+    assert.equal(r.refused, 'CP_' + code.toUpperCase()); assert.match(r.error, rx);
+  }
+  assert.match(rl.error, /every task main creates/);
   const gate = cpErr('cross_tenant_task_needs_owner_acceptance', 403);
   const up = body(await makeOrgTool(ORG_TOOLS.find((t) => t.name === 'hq__task_update'), ctx('mizan', HOOK('mizan')), { cp: { taskTransition: async () => { throw gate; } } }).execute('c', { status: 'in_progress' }));
   assert.equal(up.refused, 'CP_CROSS_TENANT_TASK_NEEDS_OWNER_ACCEPTANCE'); assert.match(up.error, /waiting for the owner to accept/);
