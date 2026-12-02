@@ -6,7 +6,7 @@ import http from "node:http";
 import { test } from "node:test";
 import { AUDIT_LINK_METHODS, LINK_METHODS, validateLinkRequest } from "./gateway-link.js";
 import {
-  LEDGER_HEADERS, LEDGER_MAX_BODY, LEDGER_PATH, auditLedgerConfigFromEnv, createAuditLedgerEndpoint, ledgerCanonical, ledgerResponseCanonical, startAuditLedgerServer,
+  LEDGER_HEADERS, LEDGER_MAX_BODY, LEDGER_MAX_CONNECTIONS, LEDGER_PATH, auditLedgerConfigFromEnv, createAuditLedgerEndpoint, ledgerCanonical, ledgerResponseCanonical, startAuditLedgerServer,
 } from "./audit-ledger-endpoint.js";
 
 const SECRET = "ledger-secret-0123456789-0123456789-abcdef";
@@ -32,7 +32,7 @@ function fakeLink({ up = true, answer } = {}) {
 async function harness({ link = fakeLink(), secrets = [SECRET], clock = { t: T0 }, ...opts } = {}) {
   const logs = [];
   const log = { warn: (...a) => logs.push(a.join(" ")), info: () => {} };
-  const endpoint = createAuditLedgerEndpoint({ secrets, getLink: () => link, allowedHosts: ["ledger.railway.internal"], log, now: () => clock.t, ...opts });
+  const endpoint = createAuditLedgerEndpoint({ secrets, getLink: () => link, allowedHosts: ["ledger.railway.internal"], agents: ["mizan", "main"], log, now: () => clock.t, ...opts });
   const server = await startAuditLedgerServer({ endpoint, port: 0, host: "127.0.0.1" });
   const port = server.address().port;
   const raw = ({ method = "POST", path = LEDGER_PATH, headers = {}, body = "" }) => new Promise((resolve, reject) => {
@@ -42,13 +42,13 @@ async function harness({ link = fakeLink(), secrets = [SECRET], clock = { t: T0 
     });
     req.on("error", reject); req.end(body);
   });
-  const signed = ({ method = "audit.activity.list", params = LIST, bodyObj, body, secret = SECRET, ts = clock.t, nonce = crypto.randomBytes(18).toString("base64url"), caller = "basht-broker", headers = {} } = {}) => {
+  const signed = ({ method = "audit.activity.list", params = LIST, bodyObj, body, secret = SECRET, ts = clock.t, sigTs = ts, nonce = crypto.randomBytes(18).toString("base64url"), caller = "basht-broker", headers = {} } = {}) => {
     const b = body ?? JSON.stringify(bodyObj ?? { method, params });
-    const sig = crypto.createHmac("sha256", secret).update(ledgerCanonical({ caller, ts, nonce, body: b })).digest("hex");
+    const sig = crypto.createHmac("sha256", secret).update(ledgerCanonical({ caller, ts: sigTs, nonce, body: b })).digest("hex");
     return raw({ body: b, headers: { "content-type": "application/json", [LEDGER_HEADERS.caller]: caller, [LEDGER_HEADERS.ts]: String(ts), [LEDGER_HEADERS.nonce]: nonce, [LEDGER_HEADERS.signature]: sig, ...headers } }).then((r) => ({ ...r, nonce }));
   };
   const respSigOk = (r, secret = SECRET) => r.headers[LEDGER_HEADERS.response] === crypto.createHmac("sha256", secret).update(ledgerResponseCanonical({ nonce: r.nonce, status: r.status, body: r.text })).digest("hex");
-  return { link, logs, clock, raw, signed, respSigOk, close: () => new Promise((r) => server.close(r)) };
+  return { link, logs, clock, raw, signed, respSigOk, server, port, close: () => new Promise((r) => server.close(r)) };
 }
 
 test("link: the audit reads are refused unless the link was created with auditLedger, and then only with closed params", () => {
@@ -66,7 +66,7 @@ test("link: the audit reads are refused unless the link was created with auditLe
 test("config: off without a secret, refuses short secrets, the public port and missing private hosts", () => {
   assert.equal(auditLedgerConfigFromEnv({}).enabled, false);
   assert.match(auditLedgerConfigFromEnv({ BASHT_AUDIT_LEDGER_SECRET: "short" }).issues.join(), /at least 32/);
-  const c = auditLedgerConfigFromEnv({ BASHT_AUDIT_LEDGER_SECRET: SECRET, BASHT_AUDIT_LEDGER_SECRET_PREVIOUS: OLD, RAILWAY_PRIVATE_DOMAIN: "openclaw.railway.internal" });
+  const c = auditLedgerConfigFromEnv({ BASHT_AUDIT_LEDGER_SECRET: SECRET, BASHT_AUDIT_LEDGER_SECRET_PREVIOUS: OLD, RAILWAY_PRIVATE_DOMAIN: "openclaw.railway.internal", BASHT_HQ_AGENTS: "mizan" });
   assert.deepEqual(c.secrets, [SECRET, OLD]); assert.equal(c.port, 8091); assert.deepEqual([...c.hosts], ["openclaw.railway.internal"]); assert.deepEqual(c.issues, []);
   assert.equal(auditLedgerConfigFromEnv({ BASHT_AUDIT_LEDGER_SECRET: SECRET, BASHT_AUDIT_LEDGER_PORT: "8080", RAILWAY_PRIVATE_DOMAIN: "x.railway.internal" }).enabled, false, "never on the public port");
   assert.match(auditLedgerConfigFromEnv({ BASHT_AUDIT_LEDGER_SECRET: SECRET }).issues.join(), /no private Host/);
@@ -106,7 +106,7 @@ test("authentication failures: missing headers, bad signature, wrong secret, tam
     const once = await h.signed({ nonce: "fixed-nonce-0123456789" });
     assert.equal(once.status, 200);
     const again = await h.signed({ nonce: "fixed-nonce-0123456789" });
-    assert.equal(again.status, 401); assert.equal(again.json.code, "LEDGER_AUTH_REPLAY");
+    assert.equal(again.status, 401); assert.equal(again.json.code, "LEDGER_AUTH_REPLAY"); assert.ok(h.respSigOk(again), "review r6: the replay refusal is signed like the other post-auth refusals");
     assert.equal(h.link.calls.length, 1, "nothing but the one good request reached the link");
   } finally { await h.close(); }
 });
@@ -176,4 +176,106 @@ test("per-caller rate limit (after authentication) and per-peer pre-auth limit",
     await h.raw({ body: "{}" }); await h.raw({ body: "{}" });
     const r = await h.signed(); assert.equal(r.status, 429); assert.equal(h.link.calls.length, 0);
   } finally { await h.close(); }
+});
+
+// ---- review r6 (probe ep.mjs) -------------------------------------------------------------------------------------------------
+test("r6 config: the ledger port is compared NUMERICALLY with PORT, the gateway port and the sandbox sshd port (refused => OFF)", () => {
+  const base = { BASHT_AUDIT_LEDGER_SECRET: SECRET, RAILWAY_PRIVATE_DOMAIN: "a.railway.internal", BASHT_HQ_AGENTS: "mizan" };
+  for (const [env, what] of [[{ PORT: "08080", BASHT_AUDIT_LEDGER_PORT: "8080" }, /PORT \(the public port\)/], [{ PORT: "9000", BASHT_AUDIT_LEDGER_PORT: "9000.0" }, /public port/],
+    [{ BASHT_AUDIT_LEDGER_PORT: "18789" }, /INTERNAL_GATEWAY_PORT/], [{ INTERNAL_GATEWAY_PORT: "19000", BASHT_AUDIT_LEDGER_PORT: "19000" }, /INTERNAL_GATEWAY_PORT/],
+    [{ BASHT_AUDIT_LEDGER_PORT: "2222" }, /BASHT_SBX_PORT/], [{ BASHT_SBX_PORT: "8091" }, /BASHT_SBX_PORT/]]) {
+    const c = auditLedgerConfigFromEnv({ ...base, ...env });
+    assert.equal(c.enabled, false, JSON.stringify(env)); assert.deepEqual(c.secrets, []); assert.match(c.issues.join("\n"), what);
+  }
+  assert.equal(auditLedgerConfigFromEnv({ ...base, INTERNAL_GATEWAY_PORT: "19000", BASHT_AUDIT_LEDGER_PORT: "18789" }).enabled, true, "the configured gateway port, not the default");
+});
+
+test("r6 config: agent ids — explicit list, else BASHT_HQ_AGENTS + main, invalid ids ignored, none => reported", () => {
+  const base = { BASHT_AUDIT_LEDGER_SECRET: SECRET, RAILWAY_PRIVATE_DOMAIN: "a.railway.internal" };
+  assert.deepEqual([...auditLedgerConfigFromEnv({ ...base, BASHT_HQ_AGENTS: "mizan, rawaj" }).agents].sort(), ["main", "mizan", "rawaj"]);
+  assert.deepEqual([...auditLedgerConfigFromEnv({ ...base, BASHT_HQ_AGENTS: "mizan", BASHT_AUDIT_LEDGER_AGENTS: "rawaj" }).agents], ["rawaj"], "the explicit list wins (main only if listed)");
+  const bad = auditLedgerConfigFromEnv({ ...base, BASHT_AUDIT_LEDGER_AGENTS: "Main,../x,mizan" });
+  assert.deepEqual([...bad.agents], ["mizan"]); assert.match(bad.issues.join(), /invalid agent id/);
+  const none = auditLedgerConfigFromEnv(base);
+  assert.equal(none.agents.size, 0); assert.match(none.issues.join(), /no HQ agent id/);
+});
+
+test("r6: the timestamp header must be canonical unix ms, and the RAW string is what is signed", async () => {
+  const h = await harness();
+  try {
+    for (const ts of ["0" + T0, "+" + T0, String(T0) + ".0", "1e12", "123"]) {
+      const r = await h.signed({ ts, sigTs: ts }); assert.equal(r.status, 401, ts); assert.equal(r.json.code, "LEDGER_AUTH_INVALID", ts);
+    }
+    const r = await h.signed({ ts: "0" + T0, sigTs: String(T0) });     // the probe: signature over Number(ts), header with a leading zero
+    assert.equal(r.json.code, "LEDGER_AUTH_INVALID");
+    assert.equal((await h.signed({ ts: String(T0), sigTs: String(T0) })).status, 200);
+    assert.equal(h.link.calls.length, 1);
+  } finally { await h.close(); }
+});
+
+test("r6: the listener caps open connections", async () => {
+  const h = await harness();
+  try { assert.equal(h.server.maxConnections, LEDGER_MAX_CONNECTIONS); assert.ok(LEDGER_MAX_CONNECTIONS <= 64); } finally { await h.close(); }
+});
+
+test("r6: activity reads only for the configured HQ agents; none configured => every activity read refused (signed 403)", async () => {
+  let h = await harness();
+  try {
+    const r = await h.signed({ params: { ...LIST, agentId: "rawaj" } });
+    assert.equal(r.status, 403); assert.equal(r.json.code, "LEDGER_AGENT_NOT_ALLOWED"); assert.ok(h.respSigOk(r));
+    assert.equal((await h.signed({ params: { ...LIST, agentId: "main" } })).status, 200);
+    assert.equal(h.link.calls.length, 1, "the refused read never reached the link");
+  } finally { await h.close(); }
+  h = await harness({ agents: [] });
+  try { const r = await h.signed(); assert.equal(r.status, 403); assert.equal(r.json.code, "LEDGER_AGENT_NOT_ALLOWED"); assert.equal(h.link.calls.length, 0); } finally { await h.close(); }
+});
+
+test("r6: answers are projected to the fields the correlator reads, other agents' rows dropped, size capped", async () => {
+  const row = { eventType: "tool_action", schemaVersion: 1, eventId: "ev1", sequence: 7, sourceSequence: 7, occurredAt: T0, kind: "tool_action", action: "tool.action.started", status: "started",
+    actor: { type: "agent", id: "mizan" }, redaction: "metadata_only", agentId: "mizan", runId: "run-1", toolCallId: "sha256:ab", toolName: "broker__web_fetch", sessionKey: "agent:mizan:hook:s1",
+    args: { secret: "LEAK" }, result: "LEAK", summary: "LEAK" };
+  const inspect = { schemaVersion: 1, run: { runId: "run-1", status: "running", prompt: "LEAK" }, decisionDisplays: [{ text: "LEAK" }],
+    identity: { state: "present", context: { runId: "run-1", sessionKey: "LEAK", agentPrincipal: { kind: "agent", principalRef: "mizan", displayName: "LEAK" }, owner: "LEAK" } } };
+  let h = await harness({ link: fakeLink({ answer: (m) => (m === "audit.activity.list" ? { events: [row, { ...row, agentId: "rawaj", eventId: "ev2" }, "junk", { ...row, sessionKey: "s".repeat(600) }], nextCursor: "LEAK" } : inspect) }) });
+  try {
+    const r = await h.signed();
+    assert.equal(r.status, 200, r.text); assert.ok(h.respSigOk(r)); assert.ok(!r.text.includes("LEAK"), r.text);
+    assert.deepEqual(r.json.result.events[0], { eventType: "tool_action", eventId: "ev1", sequence: 7, occurredAt: T0, kind: "tool_action", action: "tool.action.started", status: "started",
+      agentId: "mizan", runId: "run-1", toolCallId: "sha256:ab", toolName: "broker__web_fetch", sessionKey: "agent:mizan:hook:s1" });
+    assert.equal(r.json.result.events.length, 2, "the other agent's row and the junk row are dropped");
+    assert.equal(r.json.result.events[1].sessionKey, undefined, "an oversized field is dropped (the correlator then refuses: fail closed)");
+    const i = await h.signed({ method: "audit.run.inspect", params: { runId: "run-1" } });
+    assert.equal(i.status, 200); assert.ok(!i.text.includes("LEAK"), i.text);
+    assert.deepEqual(i.json.result, { identity: { state: "present", context: { runId: "run-1", agentPrincipal: { kind: "agent", principalRef: "mizan" } } } });
+  } finally { await h.close(); }
+  h = await harness({ link: fakeLink({ answer: () => ({ identity: { state: "present", context: { runId: "r", agentPrincipal: { kind: "agent", principalRef: "rawaj" } } } }) }) });
+  try { const i = await h.signed({ method: "audit.run.inspect", params: { runId: "r" } }); assert.deepEqual(i.json.result, { identity: { state: "unknown" } }, "a principal outside the list is not disclosed"); } finally { await h.close(); }
+  h = await harness({ link: fakeLink({ answer: () => "not an object" }) });
+  try { const r = await h.signed(); assert.equal(r.status, 502); assert.equal(r.json.code, "LEDGER_GATEWAY_ERROR"); assert.ok(h.respSigOk(r)); } finally { await h.close(); }
+  h = await harness({ maxResponse: 300, link: fakeLink({ answer: () => ({ events: [row, row, row] }) }) });
+  try { const r = await h.signed(); assert.equal(r.status, 502); assert.equal(r.json.code, "LEDGER_RESPONSE_TOO_LARGE"); assert.ok(h.respSigOk(r)); } finally { await h.close(); }
+});
+
+test("r6: the wrapper (src/server.js) exits non-zero when the configured ledger cannot listen, and warns without the exec sandbox", { timeout: 60_000 }, async () => {
+  const { spawn } = await import("node:child_process");
+  const fs = await import("node:fs"); const os = await import("node:os"); const path = await import("node:path"); const net = await import("node:net");
+  const freePort = () => new Promise((r) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
+  const squatter = net.createServer(); await new Promise((r) => squatter.listen(0, "127.0.0.1", r));   // another process holds the ledger port
+  const T = fs.mkdtempSync(path.join(os.tmpdir(), "basht-ledger-listen-"));
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (k.startsWith("RAILWAY_") || k.startsWith("OPENCLAW_") || k.startsWith("BASHT_")) delete env[k];
+  const ROOT = path.dirname(path.dirname(new URL(import.meta.url).pathname));
+  const child = spawn(process.execPath, [path.join(ROOT, "src", "server.js")], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], env: { ...env,
+    PORT: String(await freePort()), INTERNAL_GATEWAY_PORT: String(await freePort()), OPENCLAW_STATE_DIR: path.join(T, "state"), OPENCLAW_WORKSPACE_DIR: path.join(T, "ws"),
+    OPENCLAW_GATEWAY_TOKEN: "synthetic-gateway-token-for-ledger-tests", SETUP_PASSWORD: "synthetic-setup-password-0123", OPENCLAW_PERSONA_SEED: "0",
+    BASHT_AUDIT_LEDGER_SECRET: SECRET, BASHT_AUDIT_LEDGER_PORT: String(squatter.address().port), BASHT_AUDIT_LEDGER_BIND: "127.0.0.1",
+    RAILWAY_PRIVATE_DOMAIN: "openclaw.railway.internal", BASHT_HQ_AGENTS: "mizan" } });
+  let out = ""; child.stdout.on("data", (d) => (out += d)); child.stderr.on("data", (d) => (out += d));
+  try {
+    const code = await Promise.race([new Promise((r) => child.once("exit", (c) => r(c))), new Promise((r) => setTimeout(() => r("still running"), 30_000))]);
+    assert.equal(code, 1, "fail closed: exit non-zero\n" + out);
+    assert.match(out, /audit-ledger endpoint could not listen/);
+    assert.match(out, /BASHT_MAIN_EXEC_SANDBOX is not 1/);
+    assert.ok(!out.includes(SECRET), "the secret is never logged");
+  } finally { if (child.exitCode === null) child.kill("SIGKILL"); squatter.close(); fs.rmSync(T, { recursive: true, force: true }); }
 });

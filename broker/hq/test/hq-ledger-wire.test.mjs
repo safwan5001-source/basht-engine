@@ -86,13 +86,13 @@ function fakeGateway(ledger) {
   return { FakeWS, sockets, methods };
 }
 
-async function start({ clock = { t: T0 }, ledgerEnv = 'wrapper', correlation } = {}) {
+async function start({ clock = { t: T0 }, ledgerEnv = 'wrapper', correlation, agents = ['mizan', 'main'] } = {}) {
   const gwLedger = createMockAuditLedger({ now: () => clock.t });
   const gw = fakeGateway(gwLedger);
   const link = createGatewayLink({ url: 'ws://127.0.0.1:1', token: 'synthetic-gateway-token-0123456789abcdef', WebSocketImpl: gw.FakeWS, auditLedger: true });
   link.start(); await until(() => link.isUp());
   const wlogs = [];
-  const endpoint = createAuditLedgerEndpoint({ secrets: [LEDGER_SECRET], getLink: () => link, allowedHosts: ['127.0.0.1'], now: () => clock.t, log: { warn: (...a) => wlogs.push(a.join(' ')) } });
+  const endpoint = createAuditLedgerEndpoint({ secrets: [LEDGER_SECRET], getLink: () => link, allowedHosts: ['127.0.0.1'], agents, now: () => clock.t, log: { warn: (...a) => wlogs.push(a.join(' ')) } });
   const wrapper = await startAuditLedgerServer({ endpoint, port: 0, host: '127.0.0.1' });
   const base = await mkdtemp(join(tmpdir(), 'basht-hq-ledger-')); const stateDir = join(base, 'broker-data'); await mkdir(stateDir, { mode: 0o700 });
   const mock = await startMockControlPlane({ keys: { BROKER: [CP_BROKER] }, access: { mizan: ['nebras'] }, tasks: [{ tenant_id: 'nebras', task_id: T1, assignee: 'mizan', state: 'in_progress' }],
@@ -169,5 +169,15 @@ test('end to end with activity+inspect: run inspection goes through the same end
     assert.ok(c.gw.methods.includes('audit.run.inspect'));
     const noIdentity = await c.fetchAs();
     assert.equal(noIdentity.status, 401); assert.equal(noIdentity.json.refused, 'AUDIT_IDENTITY_MISMATCH');
+  } finally { await c.stop(); }
+});
+
+test('review r6: the wrapper serves activity only for its configured HQ agents; another agent fails closed at the broker (AUDIT_UNAVAILABLE)', async () => {
+  const c = await start({ agents: ['main'] });
+  try {
+    const r = await c.fetchAs({ agentId: 'mizan' });
+    assert.equal(r.status, 503, r.text); assert.equal(r.json.refused, 'AUDIT_UNAVAILABLE');
+    assert.ok(!c.gw.methods.includes('audit.activity.list'), 'the refused read never reached the gateway');
+    assert.ok(c.wlogs.some((l) => l.includes('LEDGER_AGENT_NOT_ALLOWED')));
   } finally { await c.stop(); }
 });
