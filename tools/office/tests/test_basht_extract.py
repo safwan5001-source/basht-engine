@@ -59,10 +59,10 @@ class BashtExtract(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def run_cli(self, *args, state=None):
+    def run_cli(self, *args, state=None, env=None):
         p = subprocess.run([PY, "-I", "-S", CLI, *args], capture_output=True, timeout=180,
                            env={"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "OPENCLAW_STATE_DIR": state or self.state,
-                                "OFFICE_PYTHON": PY})
+                                "OFFICE_PYTHON": PY, **(env or {})})
         out = p.stdout.decode("utf-8")
         lines = out.rstrip("\n").split("\n")
         return p.returncode, json.loads(lines[-1]), "\n".join(lines[:-1])
@@ -91,6 +91,23 @@ class BashtExtract(unittest.TestCase):
         self.assertNotIn("| 2 | 0", body, "rows of the other sheet are not shown")
         rc, j, _ = self.run_cli(self.ids["xlsx"], "--sheet", "nope")
         self.assertEqual(j["error"], "bad_cursor")
+
+    def test_reread_fails_closed_on_an_unconfined_host(self):
+        """Codex P1 (PR #3), on the REAL reread path (the `basht-extract` CLI an agent runs): where the host cannot give the worker its kernel
+        confinement, a stored document is NOT parsed (default requirement «kernel»); an unknown requirement is the strictest; only an explicit,
+        owner-approved downgrade reads it. Office kinds and native PDFs alike."""
+        unconfined = {"BASHT_OFFICE_NO_KERNEL_SANDBOX": "1"}
+        for kind in ("docx", "xlsx", "pdf"):
+            rc, j, text = self.run_cli(self.ids[kind], env=unconfined)
+            self.assertEqual((rc, j["ok"], j["error"]), (1, False, "engine_unavailable"), kind)
+            self.assertEqual(text, "", "no document text came out: " + kind)
+            rc, j, text = self.run_cli(self.ids[kind], env={**unconfined, "OFFICE_REQUIRE_SANDBOX": "nonsense"})
+            self.assertEqual((rc, j["ok"], j["error"]), (1, False, "engine_unavailable"), kind + " (unknown requirement = strictest)")
+            rc, j, text = self.run_cli(self.ids[kind], env={**unconfined, "OFFICE_REQUIRE_SANDBOX": "seccomp"})
+            self.assertEqual((rc, j["error"]), (1, "engine_unavailable"), kind + " (seccomp required, none installed)")
+        rc, j, text = self.run_cli(self.ids["docx"], env={**unconfined, "OFFICE_REQUIRE_SANDBOX": "audit-hook-only"})
+        self.assertEqual((rc, j["ok"]), (0, True))
+        self.assertIn("تقرير التسوية البنكية", text)
 
     def test_sheet_with_a_numeric_cursor_keeps_the_row(self):
         """Codex P2 (PR #3): `--sheet S --cursor N` is row N of sheet S, not a restart at row 1."""

@@ -202,3 +202,23 @@ test("an interrupted promotion (original renamed, final metadata missing) is com
   assert.equal(fs.readFileSync(again.originalPath(got), "utf8"), "a,b\n1,2\n");
   assert.equal(fs.existsSync(path.join(s.stagingDir, `${rec.id}.ready.json`)), false, "the staged record is gone: nothing left to sweep wrongly");
 });
+
+// Codex P2 (PR #3), the exact repro: after the interrupted promotion and a restart, markSent() must ALSO work (not only get())
+test("an interrupted promotion: after a restart markSent() returns the recovered sent record (idempotent), the bytes intact, the staged record gone", async () => {
+  const fs = await import("node:fs"); const os = await import("node:os"); const path = await import("node:path");
+  const { createFilesStore } = await import("./files-store.js");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "promo2-"));
+  const s = createFilesStore({ stateDir: d, now: () => 5_000 }).init();
+  const w = s.beginUpload(); await w.append(Buffer.from("a,b\n1,2\n")); const fin = w.finish();
+  const rec = s.commitStaged({ id: fin.id, kind: "csv", size: fin.size, sha256: fin.sha256, extract: { kind: "csv", truncated: false, warnings: [] } });
+  fs.renameSync(path.join(s.stagingDir, `${rec.id}.ready`), path.join(s.filesDir, `${rec.id}.csv`)); // the crash between the rename and the metadata
+  const again = createFilesStore({ stateDir: d, now: () => 6_000 }).init();
+  const K = "11111111-1111-4111-8111-111111111111";
+  const sent = again.markSent(rec.id, K);                 // used to leave it unrecoverable (get() was null)
+  assert.ok(sent, "markSent finds the file");
+  assert.equal(sent.where, "files"); assert.equal(sent.state, "sent");
+  assert.equal(fs.readFileSync(again.originalPath(sent), "utf8"), "a,b\n1,2\n");
+  assert.equal(again.markSent(rec.id, K).where, "files", "idempotent");
+  assert.equal(again.get(rec.id).state, "sent");
+  assert.equal(fs.existsSync(path.join(s.stagingDir, `${rec.id}.ready.json`)), false);
+});

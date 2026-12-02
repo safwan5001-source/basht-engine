@@ -322,6 +322,30 @@ class ReviewRegressions(unittest.TestCase):
         r = self.run_x(self.write("bin.txt", b"ab\x00cd"), "txt")
         self.assertEqual((r["ok"], r["reason"]), (False, "text_has_nul"))
 
+    def test_prefixed_formula_without_a_cached_value_is_reported(self):
+        """Codex P2 (PR #3), end to end: <s:f> (a namespace prefix on every element) with no cached <v>: the formula is NOT skipped silently."""
+        import openpyxl
+        import xml.etree.ElementTree as ET
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws["A1"] = 5
+        ws["A2"] = "=A1*2"                  # openpyxl writes the formula with NO cached value
+        raw = os.path.join(self.tmp, "plain-f.xlsx")
+        wb.save(raw)
+        NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        ET.register_namespace("s", NS)
+        out = os.path.join(self.tmp, "prefixed-f.xlsx")
+        with zipfile.ZipFile(raw) as zi, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zo:
+            for n in zi.namelist():
+                d = zi.read(n)
+                if n == "xl/worksheets/sheet1.xml":
+                    d = ET.tostring(ET.fromstring(d), encoding="utf-8", xml_declaration=True)
+                    self.assertIn(b"<s:f>", d)          # the fixture really is prefixed
+                zo.writestr(n, d)
+        r = self.run_x(out, "xlsx")
+        self.assertTrue(r["ok"], r)
+        self.assertIn("formulas_uncached", r["meta"]["warnings"], "a formula with no cached value must be said, whatever the XML prefix")
+
     def test_emoji_docx_blocks_fit(self):
         body = "".join(para(("\U0001F600" * 300) + " %d" % i) for i in range(200))
         r = self.run_x(self.write("emoji.docx", docx_bytes(doc(body))), "docx")
