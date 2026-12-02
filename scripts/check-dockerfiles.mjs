@@ -85,7 +85,59 @@ test('marketing installer is shipped and called fail-soft with an explicit fixed
   assert.match(installer, /mv -Tn/, 'never clobber an existing skill');
 });
 
+test('main exec sandbox (DEC-05): shipped inert, users created, no baked SSH keys, entrypoint gated by BASHT_MAIN_EXEC_SANDBOX=1', () => {
+  const docker = dockerfileLines('Dockerfile').join('\n'); const entry = read('entrypoint.sh');
+  assert.match(docker, /\bopenssh-server\b/); assert.match(docker, /\bacl\b/);
+  assert.match(docker, /useradd --system -U -M .* basht-sbx/); assert.match(docker, /usermod -p '\*' basht-sbx/, 'sandbox user is never password-usable');
+  assert.match(docker, /rm -f \/etc\/ssh\/ssh_host_\*/, 'no SSH host key is baked into the image');
+  assert.match(docker, /^COPY --chmod=755 scripts\/main-exec-sandbox\.sh \.\/main-exec-sandbox\.sh$/m);
+  assert.match(docker, /^COPY plugins\/basht-main-exec-env \.\/plugins\/basht-main-exec-env$/m);
+  assert.match(docker, /chown root:root \/app\/main-exec-sandbox\.sh/, 'the script root runs at boot is not writable by the Gateway user');
+  assert.ok(!/^(ENV|ARG)\s+BASHT_MAIN_EXEC_SANDBOX/m.test(docker), 'flag defaults to off: never set in the image');
+  const gate = (re) => { const i = entry.search(re); assert.ok(i > 0, String(re)); return i; };
+  const mig = gate(/main-exec-sandbox\.sh migrate/), prep = gate(/main-exec-sandbox\.sh prepare/), sup = gate(/main-exec-sandbox\.sh supervise/), skill = gate(/\/app\/skill-sync\.sh \/app\/skills/), ex = gate(/exec gosu openclaw/);
+  assert.ok(mig < skill && skill < prep && prep < sup && sup < ex, 'migrate, skill syncs, prepare, supervise, then the unchanged launch');
+  assert.equal((code('entrypoint.sh').match(/BASHT_MAIN_EXEC_SANDBOX/g) ?? []).length, 1, 'one gate');
+  assert.match(entry, /\[ "\$\{BASHT_MAIN_EXEC_SANDBOX:-0\}" = "1" \]/, 'only the literal 1 enables it');
+});
+
 // ---------------------------------------------------------------- broker image
+test('Dockerfile.broker: the apt package set is a deliberate allowlist (DEC-41 / K8): visual-gate decoders only, no recommends, no extra coders', () => {
+  const t = dockerfileLines('Dockerfile.broker').join('\n');
+  const m = /apt-get install -y --no-install-recommends\s+([\s\S]*?)&&\s*rm -rf \/var\/lib\/apt\/lists/.exec(t.replace(/\\\n/g, ' '));
+  assert.ok(m, 'the single apt-get install must use --no-install-recommends');
+  const pkgs = m[1].split(/\s+/).filter(Boolean).sort();
+  assert.deepEqual(pkgs, ['ca-certificates', 'gosu', 'imagemagick', 'poppler-utils', 'tini', 'unzip'],
+    'any other package in the broker image needs its own review (surface, size, decoders): update this list deliberately');
+  for (const banned of [/ghostscript|\bgs\b/i, /librsvg|rsvg/i, /inkscape/i, /libmagickcore-[\w.-]*extra/i, /imagemagick-[\w.-]*doc/i, /\bsudo\b/])
+    assert.ok(!banned.test(t), 'Dockerfile.broker must not contain ' + banned);
+  assert.match(t, /^COPY broker\/hq\/lib \.\/hq$/m, 'the visual gate and its ImageMagick policy ship with the HQ extension');
+  assert.ok(existsSync(join(root, 'broker/hq/lib/magick-policy/policy.xml')), 'the restrictive ImageMagick policy must exist');
+  const pol = read('broker/hq/lib/magick-policy/policy.xml');
+  assert.match(pol, /<policy domain="coder" rights="none" pattern="\*"\/>/, 'policy: every coder denied by default');
+  assert.match(pol, /<policy domain="delegate" rights="none" pattern="\*"\/>/, 'policy: no delegates');
+  assert.match(pol, /<policy domain="path" rights="none" pattern="@\*"\/>/, 'policy: no @file indirection');
+  assert.ok(!/pattern="\{[^}]*(SVG|MVG|MSL|URL|HTTP|HTTPS|PS|EPS|PDF|XPS|EPHEMERAL)/i.test(pol), 'policy: no script / vector / remote coder is allowed');
+  // The mandatory core library ships coder modules apt cannot leave out (msl, pdf, ps, url -> http/https/ftp, xps, vips ...): the policy is the
+  // boundary, so its allowlist is pinned to EXACTLY the formats the gate decodes. Widening it must be a deliberate, reviewed edit of this list.
+  const allow = [...pol.matchAll(/<policy domain="coder" rights="read\|write" pattern="\{([^}]*)\}"\/>/g)].map((m) => m[1].split(',').map((x) => x.trim()).sort());
+  assert.equal(allow.length, 1, 'policy: exactly one coder allowlist entry');
+  assert.deepEqual(allow[0], ['GIF', 'GRAY', 'INFO', 'JPEG', 'JPG', 'NULL', 'PNG', 'RGB', 'RGBA', 'WEBP'], 'policy: coder allowlist changed');
+});
+
+test('Dockerfile.broker + entrypoint: the file parsers run in their own uid with a scrubbed environment (second review, finding 3)', () => {
+  const d = dockerfileLines('Dockerfile.broker').join('\n'); const e = code('broker-entrypoint.sh');
+  assert.match(d, /groupadd --system --gid 10002 broker-parse/); assert.match(d, /useradd --system --uid 10002 --gid broker-parse .* broker-parse/);
+  assert.match(d, /ENV BROKER_HQ_PARSE_REQUIRED=1/, 'the isolated parser is mandatory whenever HQ is enabled');
+  assert.match(e, /BROKER_HQ_ENABLED/); assert.match(e, /gosu "\$PARSE_USER:\$PARSE_USER" env -i /, 'worker starts with a scrubbed environment (env -i), never the broker environment');
+  assert.doesNotMatch(e, /env -i[^\n]*(SECRET|TOKEN|PASSWORD|DAFTRA|OPERATOR)/, 'no secret is handed to the worker');
+  assert.match(e, /install -d -o "\$PARSE_USER" -g "\$RUN_USER" -m 2770/, 'socket dir: worker-owned, group broker');
+  assert.match(e, /BROKER_HQ_PARSE_REQUIRED[^\n]*die/, 'unprivileged start with the parser required fails closed');
+  // the worker never runs as root and the broker code has no direct parser exec left
+  assert.match(read('broker/hq/lib/hq-parse-worker.mjs'), /refusing to run as root/);
+  for (const f of ['broker/hq/lib/hq-visual-gate.mjs', 'broker/hq/lib/hq-attachments.mjs']) assert.doesNotMatch(code(f), /child_process/, f + ' must not exec parsers itself');
+});
+
 test('Dockerfile.broker: minimal, pinned, non-root drop, healthcheck, only the skill scripts', () => {
   const lines = dockerfileLines('Dockerfile.broker'); const t = lines.join('\n');
   const from = lines.filter((l) => /^FROM\b/.test(l));

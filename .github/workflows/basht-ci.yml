@@ -2,7 +2,12 @@ name: BASHT CI
 # Full offline suite on EVERY push and pull request (no path filters, so a change to src/, Dockerfile, skills/ or the
 # security tests can never skip CI). It runs the same script developers run locally (scripts/ci-local.sh), so a local
 # PASS and a CI PASS mean the same thing. No secrets, no Railway access, no deploy; read-only token.
-# Docker image builds stay in basht-daftra-ci.yml.
+# Docker image builds of the broker and the font layer stay in basht-daftra-ci.yml.
+#
+# Cost control without losing coverage: a push to a branch that already has an OPEN pull request is skipped by the
+# `gate` job, because the pull_request run of the same commit runs the identical suite. The gate fails OPEN: it skips
+# only when it positively finds an open PR that GitHub reports as cleanly mergeable (a conflicting PR gets no
+# pull_request run, so its push run must still execute); any API error, timeout or unknown state means "run everything".
 on:
   push:
     branches: ['**']
@@ -17,8 +22,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  gate:
+    name: gate (skip push runs duplicated by an open PR)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.g.outputs.skip }}
+    steps:
+      - id: g
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          skip=false
+          if [ "$EVENT" = push ]; then
+            n="$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="$OWNER:$BRANCH" --jq '.[0].number' 2>/dev/null || true)"
+            if [ -n "$n" ]; then
+              m=unknown
+              for _ in 1 2 3 4; do
+                m="$(gh api "repos/$REPO/pulls/$n" --jq '.mergeable|tostring' 2>/dev/null || echo unknown)"
+                [ "$m" != null ] && break
+                sleep 5
+              done
+              [ "$m" = true ] && skip=true
+              echo "open PR #$n mergeable=$m"
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "gate: event=$EVENT branch=$BRANCH skip=$skip"
+
   suite:
     name: suite (node ${{ matrix.node }})
+    needs: gate
+    # Runs unless the gate positively said "skip"; a failed or cancelled-by-error gate must never suppress the suite.
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -35,8 +78,8 @@ jobs:
           python-version: '3.12'
       - name: Reader libraries for export validation (test-time only)
         run: python3 -m pip install --disable-pip-version-check openpyxl python-docx
-      - name: Install shellcheck
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Install shellcheck and the visual-gate tools (test-time; the broker image gets them in its own review, DEC-41)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck imagemagick poppler-utils zip unzip
       - name: Office venv (hash-locked, as in the image) and OCR for the extractor tests
         run: |
           sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng
@@ -62,7 +105,8 @@ jobs:
   image:
     # Builds the real OpenClaw image and runs it with synthetic env only: security smoke (anonymous access, token,
     # env, non-root, full-volume boot) and the encrypted backup -> empty volume -> restore drill. PRs and manual runs only.
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

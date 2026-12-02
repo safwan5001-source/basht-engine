@@ -133,5 +133,5 @@ Nothing below depends on a feature that is not deployed: the pre-deploy backup u
   the PR. Docker image builds still need Actions or a Docker host.
 - `basht-ci.yml` job `image` (PRs / manual): builds the real image, runs `scripts/smoke-openclaw-image.sh` (19 checks)
   and `scripts/restore-drill.sh` (14 checks). Both also run on any Docker host.
-- Recommended once Actions runs: protect `main` (PR required, required checks `suite (node 26)` and
-  `daftra-tests (node 26)`, no force-push) and enable Railway **Wait for CI** (`checkSuites`) on the OpenClaw service.
+- Recommended once Actions runs: protect `main` (PR required, required checks `suite (node 24)`, `suite (node 26)`,
+  `image` and `broker-image`, no force-push) and enable Railway **Wait for CI** (`checkSuites`) on the OpenClaw service.

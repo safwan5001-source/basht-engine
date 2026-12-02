@@ -75,6 +75,25 @@ const THREAD_VALIDATORS = Object.freeze({
   "agent.wait": (p) => exactKeys(p, ["runId", "timeoutMs"]) && typeof p.runId === "string" && CLIENT_MSG_ID_RE.test(p.runId)
     && Number.isSafeInteger(p.timeoutMs) && p.timeoutMs >= 0 && p.timeoutMs <= AGENT_WAIT_MAX_MS,
 });
+/**
+ * BASHT HQ audit ledger (only with `auditLedger: true`, i.e. BASHT_AUDIT_LEDGER_SECRET is configured; see src/audit-ledger-endpoint.js):
+ * the two operator.read audit reads the separate broker service needs for its attestation correlation (broker/hq/lib/hq-attestation.mjs
+ * createAuditCorrelator). Closed params, exactly the shapes the correlator sends: one agent, one run, tool actions only, a bounded
+ * page, no cursor; and run inspection by runId only. Not in LINK_METHODS: flag off, they are refused like any other method.
+ */
+export const AUDIT_LINK_METHODS = Object.freeze(new Set(["audit.activity.list", "audit.run.inspect"]));
+export const AUDIT_ACTIVITY_MAX_LIMIT = 200;
+export const AUDIT_AGENT_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/; // the control plane's agent-id grammar (hq-attestation.mjs FIELD.agent)
+export const AUDIT_RUN_ID_RE = /^[A-Za-z0-9:_.-]{1,200}$/; // hq-attestation.mjs FIELD.run
+const AUDIT_VALIDATORS = Object.freeze({
+  "audit.activity.list": (p) => exactKeys(p, ["agentId", "runId", "kind", "after", "limit"])
+    && typeof p.agentId === "string" && AUDIT_AGENT_ID_RE.test(p.agentId) && typeof p.runId === "string" && AUDIT_RUN_ID_RE.test(p.runId)
+    && p.kind === "tool_action" && Number.isSafeInteger(p.after) && p.after >= 0
+    && Number.isSafeInteger(p.limit) && p.limit >= 1 && p.limit <= AUDIT_ACTIVITY_MAX_LIMIT,
+  "audit.run.inspect": (p) => exactKeys(p, ["runId"]) && typeof p.runId === "string" && AUDIT_RUN_ID_RE.test(p.runId),
+});
+/** The audit reads' closed check alone (the endpoint answers 400 before anything reaches the link). */
+export const validAuditParams = (method, params) => AUDIT_LINK_METHODS.has(method) && AUDIT_VALIDATORS[method](params);
 const PARAM_VALIDATORS = Object.freeze({
   "sessions.list": sameParams(SESSIONS_ACTIVE_PARAMS),
   // the bridge only ever describes an app key (qualified, exact): any other key is refused at the link (wrapper-level key check)
@@ -86,7 +105,8 @@ const PARAM_VALIDATORS = Object.freeze({
  * The link's own allowlist + closed param check, exported so tests (and fakes standing in for the link) apply EXACTLY the same
  * rules: null when the request may be sent, else "not_allowed" (method) or "bad_params" (params). Nothing is sent either way.
  */
-export function validateLinkRequest(method, params, { threads = false } = {}) {
+export function validateLinkRequest(method, params, { threads = false, auditLedger = false } = {}) {
+  if (auditLedger && AUDIT_LINK_METHODS.has(method)) return AUDIT_VALIDATORS[method](params) ? null : "bad_params";
   const threadRead = threads && THREAD_LINK_METHODS.has(method);
   if (!LINK_METHODS.has(method) && !threadRead) return "not_allowed";
   const ok = threadRead ? THREAD_VALIDATORS[method](params)
@@ -213,7 +233,7 @@ export function normalizeEvent(name, p, { threads = false, threadOfApproval } = 
  *           clientVersion?: string, setTimer?: typeof setTimeout, clearTimer?: typeof clearTimeout, random?: () => number }} o
  */
 export function createGatewayLink({ url, token, log, WebSocketImpl = globalThis.WebSocket, now = Date.now, ringSize = RING_SIZE,
-  clientVersion = "basht-bridge/1", setTimer = setTimeout, clearTimer = clearTimeout, random = Math.random, threads = false }) {
+  clientVersion = "basht-bridge/1", setTimer = setTimeout, clearTimer = clearTimeout, random = Math.random, threads = false, auditLedger = false }) {
   const epoch = crypto.randomBytes(6).toString("hex");
   let nextId = now(); // ids keep increasing across wrapper restarts (seeded with the boot time), the epoch says "new ring"
   const ring = [];
@@ -484,7 +504,7 @@ export function createGatewayLink({ url, token, log, WebSocketImpl = globalThis.
      * retry a call that costs money.
      */
     request(method, params, { timeoutMs } = {}) {
-      const refused = validateLinkRequest(method, params, { threads });
+      const refused = validateLinkRequest(method, params, { threads, auditLedger });
       if (refused === "not_allowed") return Promise.reject(Object.assign(new Error(`${method} is not allowed on the link`), { code: "not_allowed" }));
       if (refused) return Promise.reject(Object.assign(new Error(`${method}: params not allowed`), { code: "bad_params" }));
       if (state !== "up") return Promise.reject(Object.assign(new Error("link_down"), { code: "link_down" }));

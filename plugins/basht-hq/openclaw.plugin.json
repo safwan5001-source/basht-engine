@@ -1,0 +1,497 @@
+{
+  "id": "basht-hq",
+  "name": "BASHT HQ governance",
+  "description": "before_tool_call governance (risk table, session binding, tasks, grants, kill switch, oversight holds, budget, egress/DLP), attested broker__* tools, after_tool_call audit export to the control plane; P2: broker__web_search + hq__egress_request, before_agent_run (hook-only sessions for new agents, budget precheck), llm_output usage meter, per-run ceiling for new agents, memory guard for new agents' workspaces; P3: quota guard, org tools (hq__task_delegate / hq__org_status for BASHT, hq__task_update / hq__task_report for assignees); P5: working tools (hq__compute exact decimal arithmetic, hq__knowledge_search / hq__knowledge_propose, hq__task_read, hq__task_create (proposal), hq__escalate, and for the oversight agents hq__audit_read (through an owner-issued read grant) / hq__oversight_alert / hq__evidence_request); P6: hq__grant_request, hq__artifact_put, hq__note_put. Enforces by default; observe-only only when chosen explicitly; P4: broker__visual_check (deterministic visual gate against the owner-approved brand registry) and broker__attachment_stage (sealed outbound attachments).",
+  "categories": [
+    "other"
+  ],
+  "contracts": {
+    "tools": [
+      "broker__web_fetch",
+      "broker__web_fetch_allowlisted",
+      "broker__daftra_read",
+      "broker__daftra_status",
+      "broker__daftra_propose",
+      "broker__web_search",
+      "broker__attachment_stage",
+      "broker__visual_check",
+      "hq__egress_request",
+      "hq__task_update",
+      "hq__task_report",
+      "hq__task_delegate",
+      "hq__org_status",
+      "hq__compute",
+      "hq__knowledge_search",
+      "hq__knowledge_propose",
+      "hq__task_read",
+      "hq__audit_read",
+      "hq__oversight_alert",
+      "hq__task_create",
+      "hq__escalate",
+      "hq__evidence_request",
+      "hq__grant_request",
+      "hq__artifact_put",
+      "hq__note_put"
+    ]
+  },
+  "toolMetadata": {
+    "broker__web_fetch": {
+      "optional": true
+    },
+    "broker__web_fetch_allowlisted": {
+      "optional": true
+    },
+    "broker__daftra_read": {
+      "optional": true
+    },
+    "broker__daftra_status": {
+      "optional": true
+    },
+    "broker__daftra_propose": {
+      "optional": true
+    },
+    "broker__web_search": {
+      "optional": true
+    },
+    "broker__attachment_stage": {
+      "optional": true
+    },
+    "broker__visual_check": {
+      "optional": true
+    },
+    "hq__egress_request": {
+      "optional": true
+    },
+    "hq__task_update": {
+      "optional": true
+    },
+    "hq__task_report": {
+      "optional": true
+    },
+    "hq__task_delegate": {
+      "optional": true
+    },
+    "hq__org_status": {
+      "optional": true
+    },
+    "hq__compute": {
+      "optional": true
+    },
+    "hq__knowledge_search": {
+      "optional": true
+    },
+    "hq__knowledge_propose": {
+      "optional": true
+    },
+    "hq__task_read": {
+      "optional": true
+    },
+    "hq__audit_read": {
+      "optional": true
+    },
+    "hq__oversight_alert": {
+      "optional": true
+    },
+    "hq__task_create": {
+      "optional": true
+    },
+    "hq__escalate": {
+      "optional": true
+    },
+    "hq__evidence_request": {
+      "optional": true
+    },
+    "hq__grant_request": {
+      "optional": true
+    },
+    "hq__artifact_put": {
+      "optional": true
+    },
+    "hq__note_put": {
+      "optional": true
+    }
+  },
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "observe",
+          "enforce"
+        ],
+        "default": "enforce",
+        "description": "enforce (default; a missing value is enforce) | observe = log decisions, never block — an explicit, temporary choice (see observeUntil)"
+      },
+      "observeAgents": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{1,31}$"
+        },
+        "default": [],
+        "description": "principals whose governed tools are observed only (e.g. [\"main\"] during a canary); everyone else is enforced"
+      },
+      "observeUntil": {
+        "type": "string",
+        "format": "date-time",
+        "description": "end date of a global observe mode: from then on the plugin enforces"
+      },
+      "mainAgentId": {
+        "type": "string",
+        "description": "id of the existing agent whose native tools take the local fast path",
+        "default": "main"
+      },
+      "missingAgentId": {
+        "type": "string",
+        "enum": [
+          "main-fast-path",
+          "block"
+        ],
+        "default": "main-fast-path"
+      },
+      "gateway": {
+        "type": "string",
+        "enum": [
+          "TD-A",
+          "TD-B"
+        ],
+        "default": "TD-A",
+        "description": "the control plane's gateway principal (x-hq-gw) and the attestation gateway id"
+      },
+      "controlPlaneUrl": {
+        "type": "string",
+        "description": "safwan-api origin (routes under /internal/v1/hq); https, http only for loopback / *.railway.internal"
+      },
+      "cpSecretEnv": {
+        "type": "string",
+        "default": "BASHT_HQ_CP_SECRET",
+        "pattern": "^[A-Z][A-Z0-9_]{2,63}$",
+        "description": "NAME of the env var holding the control plane's gateway key (HQ_GATEWAY_TDA_SECRET value)"
+      },
+      "defaultTenantId": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{1,47}$",
+        "description": "tenant used when a tool call carries no tenant_id"
+      },
+      "preflightTtlMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 60000,
+        "default": 5000,
+        "description": "cache for the agent-scope preflight used by READ tools (effectful tools always preflight live)"
+      },
+      "bindingCacheTtlMs": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10000,
+        "default": 10000,
+        "description": "R4 L1: max staleness of a cached session binding (never beyond the binding's expires_at)"
+      },
+      "secretEnv": {
+        "type": "string",
+        "description": "NAME of the env var holding the broker attestation key (per gateway)",
+        "default": "BASHT_HQ_GATEWAY_SECRET",
+        "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
+      },
+      "brokerUrl": {
+        "type": "string",
+        "description": "http://<service>.railway.internal:<port>"
+      },
+      "brokerTokenEnv": {
+        "type": "string",
+        "description": "NAME of the env var holding the broker bearer token",
+        "default": "DAFTRA_BROKER_TOKEN",
+        "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
+      },
+      "allowLoopback": {
+        "type": "boolean",
+        "default": false,
+        "description": "tests only"
+      },
+      "cpTimeoutMs": {
+        "type": "integer",
+        "minimum": 200,
+        "maximum": 10000,
+        "default": 3000
+      },
+      "exportMainNative": {
+        "type": "boolean",
+        "default": false
+      },
+      "auditToControlPlane": {
+        "type": "boolean",
+        "default": true,
+        "description": "after_tool_call metadata to POST /internal/v1/hq/gateway/tool-events (bounded retry queue); the Gateway log line is always written"
+      },
+      "agentAllowlists": {
+        "type": "object",
+        "description": "E-07: per-agent allowlist of hq__/broker__ tools (exact names or trailing *), enforced on every invocation path incl. operator tools.invoke",
+        "additionalProperties": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,127}\\*?$"
+          }
+        }
+      },
+      "requireSessionBinding": {
+        "type": "boolean",
+        "default": true,
+        "description": "E-16: new agents' governed calls (reads included) must come from a session the control plane bound to one task"
+      },
+      "egress": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "allowlists": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "agents": {
+            "type": "object",
+            "description": "R2.3 per-agent egress mode. Default for every new agent: allowlist (official for mizan/miyar, research for rawaj/mimar/ibdaa/haseen). open-with-dlp is an OWNER DECISION and requires `until` (ISO date); it is refused without one and reverts to the allowlist once it has passed.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "allowlist",
+                    "open-with-dlp"
+                  ]
+                },
+                "until": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "list": {
+                  "type": "string",
+                  "enum": [
+                    "official",
+                    "research"
+                  ]
+                },
+                "domains": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "canaries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "customerNamesFile": {
+            "type": "string"
+          }
+        }
+      },
+      "nativeWebSearch": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "deny",
+          "allow"
+        ],
+        "default": "auto",
+        "description": "P2: native web_search for NEW agents (main unaffected). auto = denied once brokerUrl is set (they use broker__web_search)."
+      },
+      "runGuard": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "P2: before_agent_run for new agents.",
+        "properties": {
+          "newAgentSessions": {
+            "type": "string",
+            "enum": [
+              "hook-only",
+              "any"
+            ],
+            "default": "hook-only",
+            "description": "hook-only: a new agent runs only on its control-plane hook session (agent:<id>:hook:hq:*); operator-direct chats are blocked so dreaming never sees tenant text. any = OWNER DECISION."
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "enforce",
+                  "observe",
+                  "off"
+                ],
+                "default": "enforce"
+              },
+              "main": {
+                "type": "string",
+                "enum": [
+                  "enforce",
+                  "observe",
+                  "off"
+                ],
+                "default": "observe"
+              },
+              "estOutputTokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000000
+              }
+            }
+          }
+        }
+      },
+      "usageMeter": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "P2: llm_output provider usage -> POST /usage/model-events (never blocks).",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "includeMain": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "runCeiling": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "P2-R H2: per-run ceiling (provider-reported calls/tokens) enforced at before_tool_call; a run over it can call no more tools and ends after one final answer. main defaults to off (Basht unchanged).",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "enforce",
+              "observe",
+              "off"
+            ],
+            "default": "enforce"
+          },
+          "main": {
+            "type": "string",
+            "enum": [
+              "enforce",
+              "observe",
+              "off"
+            ],
+            "default": "off"
+          },
+          "maxModelCalls": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 30
+          },
+          "maxInputTokens": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 800000
+          },
+          "maxOutputTokens": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 60000
+          },
+          "maxRuns": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 5000
+          }
+        }
+      },
+      "quotaGuard": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Phase 3 DEC-29: quota sentinel. Failed runs' redacted error excerpts -> POST /quota/signal (all agents, observation); before_agent_run -> POST /quota/route. New agents enforce; BASHT interactive is never called or blocked; BASHT background runs observe by default (enforce = owner decision). Fails open (availability control).",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "newAgents": {
+            "type": "string",
+            "enum": [
+              "enforce",
+              "observe",
+              "off"
+            ],
+            "default": "enforce"
+          },
+          "mainBackground": {
+            "type": "string",
+            "enum": [
+              "enforce",
+              "observe",
+              "off"
+            ],
+            "default": "observe"
+          },
+          "signals": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "memoryGuard": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "P2: moves dreaming / memory artifacts out of NEW agents' workspaces into a quarantine dir (never main).",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "intervalMs": {
+            "type": "integer",
+            "minimum": 5000,
+            "maximum": 86400000
+          },
+          "agents": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "quarantineDir": {
+            "type": "string"
+          },
+          "allowMemoryMd": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      },
+      "cpAgentSecretEnvPrefix": {
+        "type": "string",
+        "pattern": "^[A-Z][A-Z0-9_]{2,40}_$",
+        "description": "P2-C per-agent TD-A sub-keys: env-var NAME prefix; <prefix><AGENT> holds the CP HQ_GATEWAY_TDA_SECRET_<AGENT> (HQ_TDA_KEY_MODE optional|required). The domain key stays the fallback."
+      }
+    }
+  }
+}

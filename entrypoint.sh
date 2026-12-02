@@ -30,6 +30,18 @@ if [ -d /data/.linuxbrew ]; then
   ln -sfn /data/.linuxbrew /home/linuxbrew/.linuxbrew
 fi
 
+# DEC-05 / R4 H2 exec sandbox for `main` (docs/HQ-MAIN-EXEC-SANDBOX.md). OFF unless BASHT_MAIN_EXEC_SANDBOX=1; nothing changes otherwise.
+# Step 1 (before the skill syncs): move main's workspace to the sandbox's real path so every writer below uses it.
+SBX_ON=0
+if [ "${BASHT_MAIN_EXEC_SANDBOX:-0}" = "1" ]; then
+  if SBX_WS="$(/app/main-exec-sandbox.sh migrate)" && [ -n "$SBX_WS" ]; then SBX_ON=1; export OPENCLAW_WORKSPACE_DIR="$SBX_WS"
+  else echo "[entrypoint] main exec sandbox: migration refused (see above); sandbox NOT started, workspace untouched" >&2; fi
+elif [ -L /data/workspace ] && case "$(readlink /data/workspace)" in /data/.basht-sandbox/*) true;; *) false;; esac; then
+  # P2-R M3: the flag was turned off on a migrated volume without `unmigrate`. Files are intact (reached through the symlink), but the
+  # skill syncs below refuse a symlinked workspace. Nothing is changed automatically: the owner runs the documented rollback.
+  echo "[entrypoint] WARNING: /data/workspace is still the exec-sandbox symlink but the sandbox flag is off; skill sync will be skipped. Roll back with: /app/main-exec-sandbox.sh unmigrate (Gateway stopped)" >&2
+fi
+
 # BASHT Daftra skill: refresh the read-only reference copy inside the persistent workspace. A sync problem must
 # never stop the Gateway from starting. No secrets are involved here or anywhere in this container.
 /app/skill-sync.sh /app/skills "${OPENCLAW_WORKSPACE_DIR:-/data/workspace}" openclaw:openclaw \
@@ -60,5 +72,13 @@ WS_DIR="${OPENCLAW_WORKSPACE_DIR:-/data/workspace}"
 for d in "$WS_DIR" "$WS_DIR/skills"; do
   if [ -d "$d" ] && [ ! -L "$d" ]; then chown -h openclaw:openclaw "$d" || true; fi
 done
+
+# Step 2 (after every root-side write above): permissions, per-boot SSH keys, loopback sshd, supervisor. The config that points main at it
+# is applied by the owner; until then main's exec still runs as before, and once it is applied a dead sshd means exec FAILS (no host fallback).
+if [ "$SBX_ON" = "1" ]; then
+  if /app/main-exec-sandbox.sh prepare >&2; then
+    /app/main-exec-sandbox.sh supervise >&2 &
+  else echo "[entrypoint] main exec sandbox: prepare failed; sshd is down, so a sandboxed main cannot exec (fail closed)" >&2; fi
+fi
 
 exec gosu openclaw node src/server.js

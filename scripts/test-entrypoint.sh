@@ -144,5 +144,11 @@ fi
 rm -f "$TMP/brk.log"; run_brk "$TMP/missing-nonroot" env FAKE_UID=1000; rc=$?
 check "non-root with a missing/unwritable volume fails closed" '[ $rc -ne 0 ] && [ ! -e "$TMP/brk.log" ]'
 
+# BASHT HQ enabled (second review, finding 3): the isolated parser is mandatory; a start that cannot provide it must not run the service in-process
+rm -f "$TMP/brk.log"; run_brk "$TMP/own" env FAKE_UID=1000 BROKER_HQ_ENABLED=1 BROKER_HQ_PARSE_REQUIRED=1; rc=$?
+check "HQ enabled + parser required + not root: refuses (the worker needs root to get its own uid) and never execs the service" '[ $rc -ne 0 ] && [ ! -e "$TMP/brk.log" ]'
+rm -f "$TMP/brk.log"; run_brk "$B" env FAKE_UID=0 BROKER_HQ_ENABLED=1 BROKER_HQ_PARSE_REQUIRED=1; rc=$?
+check "HQ enabled as root without the worker file/user: refuses instead of parsing in-process" '[ $rc -ne 0 ] && ! grep -q "GOSU broker:broker node /app/scripts/daftra-broker-service.mjs" "$TMP/brk.log" 2>/dev/null'
+
 echo "1..$N"; echo "# fails $FAILS"
 [ "$FAILS" -eq 0 ]

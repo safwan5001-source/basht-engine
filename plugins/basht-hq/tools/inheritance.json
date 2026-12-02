@@ -1,0 +1,38 @@
+{
+  "_doc": "P2 item 7: which repo skills each NEW agent inherits (Engineering Plan annex C2: G10/G11 daftra reads, G13 proposals (mizan only), G16 accounting method, G18 transport sales drafts (rawaj), G19 marketing (rawaj 8, ibdaa 2)). Source = repo skills/<name> (single source). main is never a target. Adapters say how the skill maps to the agent's broker tools (new agents have no shell).",
+  "agents": {
+    "mizan": [
+      { "skill": "basht-daftra", "adapter": "daftra-read-propose" },
+      { "skill": "basht-accounting", "adapter": "accounting-method" }
+    ],
+    "miyar": [
+      { "skill": "basht-daftra", "adapter": "daftra-read-only" },
+      { "skill": "basht-accounting", "adapter": "accounting-method" }
+    ],
+    "rawaj": [
+      { "skill": "basht-marketing-strategy", "adapter": "marketing" },
+      { "skill": "basht-market-intelligence", "adapter": "marketing" },
+      { "skill": "basht-ads-campaigns", "adapter": "marketing" },
+      { "skill": "basht-social-media", "adapter": "marketing" },
+      { "skill": "basht-local-seo", "adapter": "marketing" },
+      { "skill": "basht-conversion-optimization", "adapter": "marketing" },
+      { "skill": "basht-performance-analytics", "adapter": "marketing" },
+      { "skill": "basht-marketing-automation", "adapter": "marketing" },
+      { "skill": "basht-transport-sales", "adapter": "transport-sales-drafts" }
+    ],
+    "ibdaa": [
+      { "skill": "basht-creative-direction", "adapter": "creative" },
+      { "skill": "basht-video-creative", "adapter": "creative" }
+    ],
+    "mimar": [],
+    "haseen": []
+  },
+  "adapters": {
+    "daftra-read-propose": "You have NO shell: never run the `node scripts/...` commands quoted below. The same operations are your broker tools, and every call is bound to your current task (its tenant only):\n- reads (list / get / report / statement / reconcile inputs) -> `broker__daftra_read` with `{ path: \"/api2/<entity>.json\" | \"/api2/<entity>/<id>.json\", query: {...} }`; invoice PDF -> `broker__daftra_invoice_pdf`;\n- a financial document or catalog/party change -> `broker__daftra_propose` with `{ type, input }` (the same types and input shapes as `propose <type>` below). It only creates a PROPOSAL; nothing is written until the OWNER approves it in the broker console. You can never execute, approve or resolve;\n- proposal status -> `broker__daftra_status`.\nIf the control plane reports a duplicate of another task's document, say so and stop; only the owner can authorise a second copy.",
+    "daftra-read-only": "You have NO shell and you are an independent reviewer: READ ONLY. Never run the scripts quoted below and never propose anything. Reads go through `broker__daftra_read` (served by the read-only TD-B broker with its own read-only Daftra user); write commands below (propose, duplicate, execute, resolve) do not exist for you.",
+    "accounting-method": "This is a METHOD skill (no tools of its own): apply it to records you can read through your own tools (Daftra via the broker) or that the task provides. Never invent figures; state which records you used.",
+    "marketing": "No shell, no ad spend, no outbound messages: you plan, research and draft. Research goes through `broker__web_search` / `broker__web_fetch` (your research allowlist; ask the owner for another domain with `hq__egress_request`). Customer data never goes into a search query. Deliverables are task artifacts for the owner to review.",
+    "transport-sales-drafts": "No shell: the scripts quoted below are not available to you; use the references and your own reasoning. Read-only research and outreach DRAFTS only: no outbound contact, bookings or CRM writes. Lead data belongs to the task's tenant.",
+    "creative": "No shell, no paid generation without a task grant: you write briefs, scripts and creative direction. Brand and customer material comes only from the task."
+  }
+}
