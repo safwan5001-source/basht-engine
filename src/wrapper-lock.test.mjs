@@ -86,3 +86,11 @@ test("waitMs polls a live holder and gets the lock once it is released", async (
   const d = await tmp(); const dir = await ensureWrapperDir(d); const a = await acquireLock(dir);
   setTimeout(() => a.handle.release(), 150); const b = await acquireLock(dir, { waitMs: 3000, pollMs: 40 }); assert.ok(b.handle); await b.handle.release();
 });
+
+test("a long wait (more polls than the conflict budget) still gets the lock; and 40 rounds of 8 racing acquires in one process never produce two holders", async () => {
+  const d = await tmp(); const dir = await ensureWrapperDir(d); const a = await acquireLock(dir);
+  setTimeout(() => a.handle.release(), 400); const b = await acquireLock(dir, { waitMs: 5000, pollMs: 5 }); assert.ok(b.handle, "80 polls did not exhaust a counter meant for create conflicts"); await b.handle.release();
+  for (let i = 0; i < 40; i++) {
+    const rs = await Promise.all(Array.from({ length: 8 }, () => acquireLock(dir))); assert.equal(rs.filter((r) => r.handle).length, 1, `round ${i}`); await rs.find((r) => r.handle).handle.release();
+  }
+});

@@ -94,27 +94,29 @@ async function removeIfOurs(lock, nonce) {
 export async function acquireLock(dir, { now = Date.now, sys = realSys, waitMs = 0, pollMs = 250 } = {}) {
   const lock = join(dir, LOCK_NAME), nonce = rnd(), t0 = Date.now(), start = await sys.startOf(process.pid);
   const content = JSON.stringify({ v: 1, pid: process.pid, start: start && start !== "gone" ? start : null, boot: await sys.bootId(), ts: now(), nonce });
-  for (let i = 0; i < 40; i++) {
-    try { await createLinked(dir, lock, content); }
-    catch (e) {
-      if (e.code !== "EEXIST") throw e;
-      const raw = await readRaw(lock); if (raw === null) continue;                    // vanished meanwhile: try to create again
-      if ((await judge(raw, now(), sys)).stale) { await takeOver(lock, now(), sys); continue; }
-      if (Date.now() - t0 >= waitMs) return { locked: true };
-      await new Promise((r) => setTimeout(r, pollMs)); continue;
+  HELD.add(nonce); let acquired = false;                  // BEFORE the file exists: a second acquire in this process must never see our fresh lock as a stranger's
+  try {
+    for (let conflicts = 0; conflicts <= 40;) {
+      try { await createLinked(dir, lock, content); acquired = true; break; }
+      catch (e) {
+        if (e.code !== "EEXIST") throw e;
+        const raw = await readRaw(lock); if (raw === null) { conflicts++; continue; }              // vanished meanwhile: try to create again
+        if ((await judge(raw, now(), sys)).stale) { await takeOver(lock, now(), sys); conflicts++; continue; }
+        if (Date.now() - t0 >= waitMs) return { locked: true };
+        await new Promise((r) => setTimeout(r, pollMs));
+      }
     }
-    HELD.add(nonce);
+    if (!acquired) return { locked: true };
     const held = async () => { const j = parse((await readRaw(lock).catch(() => null)) ?? ""); return Boolean(j && j.nonce === nonce && j.pid === process.pid); };
     const release = async () => { try { await removeIfOurs(lock, nonce); } finally { HELD.delete(nonce); } };
     return { handle: { nonce, held, release } };
-  }
-  return { locked: true };
+  } finally { if (!acquired) HELD.delete(nonce); }
 }
 
-/** Run fn(handle) under the wrapper-wide lock. {value} | {locked:true} | {error}. Never throws (fn's own exception becomes {error}). */
+/** Run fn(handle) under the wrapper-wide lock. {value} | {locked:true} | {error, phase:"lock"} (the lock or its dir is unusable: fn did NOT run) | {error, phase:"run", cause} (fn threw). Never throws. */
 export async function withWrapperLock(dataDir, fn, opts = {}) {
   let a;
-  try { a = await acquireLock(await ensureWrapperDir(dataDir), opts); } catch (e) { return { error: String(e?.message ?? e) }; }
+  try { a = await acquireLock(await ensureWrapperDir(dataDir), opts); } catch (e) { return { error: String(e?.message ?? e), phase: "lock" }; }
   if (a.locked) return { locked: true };
-  try { return { value: await fn(a.handle) }; } catch (e) { return { error: String(e?.message ?? e) }; } finally { await a.handle.release().catch(() => {}); }
+  try { return { value: await fn(a.handle) }; } catch (e) { return { error: String(e?.message ?? e), phase: "run", cause: e }; } finally { await a.handle.release().catch(() => {}); }
 }
