@@ -12,7 +12,8 @@ import { createHash } from 'node:crypto';
 // RESULT_OUT_OF_RANGE: give dp, or split), so every result can be fed back into this tool. dp is an integer 0..20. Results are strings.
 //
 // Audit trail: the result carries input_sha256 = sha256 of canonicalInput(args) (sorted keys, the validated strings exactly as given)
-// and result_sha256 = sha256 of the result string, so anyone can recompute and verify a recorded call. No identity is involved here.
+// and result_sha256 = sha256 of the result string, so a recorded call can be re-run and compared. The hashes are UNKEYED consistency checks:
+// they are not bound to an agent, task or time (the gateway's own audit export carries those).
 //
 //   op          fields                         result                                          dp
 //   sum         values[1..5000]                sum                                             optional
