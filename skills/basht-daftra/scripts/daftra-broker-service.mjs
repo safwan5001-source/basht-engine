@@ -24,7 +24,7 @@ import { join, resolve } from 'node:path';
 import { approvalSecret, approvalPhrase, readSecret, resolveCode, tenantOf, macEqual } from './daftra-auth.mjs';
 import { createProposal } from './daftra-proposal.mjs';
 import { proposeDuplicate } from './daftra-duplicate.mjs';
-import { executeProposal, resolveProposal, WriteRefused } from './daftra-write.mjs';
+import { executeProposal, resolveProposal, WriteRefused, hqGuardMarkerPath } from './daftra-write.mjs';
 import { acquireLock, loadProposal, readLedger, updateProposal, ledgerDir, stateForHash } from './daftra-ledger.mjs';
 import { publicProposal, safeText } from './daftra-public.mjs';
 import { reviewLines } from './daftra-approve.mjs';
@@ -125,10 +125,12 @@ const STATUS_OUTCOME = Object.freeze({
 // ---------------------------------------------------------------------------------------------------------------
 // the service
 // ---------------------------------------------------------------------------------------------------------------
-// options: { env, fetcher, now, log, publicHost, privateHost }
+// options: { env, fetcher, now, log, publicHost, privateHost, hqModule? }
+// hqModule: the BASHT HQ extension (broker/hq/lib/hq-broker-router.mjs), INJECTED — this skill bundle contains no HQ code. The CLI
+// entry below loads it only when BROKER_HQ_ENABLED=1; without the flag (or without the module) nothing HQ-related exists.
 export function createBrokerService(options = {}) {
   const env = { ...(options.env ?? process.env) };
-  const fetcher = options.fetcher ?? fetch;
+  let fetcher = options.fetcher ?? fetch;                // replaced by the HQ egress-governed wrapper only when BROKER_HQ_ENABLED=1
   const now = options.now ?? Date.now;
   const cfg = loadServiceConfig(env);
   const issues = [...cfg.issues];
@@ -136,7 +138,7 @@ export function createBrokerService(options = {}) {
   if (stateIssue) issues.push(stateIssue);
   const configured = issues.length === 0;
   const secrets = [cfg.writeKey, cfg.secret, env.BROKER_AGENT_TOKEN, env.BROKER_AGENT_TOKEN_PREVIOUS, env.OPERATOR_PASSWORD, env.OPERATOR_TOTP_SEED,
-    env.DAFTRA_API_KEY, env.DAFTRA_WRITE_API_KEY].filter((s) => typeof s === 'string' && s.length >= 6);
+    env.DAFTRA_API_KEY, env.DAFTRA_WRITE_API_KEY, env.BASHT_AUDIT_LEDGER_SECRET, env.BASHT_AUDIT_LEDGER_SECRET_PREVIOUS].filter((s) => typeof s === 'string' && s.length >= 6);
   const scrub = (text) => { let out = String(text); for (const s of secrets) if (out.includes(s)) out = out.split(s).join('[redacted]'); return out; };
   const containsSecret = (text) => secrets.some((s) => String(text).includes(s));
   const rawLog = options.log ?? ((line) => console.log(line));
@@ -210,6 +212,17 @@ export function createBrokerService(options = {}) {
       auditHead = mac; auditStat = await statAudit();
     });
   }
+  // ---- BASHT HQ extension (OFF unless BROKER_HQ_ENABLED=1: with the flag unset `hq` is null and nothing below changes) -----
+  const hqModule = env.BROKER_HQ_ENABLED === '1' ? options.hqModule ?? null : null;
+  // Audit correlation (BROKER_HQ_AUDIT_CORRELATION, default `activity`): options.hqAuditLedger is a test injection. In production the
+  // HQ module builds the ledger client itself from BROKER_HQ_LEDGER_URL + BASHT_AUDIT_LEDGER_SECRET (the OpenClaw wrapper's signed private
+  // audit-ledger endpoint) over THIS raw fetcher; without them HQ stays NOT ready (HQ_NOT_READY), it never runs uncorrelated.
+  const hq = hqModule
+    ? hqModule.createHqRouter({ env, fetcher, now, log: (o) => log(o), audit: (event, fields) => audit(event, fields), auditLedger: options.hqAuditLedger, controlPlane: options.hqControlPlane, sleep: options.hqSleep,
+      stateDir: stateIssue ? undefined : cfg.stateDir, stateKey: cfg.secret ? createHash('sha256').update('hq-state-key\n' + cfg.secret).digest() : undefined })
+    : null;
+  const HqRefused = hqModule?.HqRefused ?? class {};
+  if (hq) fetcher = hq.wrapFetch(fetcher);               // the broker's own Daftra traffic goes through the egress module too
   const auditThrottled = (key, event, fields, everyMs = 60_000) => {
     const t = now(); if (t - (lastAuditKey.get(key) ?? 0) < everyMs) return Promise.resolve();
     lastAuditKey.set(key, t); return audit(event, fields).catch(() => {});
@@ -260,12 +273,22 @@ export function createBrokerService(options = {}) {
     index.set(id, entry); indexBytes += entry.bytes;
     if (p.status === 'DECLINED' && p.request_hash) declined.set(p.request_hash, (Date.parse(p.approved_at) || entry.created) + declineTtlMs);
   }
+  // Returns true when the entry now mirrors the file (or the file is gone). A read/parse error is NOT taken as "gone": the entry is
+  // kept (or, at boot, created) as AMBIGUOUS + unreadable, so the HQ sibling scan still sees it and blocks (fail closed) and prune()
+  // never deletes it; the next successful refresh restores the real state.
   async function indexRefresh(id) {
+    const file = join(proposalsDir(), id + '.json');
     try {
-      const file = join(proposalsDir(), id + '.json');
       const [raw, st] = await Promise.all([readFile(file, 'utf8'), stat(file)]);
       indexSet(id, JSON.parse(raw), st.size);
-    } catch { const prev = index.get(id); if (prev) { indexBytes -= prev.bytes; index.delete(id); } }
+      return true;
+    } catch (e) {
+      const prev = index.get(id);
+      if (e?.code === 'ENOENT') { if (prev) { indexBytes -= prev.bytes; index.delete(id); } return true; }
+      if (prev) { prev.status = 'AMBIGUOUS'; prev.unreadable = true; }
+      else index.set(id, { created: now(), expires: 0, status: 'AMBIGUOUS', bytes: 0, hash: undefined, unreadable: true });
+      return false;
+    }
   }
   async function indexLoad() {
     index.clear(); indexBytes = 0;
@@ -281,7 +304,10 @@ export function createBrokerService(options = {}) {
     const t = now();
     for (const [h, until] of declined) if (until < t) declined.delete(h);
     for (const [id, e] of [...index]) {
-      const dead = (TRANSIENT.has(e.status) || (e.status === 'READY_FOR_APPROVAL' && e.expires < t)) && t > e.expires + 5 * 60_000;
+      // never delete a proposal that was sent without a recorded outcome (or whose file could not be read), whatever its age or
+      // BROKER_RETAIN_DAYS: it is the evidence the operator resolves, and the HQ effect-class guard blocks on it
+      if (e.status === 'SUBMITTING' || e.status === 'AMBIGUOUS' || e.unreadable) continue;
+      const dead =(TRANSIENT.has(e.status) || (e.status === 'READY_FOR_APPROVAL' && e.expires < t)) && t > e.expires + 5 * 60_000;
       const old = t - e.created > retainMs;
       if (dead || old) await removeProposal(id);
     }
@@ -371,7 +397,8 @@ export function createBrokerService(options = {}) {
     // (2) method / route / content type
     const url = new URL(req.url, 'http://x');
     const cmd = Object.hasOwn(API_ROUTES, url.pathname) ? API_ROUTES[url.pathname] : null;
-    if (!cmd) return jsonReply(res, 404, { ok: false, error: 'Not found' });
+    const hqRoute = !cmd && hq !== null && hq.ownsPath(url.pathname);
+    if (!cmd && !hqRoute) return jsonReply(res, 404, { ok: false, error: 'Not found' });
     if (req.method !== 'POST') return jsonReply(res, 405, { ok: false, error: 'Method not allowed' });
     // (3) bearer token (constant time, exactly one Authorization header)
     const authHeaders = []; for (let i = 0; i < req.rawHeaders.length; i += 2) if (req.rawHeaders[i].toLowerCase() === 'authorization') authHeaders.push(req.rawHeaders[i + 1]);
@@ -382,19 +409,34 @@ export function createBrokerService(options = {}) {
     tokenDigests.forEach((d, i) => { if (given && timingSafeEqual(d, given)) { okToken = true; matchedIndex = i; } });
     if (!okToken) { noteEvent('agent_auth_failed', peer); return jsonReply(res, 401, { ok: false, error: 'Unauthorized', refused: 'UNAUTHORIZED' }); }
     rate.delete('authfail:' + peer);
-    const isRead = READ_CMDS.has(cmd);
+    const isRead = READ_CMDS.has(cmd) || hqRoute;
     if (isRead) {
       if (!hit('get:' + matchedIndex, getPerMin)) { noteEvent('agent_get_rate_limited'); return jsonReply(res, 429, { ok: false, error: 'Read rate limit', refused: 'RATE_LIMIT' }); }
     } else if (!hit('tok:' + matchedIndex, perMin)) { noteEvent('agent_rate_limited'); return jsonReply(res, 429, { ok: false, error: 'Rate limit', refused: 'RATE_LIMIT' }); }
     if (!/^application\/json(\s*;\s*charset=utf-8)?$/i.test(String(req.headers['content-type'] ?? ''))) return jsonReply(res, 415, { ok: false, error: 'Content-Type must be application/json' });
     // (4) body
-    let body;
+    let body; let rawText = '';
+    // P4 (second review): the file routes take their concurrency slot BEFORE the big body is read, and release it when the reply is written.
+    let releaseSlot = null;
+    if (hqRoute && hq.admit) {
+      try { releaseSlot = hq.admit(url.pathname, matchedIndex); }
+      catch (e) { if (e instanceof HqRefused) return jsonReply(res, e.status, { ok: false, error: e.message, refused: e.code }); throw e; }
+    }
+    if (releaseSlot) { res.once('close', releaseSlot); res.once('finish', releaseSlot); }
     try {
-      const raw = await readBody(req, MAX_API_BODY);
-      body = JSON.parse(raw.toString('utf8'));
+      const raw = await readBody(req, (hqRoute && hq.maxBodyFor?.(url.pathname)) || MAX_API_BODY);   // P4: only the HQ file routes are larger
+      rawText = raw.toString('utf8');
+      body = JSON.parse(rawText);
     } catch (e) { return jsonReply(res, e.status ?? 400, { ok: false, error: e.status === 413 ? 'Request too large' : 'Invalid JSON', refused: 'BAD_REQUEST' }); }
     if (!body || typeof body !== 'object' || Array.isArray(body) || Object.hasOwn(body, 'cmd')) return jsonReply(res, 400, { ok: false, error: 'Body must be a JSON object without cmd', refused: 'BAD_REQUEST' });
     if (!configured) return jsonReply(res, 503, { ok: false, error: 'Broker service is not configured', refused: 'NOT_CONFIGURED' });
+    // HQ (flag-gated): its own routes, then attested identity / per-agent policy / kill switch / holds for the Daftra routes.
+    if (hqRoute) { const r = await hq.handle({ req, path: url.pathname, rawBody: rawText, body, admitted: !!releaseSlot }); return jsonReply(res, r.status, r.body); }
+    let hqGate = null;
+    if (hq) {
+      try { hqGate = await hq.gate({ req, cmd, path: url.pathname, rawBody: rawText }); }
+      catch (e) { if (e instanceof HqRefused) return jsonReply(res, e.status, { ok: false, error: e.message, refused: e.code }); throw e; }
+    }
     try {
       let result;
       if (isRead) return await handleRead(res, cmd, body);
@@ -413,14 +455,23 @@ export function createBrokerService(options = {}) {
           await prune();
           if (index.size >= maxProposals || indexBytes >= maxBytes) { noteEvent('agent_store_full'); return jsonReply(res, 429, { ok: false, error: 'Proposal store is full; wait for old proposals to expire', refused: 'STORE_FULL' }); }
           if (pendingCount() >= maxPending) { noteEvent('agent_pending_cap'); return jsonReply(res, 429, { ok: false, error: 'Too many proposals awaiting operator approval', refused: 'PENDING_CAP' }); }
-          const actor = 'agent:' + (msg.actor ?? 'unknown');
+          const actor = hqGate?.actor ?? ('agent:' + (msg.actor ?? 'unknown'));      // HQ: derived from the verified identity
           const p = cmd === 'propose'
             ? await createProposal(msg.type, msg.input, { env: brokerEnv, fetcher, actor, now: now() })
             : await proposeDuplicate({ source: msg.source, id: msg.docId, overrides: msg.overrides }, { env: brokerEnv, fetcher, actor, now: now() });
+          if (hqGate?.context) {                                                    // HQ (flag-gated): the attested proposal's bound task
+            try { await hq.recordProposal(p.id, hqGate.context); }
+            catch { await removeProposal(p.id); return jsonReply(res, 503, { ok: false, error: 'HQ proposal context could not be stored', refused: 'HQ_NOT_READY' }); }
+          }
           const file = join(proposalsDir(), p.id + '.json'); const size = (await stat(file).catch(() => ({ size: 0 }))).size;
           if (size > MAX_PROPOSAL_BYTES || JSON.stringify(p.request).length > MAX_APPROVABLE_BODY) {
             await removeProposal(p.id);
             return jsonReply(res, 413, { ok: false, error: 'The proposal is too large to be reviewed by a person', refused: 'PROPOSAL_TOO_LARGE' });
+          }
+          let hqCheck = null;
+          if (hq) {                                                                 // HQ (flag-gated): cross-task duplicate register
+            try { hqCheck = await hq.checkProposal({ proposal: p, gate: hqGate, req }); }
+            catch (e) { await removeProposal(p.id); if (e instanceof HqRefused) return jsonReply(res, e.status, { ok: false, error: e.message, refused: e.code }); throw e; }
           }
           indexSet(p.id, p, size);
           let shown = p;
@@ -432,6 +483,7 @@ export function createBrokerService(options = {}) {
             noteEvent('agent_repeat_of_declined');
           }
           result = publicProposal(shown, { service: true });
+          if (hqCheck?.warning) result.hq_warning = hqCheck.warning;                // HQ (flag-gated): advisory duplicate warning (legacy)
           audit('proposal_created', { id: p.id, type: p.type, status: shown.status }).catch(() => {});
         }
       }
@@ -599,6 +651,40 @@ export function createBrokerService(options = {}) {
   }
 
   const busy = new Set();
+  // HQ only (R4 H4): the other proposals that were sent but whose outcome is not recorded / not known (SUBMITTING, AMBIGUOUS).
+  // Codex P1 (PR #4): the in-memory index is ADVISORY and lags: executeProposal() writes SUBMITTING to disk while the index keeps
+  // READY_FOR_APPROVAL until that approval's request ends (indexRefresh in decide()'s finally). So (1) every non-terminal entry is
+  // re-read from disk, and (2) the check is serialised with ADMISSION: under one in-process lock the caller is recorded in `executing`
+  // before the lock is released, and every later check reports it as SUBMITTING until its decide() has finished and the index carries
+  // its durable state. Two different proposals of one kind can therefore never both pass (single broker process: the volume is
+  // mounted on this service only).
+  // Review r6: an entry stays in `executing` when its decide() ended but the index refresh failed (the durable state is unknown):
+  // it is then marked `settled` and dropped only once a later refresh succeeds (fail closed, never forgotten).
+  const executing = new Map();                                      // proposal id -> { type, settled }, admitted past the sibling check
+  const SIBLING_LIVE = new Set(['READY_FOR_APPROVAL', 'SUBMITTING', 'AMBIGUOUS']);
+  let siblingLock = Promise.resolve();
+  function admitSiblings(self) {
+    const run = siblingLock.then(async () => {
+      const out = [];
+      for (const [id, x] of [...executing]) {
+        if (id === self.id) continue;
+        if (x.settled && await indexRefresh(id)) { executing.delete(id); continue; }   // durable state readable now: the index scan below decides
+        out.push({ id, type: x.type, status: 'SUBMITTING' });
+      }
+      for (const [id] of [...index]) {
+        if (id === self.id || executing.has(id)) continue;
+        if (index.get(id)?.unreadable) await indexRefresh(id);    // retry a transient read error before judging it
+        const e = index.get(id);
+        if (!e || !SIBLING_LIVE.has(e.status)) continue;
+        try { const q = await loadProposal(id, brokerEnv); if (q.status === 'SUBMITTING' || q.status === 'AMBIGUOUS') out.push({ id, type: q.type, status: q.status }); }
+        catch { if (e.status !== 'READY_FOR_APPROVAL') out.push({ id, type: null, status: e.status }); }   // type unknown: the guard blocks every class
+      }
+      executing.set(self.id, { type: self.type, settled: false });  // admitted: later checks see it until its decide() ends
+      return out;
+    });
+    siblingLock = run.catch(() => {});
+    return run;
+  }
   let enrollShown = false;
   const ledgerOk = async () => { await readLedger(brokerEnv); };
 
@@ -639,8 +725,10 @@ export function createBrokerService(options = {}) {
       await audit('operator_' + action, { id, hash: p.request_hash.slice(0, 12), step, session: session.short });     // audit BEFORE acting: tamper/IO failure => nothing happens
       if (action === 'approve') {
         let result;
-        try { result = await executeProposal({ id, phrase: approvalPhrase(brokerEnv, p), actor }, { env: brokerEnv, fetcher, now: now() }); }
+        const run = () => executeProposal({ id, phrase: approvalPhrase(brokerEnv, p), actor }, { env: brokerEnv, fetcher, now: now() });
+        try { result = hq ? await hq.guardExecution({ proposal: p, execute: run, siblings: () => admitSiblings(p) }) : await run(); }   // HQ: effects guard (flag-gated)
         catch (e) {
+          if (e instanceof HqRefused) { await audit('approve_refused_hq', { id, code: e.code }).catch(() => {}); return htmlA(res, e.status, 'Refused', '<div class="bad">Refused (' + esc(e.code) + '): ' + esc(e.message) + '</div><a href="' + proposalLink(id) + '">← Back</a>'); }
           await audit('approve_refused', { id, code: e.code ?? 'error' }).catch(() => {});
           return htmlA(res, 409, 'Refused', '<div class="bad">Refused (' + esc(e.code ?? 'error') + '): ' + esc(scrub(e.message)) + '</div><a href="' + proposalLink(id) + '">← Back</a>');
         }
@@ -663,7 +751,12 @@ export function createBrokerService(options = {}) {
         await resolveProposal({ id, created, recordId: recordId || undefined, code: resolveCode(brokerEnv, id, created), actor }, { env: brokerEnv });
       } catch (e) { return htmlA(res, 409, 'Refused', '<div class="bad">Refused (' + esc(e.code ?? 'error') + '): ' + esc(scrub(e.message)) + '</div>'); }
       return htmlA(res, 200, 'Recorded', '<div class="ok">Recorded. / تم التسجيل</div><a href="/console">← Back</a>');
-    } finally { busy.delete(id); await indexRefresh(id).catch(() => {}); }
+    } finally {
+      busy.delete(id);
+      const durable = await indexRefresh(id).catch(() => false);
+      if (durable) executing.delete(id);                            // the index now carries the durable state
+      else if (executing.has(id)) executing.get(id).settled = true; // fail closed: keep reporting it until a refresh succeeds
+    }
   }
 
   async function handleConsole(req, res) {
@@ -794,6 +887,13 @@ export function createBrokerService(options = {}) {
     if (!configured) log({ level: 'warn', msg: 'SERVICE NOT CONFIGURED: writes impossible', issues });
     else if (!writesEnabled()) log({ level: 'info', msg: 'writes are DISABLED (DAFTRA_WRITES_ENABLED is not 1)' });
     await auth.ready();
+    if (configured) {
+      // review r6: mark the ledger as HQ-guarded so the direct execute paths (daftra-cli / socket broker) refuse on this volume;
+      // a failure to write the marker while HQ is on is fatal (the guard could otherwise be bypassed from a shell)
+      const marker = hqGuardMarkerPath(brokerEnv);
+      if (hq) { mkdirSync(ledgerDir(brokerEnv), { recursive: true, mode: 0o700 }); await writeFile(marker, 'broker-service HQ guard\n', { mode: 0o600 }); }
+      else await unlink(marker).catch(() => {});
+    }
     if (configured) { await indexLoad(); await prune(); try { await ensureAuditHead(); } catch (e) { if (e.code === 'AUDIT_TAMPERED') log({ level: 'error', msg: 'audit chain failed verification: approvals are refused until the audit file is investigated' }); } }
     if (env.OPERATOR_STATE_RESET === '1') {
       // Break-glass: ALWAYS clears lock counters (never the replay high-water mark); a corrupt state file is replaced as well.
@@ -804,11 +904,14 @@ export function createBrokerService(options = {}) {
     const pub = await listenOn(publicServer, pubPort, options.publicHost ?? env.BROKER_PUBLIC_HOST ?? '::');
     const priv = await listenOn(privateServer, privPort, options.privateHost ?? env.BROKER_PRIVATE_HOST ?? '::');
     timer = setInterval(() => { flushAgg(); prune().catch(() => {}); }, 60_000); timer.unref?.();
+    if (env.BROKER_HQ_ENABLED === '1' && !hq) log({ level: 'warn', msg: 'BROKER_HQ_ENABLED=1 but the HQ module is not installed: HQ is OFF' });
+    if (hq) { hq.start(); log({ level: hq.ready && !hq.warnings?.length ? 'info' : 'warn', msg: hq.ready ? 'HQ extension enabled' : 'HQ extension enabled but NOT ready: HQ routes and attested requests are refused', issues: hq.issues, warnings: hq.warnings, legacy_holds: hq.cfg?.legacyHolds, role: hq.role }); }
     return { public: pub, private: priv };
   }
   let timer = null;
   async function close() {
     if (timer) { clearInterval(timer); timer = null; }
+    hq?.stop();
     await flushAgg().catch(() => {});
     await auth.flush().catch(() => {});
     await auditQueue.catch(() => {});                       // let in-flight audit appends finish before the volume is released
@@ -817,7 +920,7 @@ export function createBrokerService(options = {}) {
   return {
     listen, close, publicServer, privateServer, issues, configured, writesEnabled, exposure,
     publicAddress: () => publicServer.address(), privateAddress: () => privateServer.address(),
-    _auth: auth, _brokerEnv: brokerEnv, _stateDir: cfg.stateDir, _flushAggregates: flushAgg, _prune: prune, _indexSize: () => index.size, _indexBytes: () => indexBytes, _pendingCount: pendingCount,
+    _auth: auth, _brokerEnv: brokerEnv, _hq: hq, _stateDir: cfg.stateDir, _flushAggregates: flushAgg, _prune: prune, _indexSize: () => index.size, _indexBytes: () => indexBytes, _pendingCount: pendingCount,
   };
 }
 
@@ -836,8 +939,23 @@ export async function readAudit({ stateDir, secret }) {
   return out;
 }
 
+// The HQ extension lives OUTSIDE this skill bundle (so skill-sync never copies it to an agent workspace): /app/hq/ in the broker image
+// (Dockerfile.broker). Loaded only when the flag is on, and ONLY from that fixed in-image path (R4 L4): never relative to this file
+// (a synced copy of this script lives in main's writable workspace) and never through a symlink. Tests inject the module instead
+// (options.hqModule) or pass `dir` explicitly; there is no environment override.
+export const HQ_MODULE_DIR = '/app/hq';
+export async function loadHqModule(env = process.env, { dir = HQ_MODULE_DIR } = {}) {
+  if (env.BROKER_HQ_ENABLED !== '1') return null;
+  const file = join(dir, 'hq-broker-router.mjs');
+  try {
+    for (const p of [dir, file]) if (lstatSync(p).isSymbolicLink()) return null;
+    if (!lstatSync(file).isFile()) return null;
+  } catch { return null; }
+  return import(new URL('file://' + file).href);
+}
+
 if (process.argv[1] && import.meta.url === new URL('file://' + resolve(process.argv[1])).href) {
-  const service = createBrokerService();
+  const service = createBrokerService({ hqModule: await loadHqModule() });
   try {
     const addr = await service.listen();
     console.log(JSON.stringify({ ok: true, svc: 'basht-broker', configured: service.configured, writes_enabled: service.writesEnabled(), public_port: addr.public.port, private_port: addr.private.port }));

@@ -18,15 +18,32 @@ RUN apt-get update \
     ca-certificates \
     gosu \
     tini \
+    imagemagick \
+    poppler-utils \
+    unzip \
   && rm -rf /var/lib/apt/lists/*
+# DEC-41 / K8: the three packages after tini are the visual gate's and attachment staging's decoders (broker/hq/lib/hq-visual-gate.mjs,
+# hq-attachments.mjs): ImageMagick decodes and re-encodes images, poppler checks and re-renders PDF files, unzip verifies archives.
+# --no-install-recommends keeps the recommended extra-coder package, Ghostscript and the SVG renderer OUT of the image. The gate runs
+# convert ONLY with MAGICK_CONFIGURE_PATH=/app/hq/magick-policy (a coder allowlist: PNG, JPEG, WebP, GIF, raw RGBA; no script, vector,
+# remote or delegate coders), and the code fails CLOSED when a tool is missing. NOTE: the mandatory core library still ships coder modules for
+# MSL, PDF, PS, XPS, VIPS and HTTP/HTTPS/FTP that no package choice can remove (and links TIFF / HEIF / JPEG 2000 / X11 decoder libraries): the
+# policy is the boundary, and the smoke test proves, inside the built image, that every one of them is refused and that the optional packages are absent.
 
 # Unprivileged runtime user (the entrypoint starts as root only to prepare the volume, then drops to it).
 RUN groupadd --system --gid 10001 broker \
   && useradd --system --uid 10001 --gid broker --no-create-home --shell /usr/sbin/nologin broker
+# Second review, finding 3: the hostile-file parsers (ImageMagick, poppler, unzip) run in a SEPARATE uid with no secret and no access to the
+# broker's state or process (hq-parse-worker.mjs, started by the entrypoint when BASHT HQ is enabled).
+RUN groupadd --system --gid 10002 broker-parse \
+  && useradd --system --uid 10002 --gid broker-parse --no-create-home --shell /usr/sbin/nologin broker-parse
 
 WORKDIR /app
 # Only the skill scripts (tests are excluded by .dockerignore).
 COPY skills/basht-daftra/scripts ./scripts
+# BASHT HQ extension (inert unless BROKER_HQ_ENABLED=1). Kept outside the skill bundle so skill-sync never ships it to an agent;
+# the broker loads it ONLY from this fixed path (/app/hq), never relative to the script and never through a symlink (R4 L4).
+COPY broker/hq/lib ./hq
 COPY --chmod=755 broker-entrypoint.sh /usr/local/bin/broker-entrypoint.sh
 
 # Public operator console port. The PRIVATE agent API (BROKER_PRIVATE_PORT, default 8081) is intentionally NOT
@@ -34,6 +51,8 @@ COPY --chmod=755 broker-entrypoint.sh /usr/local/bin/broker-entrypoint.sh
 ENV PORT=8080
 ENV BROKER_PRIVATE_PORT=8081
 ENV BROKER_STATE_DIR=/broker-data
+# BASHT HQ (inert unless BROKER_HQ_ENABLED=1): the isolated file parser is MANDATORY there; the entrypoint sets BROKER_HQ_PARSE_SOCKET.
+ENV BROKER_HQ_PARSE_REQUIRED=1
 EXPOSE 8080
 
 # Health probe via node (no curl in the image). Hits the public listener only.

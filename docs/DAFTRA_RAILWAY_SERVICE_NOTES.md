@@ -65,6 +65,43 @@ replaces the credential with an inert placeholder and ignores (and warns about) 
 `DAFTRA_APPROVAL_SECRET`, `DAFTRA_WRITES_ENABLED`, `OPERATOR_*`, `BROKER_AGENT_TOKEN*`, `BROKER_STATE_DIR`, any `RAILWAY_API_TOKEN`/`RAILWAY_TOKEN`
 (`capabilities` warns when any of these is present). Do not use Railway reference variables that expose broker secrets to the agent service.
 
+**BASHT HQ only (`BROKER_HQ_ENABLED=1`): the Gateway audit ledger for attestation correlation.** With the default
+`BROKER_HQ_AUDIT_CORRELATION=activity` (or `activity+inspect`) the broker must ask the OpenClaw Gateway whether an attested request matches
+a live `tool_action` (`audit.activity.list`; `audit.run.inspect` for `activity+inspect`). The broker holds no Gateway token or device
+identity; it reads the ledger through a narrow internal endpoint of the OpenClaw wrapper (`src/audit-ledger-endpoint.js`), which forwards
+exactly those two reads, with closed params, over the wrapper's existing loopback gateway link. Without this configuration HQ stays
+**NOT ready** (every attested request answers `HQ_NOT_READY`); correlation is never dropped silently. `BROKER_HQ_AUDIT_CORRELATION=off`
+is an owner decision (it removes the check that `main`'s exec cannot forge an attestation).
+
+| Service | Variable | Meaning |
+| --- | --- | --- |
+| both | `BASHT_AUDIT_LEDGER_SECRET` (+ `BASHT_AUDIT_LEDGER_SECRET_PREVIOUS` during rotation) | dedicated internal HMAC secret, ≥32 random chars, the SAME value on `basht-broker` and `OpenClaw`. Not a Gateway token or API key: it reaches only the two audit reads. The wrapper deletes it from `process.env` before the gateway starts, so the gateway, its tools and CLI children do **not inherit** it; it is **still readable** from `/proc/<wrapper-pid>/environ` by any process running as the same uid (the kernel keeps the initial environment). The claim "main's exec cannot read the ledger secret" therefore holds **only with `BASHT_MAIN_EXEC_SANDBOX=1`** (main's exec runs as a separate user, docs/HQ-MAIN-EXEC-SANDBOX.md); the wrapper logs a startup `WARNING` when the ledger is on without it. Rotation: (1) OpenClaw: new value in `…_SECRET`, old in `…_PREVIOUS`; (2) basht-broker: the same; (3) remove `…_PREVIOUS` on both |
+| basht-broker | `BROKER_HQ_LEDGER_URL` | bare origin of the wrapper's endpoint on the private network, e.g. `http://openclaw.railway.internal:8091` (only `*.railway.internal` or loopback is accepted) |
+| OpenClaw | `BASHT_AUDIT_LEDGER_PORT` (8091) | the endpoint's own listener (bound to `::`); must differ (numerically) from `PORT`, `INTERNAL_GATEWAY_PORT` (18789) and `BASHT_SBX_PORT` (2222), else the endpoint is OFF with a startup message. If it is configured but cannot bind, the wrapper **exits non-zero** (fail closed: no other process may hold the port). **Forbidden: a Railway TCP proxy on this port, and any public or custom domain (or target port) pointing at it** — it is reachable on the private network only |
+| OpenClaw | `BASHT_AUDIT_LEDGER_AGENTS` (default: `BASHT_HQ_AGENTS` + `main`) | the agent ids whose `audit.activity.list` may be read; any other `agentId` ⇒ 403 `LEDGER_AGENT_NOT_ALLOWED`. No id configured ⇒ every activity read is refused (fail closed) |
+| OpenClaw | `BASHT_MAIN_EXEC_SANDBOX=1` | prerequisite for the secret's confidentiality against main's exec (see the secret row) |
+| OpenClaw | `RAILWAY_PRIVATE_DOMAIN` (Railway-provided) / `BASHT_AUDIT_LEDGER_HOSTS` | Host names accepted (anything else, or any edge header, ⇒ uniform 404) |
+| OpenClaw | `BASHT_AUDIT_LEDGER_RATE_PER_MIN` (300) | per-caller limit after authentication (the correlator makes up to 6 reads per attested request) |
+| OpenClaw | `BASHT_APP_TOKEN` (already set for the app) | the gateway link only runs with the app bridge; without it the endpoint answers `503 LEDGER_LINK_DOWN` and the broker refuses attested requests (`AUDIT_UNAVAILABLE`) |
+
+Endpoint contract: `POST /internal/v1/audit-ledger`, JSON `{method, params}` ≤ 4 KiB, headers `x-basht-ledger-caller`, `-ts` (±60 s),
+`-nonce` (single use), `-signature` (HMAC-SHA256 over `basht-ledger-v1\nPOST\n<path>\n<caller>\n<ts>\n<nonce>\n<sha256(body)>`, `<ts>` being the
+raw header: canonical unix ms `^[1-9][0-9]{12,15}$`); every authenticated answer (refusals included) is signed back
+(`x-basht-ledger-response-signature`, bound to the nonce, status and body) and the broker accepts nothing else. Answers carry only what the
+correlator reads: activity `events[].{eventType, eventId, sequence, occurredAt, kind, action, status, agentId, runId, toolCallId, toolName,
+sessionKey}` (rows of other agents dropped), inspect `identity.{state, context.{runId, agentPrincipal.{kind, principalRef}}}`; at most 512 KiB,
+at most 64 open connections. Refusals: 401 `LEDGER_AUTH_*`, 403 `LEDGER_METHOD_NOT_ALLOWED` / `LEDGER_AGENT_NOT_ALLOWED`, 400 `LEDGER_BAD_PARAMS`, 413, 429 `LEDGER_RATE_LIMITED`,
+503 `LEDGER_NOT_CONFIGURED` / `LEDGER_LINK_DOWN` / `LEDGER_TIMEOUT`, 502 `LEDGER_GATEWAY_ERROR` / `LEDGER_RESPONSE_TOO_LARGE`; the broker turns every one of them into
+`AUDIT_UNAVAILABLE` (503, fail closed). `activity+inspect` additionally needs `logging.audit.executionIdentity: true` on the Gateway.
+
+**HQ execution path.** With `BROKER_HQ_ENABLED=1` a proposal is executed only through the operator console (the effect-class guard,
+holds and the control-plane effects ledger apply there). The direct paths — `daftra-cli.mjs execute` and the socket broker's `execute` —
+refuse with `HQ_GUARDED_EXECUTION` (nothing sent) when `BROKER_HQ_ENABLED=1` is in their environment or the ledger directory carries the
+`HQ_GUARDED_EXECUTION` marker the HQ service writes at start (removed when it starts with HQ off). `resolve` stays available. A sent
+proposal without a recorded outcome (`SUBMITTING` / `AMBIGUOUS`), or one whose file cannot be read, is never pruned (whatever
+`BROKER_RETAIN_DAYS`) and blocks new executions of its kind — of every kind when its type cannot be read — until the operator resolves
+or repairs it.
+
 ## 3. Routes
 
 | Port | Route | Auth | Purpose |

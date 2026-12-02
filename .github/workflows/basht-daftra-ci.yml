@@ -2,6 +2,11 @@ name: BASHT Daftra integration checks
 # No Daftra credentials, no Railway access and no deployment exist anywhere in this workflow: every test uses an
 # in-memory fake and temp directories; images are only BUILT locally on the runner (never pushed, no registry login).
 # Actions are pinned by major version; pinning to full commit SHAs is recommended for a hardened setup.
+#
+# Scope (cost control, no coverage lost): the Daftra skill tests, the backup tests (Node 24 and 26), the Dockerfile /
+# entrypoint / Railway-config invariants, shellcheck and the OpenClaw skill-eligibility check all run in `BASHT CI`
+# (scripts/ci-local.sh --with-openclaw, matrix Node 24 + 26), so they are NOT repeated here. This workflow keeps only
+# what BASHT CI cannot do: `docker build --check`, the broker image build + smoke run, and the Arabic/RTL font layer.
 on:
   push:
     branches: [main]
@@ -34,69 +39,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  daftra-tests:
-    name: daftra-tests (node ${{ matrix.node }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ['24', '26']          # OpenClaw 2026.11.10 supports >=24.16.0 <25 || >=26.1.0; production image is Node 26
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      # Independent readers used by the export tests to prove the XLSX/DOCX files really open (no repo code, test-time only).
-      - name: Install reader libraries for export validation
-        run: python3 -m pip install --disable-pip-version-check openpyxl python-docx
-      - name: Node version
-        run: node --version
-      - name: Install wrapper dependencies with locked production versions
-        run: npx -y pnpm@11.24.0 install --frozen-lockfile --prod
-      - name: Node tests (wrapper + Daftra skill, offline fakes only; backup tests run in the next step)
-        run: node --test $(ls src/*.test.mjs | grep -vE '^src/backup(-r2)?\.test\.mjs$') skills/basht-daftra/scripts/*.test.mjs
-      # The backup writer guard fails closed on any same-user process it cannot inspect, which a shared runner does not
-      # allow; the guard is unchanged, the tests run where /proc inspection is possible (CAP_SYS_PTRACE, repo read-only).
-      - name: Backup tests (encrypted archive, writer guard, R2 readback) in a container with process inspection
-        run: bash scripts/run-backup-tests.sh ${{ matrix.node }}
-      - name: Skill frontmatter is valid and self-contained
-        run: |
-          node -e "
-          const t=require('fs').readFileSync('skills/basht-daftra/SKILL.md','utf8');
-          const m=t.match(/^---\n([\s\S]*?)\n---/); if(!m) throw Error('no frontmatter');
-          if(!/^name: basht-daftra$/m.test(m[1])) throw Error('name');
-          if(!/^description: /m.test(m[1])) throw Error('description');
-          if(/\.\.\/\.\.\/src|\bsrc\/daftra/.test(t)) throw Error('SKILL.md references repo paths outside the skill bundle');
-          console.log('frontmatter ok');"
-          ! grep -rEn "from '\.\./|require\('\.\./" skills/basht-daftra/scripts/*.mjs
-
-  dockerfile-checks:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '26'
-      - name: Install shellcheck
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
-      - name: Static Dockerfile / entrypoint / Railway-config invariants
-        run: node --test scripts/check-dockerfiles.mjs
-      - name: Entrypoint simulations (skill-sync.sh, broker-entrypoint.sh) in temp roots
-        run: node --test scripts/test-entrypoint.mjs
-      - name: shellcheck (all shell scripts)
-        run: shellcheck -S warning entrypoint.sh broker-entrypoint.sh skill-sync.sh scripts/*.sh
-      - name: Dockerfile lint (docker build --check, no build, no network)
-        run: |
-          docker build --check -f Dockerfile .
-          docker build --check -f Dockerfile.broker .
-
   broker-image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Dockerfile lint (docker build --check, no build, no network)
+        run: |
+          docker build --check -f Dockerfile .
+          docker build --check -f Dockerfile.broker .
       - name: Build the broker image (build only; no push, no registry login)
         run: docker build -f Dockerfile.broker -t basht-broker-ci .
       - name: Smoke-run with FAKE env on loopback (healthz, public/private separation, non-root, writes disabled)
@@ -110,20 +60,3 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the Dockerfile's font/Chromium layer and run the RTL test in it
         run: RUN_RTL_TEST=1 bash scripts/check-font-layer.sh
-
-  openclaw-skill-eligibility:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '26'
-      - name: Install the PINNED OpenClaw (same version as the Dockerfile), scripts disabled
-        run: |
-          mkdir -p "$RUNNER_TEMP/oc" && cd "$RUNNER_TEMP/oc"
-          npm init -y >/dev/null
-          npm install --no-audit --no-fund --ignore-scripts openclaw@2026.11.10
-          node node_modules/openclaw/openclaw.mjs --version
-      - name: Skill is discovered as a workspace skill; eligible only when DAFTRA_* env is present
-        run: bash scripts/verify-skill-eligibility.sh "$RUNNER_TEMP/oc"
-

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- BASHT HQ broker (P4 V1/V3): ImageMagick runs ONLY with this policy (MAGICK_CONFIGURE_PATH). Decoders are pinned by explicit
+     format prefixes in hq-visual-gate.mjs; every script / vector / remote / indirect coder is refused, resources are capped. -->
+<policymap>
+  <policy domain="resource" name="memory" value="512MiB"/>
+  <policy domain="resource" name="map" value="1GiB"/>
+  <policy domain="resource" name="disk" value="1GiB"/>
+  <policy domain="resource" name="area" value="64MP"/>
+  <policy domain="resource" name="width" value="16KP"/>
+  <policy domain="resource" name="height" value="16KP"/>
+  <policy domain="resource" name="time" value="30"/>
+  <policy domain="resource" name="thread" value="2"/>
+  <policy domain="path" rights="none" pattern="@*"/>
+  <policy domain="delegate" rights="none" pattern="*"/>
+  <policy domain="coder" rights="none" pattern="*"/>
+  <policy domain="coder" rights="read|write" pattern="{PNG,JPEG,JPG,WEBP,GIF,RGBA,RGB,GRAY,NULL,INFO}"/>
+  <policy domain="filter" rights="none" pattern="*"/>
+</policymap>

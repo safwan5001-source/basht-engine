@@ -15,7 +15,7 @@ import { chmodSync, chownSync, lstatSync, unlinkSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { approvalSecret, readSecret } from './daftra-auth.mjs';
 import { createProposal } from './daftra-proposal.mjs';
-import { executeProposal, resolveProposal, WriteRefused } from './daftra-write.mjs';
+import { executeProposal, resolveProposal, WriteRefused, assertDirectExecuteAllowed } from './daftra-write.mjs';
 import { loadProposal } from './daftra-ledger.mjs';
 import { proposeDuplicate } from './daftra-duplicate.mjs';
 import { publicProposal } from './daftra-public.mjs';
@@ -88,7 +88,7 @@ export async function handle(msg, { env, fetcher }) {
     case 'propose': return publicProposal(await createProposal(msg.type, msg.input, { env, fetcher, actor: msg.actor ?? 'unknown' }));
     case 'propose_duplicate': return publicProposal(await proposeDuplicate({ source: msg.source, id: msg.docId, overrides: msg.overrides }, { env, fetcher, actor: msg.actor ?? 'unknown' }));
     case 'show': return publicProposal(await loadProposal(msg.id, env));
-    case 'execute': return executeProposal({ id: msg.id, phrase: msg.phrase, actor: msg.actor ?? 'unknown' }, { env, fetcher });
+    case 'execute': assertDirectExecuteAllowed(env); return executeProposal({ id: msg.id, phrase: msg.phrase, actor: msg.actor ?? 'unknown' }, { env, fetcher });
     case 'resolve': return resolveProposal({ id: msg.id, created: msg.created, recordId: msg.recordId, code: msg.code, actor: msg.actor ?? 'unknown' }, { env });
     default: throw new BadRequest('Unknown command');
   }

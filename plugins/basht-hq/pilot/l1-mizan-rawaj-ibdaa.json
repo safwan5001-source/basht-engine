@@ -1,0 +1,56 @@
+{
+  "mode": "enforce",
+  "gateway": "TD-A",
+  "controlPlaneUrl": "http://safwan-api.railway.internal:8080",
+  "brokerUrl": "http://basht-broker.railway.internal:8081",
+  "cpSecretEnv": "BASHT_HQ_CP_SECRET",
+  "secretEnv": "BASHT_HQ_GATEWAY_SECRET",
+  "brokerTokenEnv": "DAFTRA_BROKER_TOKEN",
+  "mainAgentId": "main",
+  "missingAgentId": "main-fast-path",
+  "observeAgents": ["main"],
+  "requireSessionBinding": true,
+  "auditToControlPlane": true,
+  "exportMainNative": false,
+  "nativeWebSearch": "deny",
+  "agentAllowlists": {
+    "mizan": [
+      "hq__task_read", "hq__task_update", "hq__task_report", "hq__escalate",
+      "hq__knowledge_search", "hq__compute",
+      "hq__artifact_put", "hq__note_put",
+      "broker__daftra_read", "broker__daftra_status", "broker__web_fetch_allowlisted"
+    ],
+    "rawaj": [
+      "hq__task_read", "hq__task_update", "hq__task_report", "hq__escalate",
+      "hq__knowledge_search", "hq__compute",
+      "hq__artifact_put", "hq__note_put",
+      "broker__web_fetch_allowlisted"
+    ],
+    "ibdaa": [
+      "hq__task_read", "hq__task_update", "hq__task_report", "hq__escalate",
+      "hq__knowledge_search", "hq__compute",
+      "hq__artifact_put", "hq__note_put"
+    ]
+  },
+  "egress": {
+    "agents": {
+      "mizan": { "mode": "allowlist", "list": "official" },
+      "rawaj": { "mode": "allowlist", "list": "research" },
+      "ibdaa": { "mode": "allowlist", "list": "research" }
+    }
+  },
+  "runGuard": {
+    "newAgentSessions": "hook-only",
+    "budget": { "mode": "enforce", "main": "observe", "estOutputTokens": 4096 }
+  },
+  "runCeiling": {
+    "mode": "enforce",
+    "main": "off",
+    "maxModelCalls": 20,
+    "maxInputTokens": 400000,
+    "maxOutputTokens": 30000
+  },
+  "quotaGuard": { "enabled": true, "newAgents": "enforce", "mainBackground": "observe", "signals": true },
+  "usageMeter": { "enabled": true, "includeMain": true },
+  "memoryGuard": { "enabled": true }
+}

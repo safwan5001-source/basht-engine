@@ -10,6 +10,9 @@ RUN apt-get update \
     curl \
     git \
     gosu \
+    openssh-server \
+    openssh-client \
+    acl \
     procps \
     python3 \
     tini \
@@ -78,9 +81,27 @@ RUN node patches/openclaw-memory-flush-owner.mjs /usr/local/lib/node_modules/ope
 COPY --chmod=755 entrypoint.sh ./entrypoint.sh
 COPY --chmod=755 skill-sync.sh ./skill-sync.sh
 COPY --chmod=755 scripts/install-marketing-skills.sh ./install-marketing-skills.sh
+# DEC-05 / R4 H2 (docs/HQ-MAIN-EXEC-SANDBOX.md): privilege-separated exec sandbox for `main`. INERT: nothing below runs unless the
+# operator sets BASHT_MAIN_EXEC_SANDBOX=1 (entrypoint.sh) AND adds the sandbox config; the plugin only loads when the config lists it.
+COPY --chmod=755 scripts/main-exec-sandbox.sh ./main-exec-sandbox.sh
+COPY --chmod=644 scripts/main-exec-sandbox-runtime-id.mjs scripts/main-exec-sandbox-normalize.mjs ./
+COPY plugins/basht-main-exec-env ./plugins/basht-main-exec-env
+# BASHT HQ governance plugin: shipped INERT. Nothing loads it unless BASHT_HQ_PLUGIN=on (src/hq-plugin.js) with BASHT_HQ_PLUGIN_CONFIG.
+COPY plugins/basht-hq ./plugins/basht-hq
+# First-team agent specs + workspace templates: shipped INERT; nothing is created unless BASHT_HQ_AGENTS says so (src/hq-agents.js).
+COPY hq-agents ./hq-agents
 
-RUN useradd -m -s /bin/bash openclaw \
+# Sandbox identity for main's exec: a distinct unprivileged uid, key-only (password '*', never usable interactively), sharing only the
+# group that owns main's workspace. sshd host keys are generated per boot under /run (never baked into the image).
+RUN groupadd --system basht-ws \
+  && useradd --system -U -M -d /home/basht-sbx -s /bin/sh -G basht-ws basht-sbx \
+  && usermod -p '*' basht-sbx \
+  && install -d -m 0700 -o basht-sbx /home/basht-sbx \
+  && rm -f /etc/ssh/ssh_host_* \
+  && useradd -m -s /bin/bash openclaw \
+  && usermod -aG basht-ws openclaw \
   && chown -R openclaw:openclaw /app \
+  && chown root:root /app/main-exec-sandbox.sh /app/main-exec-sandbox-runtime-id.mjs /app/main-exec-sandbox-normalize.mjs \
   && mkdir -p /data && chown openclaw:openclaw /data \
   && mkdir -p /home/linuxbrew/.linuxbrew && chown -R openclaw:openclaw /home/linuxbrew
 

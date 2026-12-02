@@ -25,9 +25,13 @@ import { applyAgentDefaults, seedPersonaFiles } from "./agent-persona.js";
 import { MIN_TOKEN_LENGTH as APP_MIN_TOKEN_LENGTH, createAppBridge, parseTranscribeOutput } from "./app-bridge.js";
 import { CONTROL_READ_RPC, CONTROL_WRITE_RPC, validateControlRpc } from "./app-control.js";
 import { createGatewayLink } from "./gateway-link.js";
+import { auditLedgerConfigFromEnv, createAuditLedgerEndpoint, startAuditLedgerServer } from "./audit-ledger-endpoint.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
 import { applyAgentAdminTools } from "./agent-admin-tools.js";
 import { applyProtectionPlugins } from "./protection-plugins.js";
+import { applyHqPlugin } from "./hq-plugin.js";
+import { applyHqAgents } from "./hq-agents.js";
+import { withWrapperLock } from "./wrapper-lock.js";
 import { exitCodeOf } from "./exit-code.js";
 import { validateSessionRpc } from "./session-rpc-guard.js";
 import { threadsEnabled } from "./thread-keys.js";
@@ -48,6 +52,8 @@ const APP_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const STATE_DIR =
   process.env.OPENCLAW_STATE_DIR?.trim() ||
   path.join(os.homedir(), ".openclaw");
+/** The persistent volume root (/data): the state dir minus its trailing /.openclaw. The wrapper-wide config lock and the HQ crash journal live in <DATA_DIR>/.basht-wrapper. */
+const DATA_DIR = STATE_DIR ? STATE_DIR.replace(/\/\.openclaw\/?$/, "") : "/data";
 const WORKSPACE_DIR =
   process.env.OPENCLAW_WORKSPACE_DIR?.trim() ||
   path.join(STATE_DIR, "workspace");
@@ -583,24 +589,37 @@ async function ensureGatewayRunning() {
   if (!gatewayStarting) {
     gatewayStarting = (async () => {
       await recoverStaleGatewayLockOnBoot();
-      await syncTrustedProxies();
-      await syncAllowedOrigins();
-      try {
-        const seeded = seedPersonaFiles(WORKSPACE_DIR);
-        if (seeded.created.length) log.info("persona", `seeded ${seeded.created.join(", ")}`);
-        if (seeded.errors.length) log.warn("persona", seeded.errors.join("; "));
-        await applyAgentDefaults(
-          (args) => runCmd(OPENCLAW_NODE, clawArgs(args)),
-          process.env,
-          log,
-        );
-      } catch (err) {
-        log.warn("persona", `skipped: ${err.message}`);
-      }
-      // W2-P: load/unload the protection plugins (only when BASHT_PROTECTION_PLUGINS says so; never throws)
-      await applyProtectionPlugins((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR });
-      // D-B4-12: deny the agent's plugin/gateway admin tools (only when BASHT_AGENT_ADMIN_TOOLS says so; never throws)
-      await applyAgentAdminTools((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { stateDir: STATE_DIR });
+      // Every step that writes the OpenClaw config runs under ONE wrapper-wide lock (src/wrapper-lock.js), so two overlapping starts cannot interleave
+      // half-applied states. Contention (a live holder after 20 s) skips the whole block: the holder applies it. A lock that cannot be created at all (error)
+      // keeps the previous behaviour for the legacy steps (they run unlocked) while the HQ agents step (src/hq-agents.js), which needs the lock to journal safely, writes nothing.
+      const configSteps = async (lock) => {
+        await syncTrustedProxies();
+        await syncAllowedOrigins();
+        try {
+          const seeded = seedPersonaFiles(WORKSPACE_DIR);
+          if (seeded.created.length) log.info("persona", `seeded ${seeded.created.join(", ")}`);
+          if (seeded.errors.length) log.warn("persona", seeded.errors.join("; "));
+          await applyAgentDefaults(
+            (args) => runCmd(OPENCLAW_NODE, clawArgs(args)),
+            process.env,
+            log,
+          );
+        } catch (err) {
+          log.warn("persona", `skipped: ${err.message}`);
+        }
+        // W2-P: load/unload the protection plugins (only when BASHT_PROTECTION_PLUGINS says so; never throws)
+        await applyProtectionPlugins((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR });
+        // BASHT HQ: load/unload the HQ governance plugin (only when BASHT_HQ_PLUGIN says so; never throws; src/hq-plugin.js)
+        await applyHqPlugin((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR });
+        // BASHT HQ: provision/remove the first-team agents (only when BASHT_HQ_AGENTS / BASHT_HQ_AGENTS_REMOVE say so, or a crash journal needs replaying; never touches main; never throws; src/hq-agents.js)
+        await applyHqAgents((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR, dataDir: DATA_DIR, lock });
+        // D-B4-12: deny the agent's plugin/gateway admin tools (only when BASHT_AGENT_ADMIN_TOOLS says so; never throws)
+        await applyAgentAdminTools((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { stateDir: STATE_DIR });
+      };
+      const locked = await withWrapperLock(DATA_DIR, configSteps, { waitMs: 20_000 });
+      if (locked.locked) log.warn("wrapper-lock", "another start holds the config lock: the config steps are skipped on this start (the holder applies them)");
+      else if (locked.phase === "run") throw locked.cause;
+      else if (locked.error) { log.warn("wrapper-lock", `the config lock is unusable (${locked.error}): the config steps run WITHOUT it; HQ agents are not touched`); await configSteps(null); }
       await startGateway();
       const ready = await waitForGatewayReady({ timeoutMs: 60_000 });
       if (!ready) {
@@ -762,7 +781,20 @@ async function appBridgeTranscribe(filePath) {
 // chat.send / chat.abort (src/gateway-write-link.js; its scopes are WRITE_LINK_CONFIG, D-B4-10 approved: option A).
 // Flag off: no write link is created and the admin link behaves exactly as before.
 const BASHT_THREADS_ON = threadsEnabled(process.env);
-const pendingLink = createGatewayLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log, threads: BASHT_THREADS_ON });
+// BASHT HQ audit-ledger proxy (src/audit-ledger-endpoint.js): off unless BASHT_AUDIT_LEDGER_SECRET is set. Then the link also carries
+// the two closed audit reads (audit.activity.list, audit.run.inspect) for the broker's attestation correlation; nothing else changes.
+const AUDIT_LEDGER = auditLedgerConfigFromEnv(process.env);
+for (const issue of AUDIT_LEDGER.issues) log.warn("audit-ledger", issue);
+// Removed from process.env so that it is NOT INHERITED by the gateway, its tools or CLI children (they are spawned with a copy of
+// process.env). This does NOT remove it from the kernel's copy of this process's initial environment: /proc/<wrapper-pid>/environ
+// still holds it and is readable by any process running as the SAME uid. The claim "main's exec cannot read the ledger secret" therefore
+// holds only with BASHT_MAIN_EXEC_SANDBOX=1 (main's exec runs as a separate, unprivileged user: docs/HQ-MAIN-EXEC-SANDBOX.md); hence
+// the warning below when the ledger is on without it (review r6).
+delete process.env.BASHT_AUDIT_LEDGER_SECRET;
+delete process.env.BASHT_AUDIT_LEDGER_SECRET_PREVIOUS;
+if (AUDIT_LEDGER.enabled && process.env.BASHT_MAIN_EXEC_SANDBOX !== "1")
+  log.warn("audit-ledger", "WARNING: BASHT_AUDIT_LEDGER_SECRET is set but BASHT_MAIN_EXEC_SANDBOX is not 1: the secret stays readable from /proc/<wrapper-pid>/environ by any same-uid process, including main's exec; enable the exec sandbox (docs/HQ-MAIN-EXEC-SANDBOX.md)");
+const pendingLink = createGatewayLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log, threads: BASHT_THREADS_ON, auditLedger: AUDIT_LEDGER.enabled });
 // Owner review #3 (item 1): the readiness gate. With the flag on, the thread routes and capability ids exist only while the last pass
 // verified every protection (src/threads-protection.js says exactly what a pass reads). Its only gateway RPCs are config.get and
 // plugins.inspect (read-only), plus the CLI reads `openclaw plugins inspect <id> --runtime --json` (which carries the running gateway's
@@ -810,6 +842,27 @@ delete process.env.BASHT_APP_TOKEN; // like SETUP_PASSWORD: never inherited by t
 delete process.env.BASHT_BRIDGE_SIGNING_SECRET; // same for the signing secrets
 delete process.env.BASHT_BRIDGE_SIGNING_SECRET_PREVIOUS;
 if (appBridge) app.use("/app/v1", appBridge);
+// The audit-ledger proxy forwards over the EXISTING link only. That link runs only with the app bridge (BASHT_APP_TOKEN): it is never
+// started just for the ledger, because a running link is also an approval client (see src/gateway-link.js). Without it every ledger
+// request answers 503 LEDGER_LINK_DOWN and the broker stays fail-closed (AUDIT_UNAVAILABLE).
+let auditLedgerServer = null;
+if (AUDIT_LEDGER.enabled) {
+  if (!appBridge) log.warn("audit-ledger", "BASHT_AUDIT_LEDGER_SECRET is set but the gateway link is off (BASHT_APP_TOKEN unset or too short): every ledger request is refused (503 LEDGER_LINK_DOWN)");
+  const endpoint = createAuditLedgerEndpoint({
+    secrets: AUDIT_LEDGER.secrets, allowedHosts: AUDIT_LEDGER.hosts, agents: AUDIT_LEDGER.agents, log, getLink: () => gatewayLink,
+    ratePerMin: Number(process.env.BASHT_AUDIT_LEDGER_RATE_PER_MIN) > 0 ? Number(process.env.BASHT_AUDIT_LEDGER_RATE_PER_MIN) : 300,
+  });
+  startAuditLedgerServer({ endpoint, port: AUDIT_LEDGER.port, host: process.env.BASHT_AUDIT_LEDGER_BIND || "::" })
+    .then((srv) => { auditLedgerServer = srv; log.info("audit-ledger", `internal audit-ledger endpoint listening on port ${AUDIT_LEDGER.port} (private network only)`); })
+    // review r6: fail closed. A ledger that is configured but not listening would leave the port free for any same-uid process to
+    // bind and answer the broker (it still needs the secret to sign, but the secret is readable without the exec sandbox): exit
+    // non-zero, stopping the gateway first, so the platform restarts the service and the operator sees the error.
+    .catch(async (err) => {
+      log.error("audit-ledger", `audit-ledger endpoint could not listen on port ${AUDIT_LEDGER.port}: ${err?.code || err?.message}; exiting (fail closed)`);
+      try { await stopGatewayProcess({ graceMs: 5_000 }); } catch { /* exiting anyway */ }
+      process.exit(1);
+    });
+}
 else app.use("/app/v1", (_req, res) => res.status(404).json({ ok: false, error: "not_enabled" }));
 
 /** The bridge speaks to the gateway's chat endpoint, which OpenClaw keeps off by default. Enable it only with the bridge. */
@@ -2211,6 +2264,7 @@ async function gracefulShutdown(signal) {
   gatewayWriteLink?.stop();
 
   server.close();
+  auditLedgerServer?.close();
 
   try {
     await stopGatewayProcess({ graceMs: 25_000 });

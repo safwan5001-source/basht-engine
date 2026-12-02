@@ -1,0 +1,24 @@
+{
+  "name": "@basht/openclaw-basht-main-exec-env",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "resolve_exec_env allowlist for the sandboxed exec of main (DEC-05). Linked only when BASHT_MAIN_EXEC_SANDBOX=1.",
+  "peerDependencies": {
+    "openclaw": "2026.11.10"
+  },
+  "openclaw": {
+    "extensions": ["./index.js"],
+    "compat": {
+      "pluginApi": ">=2026.11.10",
+      "minGatewayVersion": "2026.11.10"
+    },
+    "build": {
+      "openclawVersion": "2026.11.10",
+      "pluginSdkVersion": "2026.11.10"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
