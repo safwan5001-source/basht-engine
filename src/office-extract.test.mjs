@@ -209,3 +209,17 @@ test("real extractor: corpus cases through extractFile", { skip: real ? false : 
     x.extractFile({ path: byName["arabic_report.docx"].path, kind: "docx", outDir: path.join(tmp, "out", "c2") })]);
   assert.deepEqual([a.ok, b.error], [true, "busy"]);
 });
+
+// Codex P2 (PR #3): the isolation level the owner required reaches the Python parent (whose environment is otherwise empty)
+test("requireSandbox is forwarded to the extractor's environment (validated); absent or unknown: not set", async () => {
+  const script = fakeScript("envreq", `
+    const fs = require("node:fs"); const out = arg("--out"); fs.mkdirSync(out, { recursive: true });
+    fs.writeFileSync(out + "/derivative.md", "x");
+    fs.writeFileSync(out + "/env.txt", String(process.env.OFFICE_REQUIRE_SANDBOX ?? "unset"));
+    console.log(JSON.stringify({ ok: true, derivativePath: out + "/derivative.md", meta: {} }));`);
+  for (const [opt, want] of [["seccomp", "seccomp"], ["audit-hook-only", "audit-hook-only"], ["kernel", "kernel"], ["bogus", "unset"], [undefined, "unset"]]) {
+    const outDir = path.join(tmp, "envout-" + String(opt));
+    await createOfficeExtractor({ python: fakePython, script, stateDir: tmp, ...(opt ? { requireSandbox: opt } : {}) }).extractFile({ path: input, kind: "docx", outDir });
+    assert.equal(fs.readFileSync(path.join(outDir, "env.txt"), "utf8"), want, String(opt));
+  }
+});

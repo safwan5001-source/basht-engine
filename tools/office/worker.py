@@ -767,7 +767,12 @@ def _style(p):
 
 def _table(tbl):
     rows = []
+    capped = False
     for tr in tbl.iterfind(W + "tr"):
+        if len(rows) >= 5000:       # a 5,001st row exists: it is NOT read, and that is said (never a silent cut, Codex P2)
+            capped = True
+            WARN.add("rows_truncated")
+            break
         cells = []
         for tc in tr.iterfind(W + "tc"):
             cells.append(" ".join(t for t in (_ptext(p) for p in tc.iter(W + "p")) if t).replace("|", "\\|"))
@@ -775,13 +780,13 @@ def _table(tbl):
             span = gs.get(W + "val", "1") if gs is not None else "1"
             cells += ["⟨merged⟩"] * (min(int(span), 64) - 1 if span.isdigit() else 0)
         rows.append(cells)
-        if len(rows) >= 5000:
-            break
     if not rows:
         return ""
     n = max(1, max(len(r) for r in rows))
     lines = ["| " + " | ".join(r + [""] * (n - len(r))) + " |" for r in rows]
     lines.insert(1, "|" + "---|" * n)
+    if capped:
+        lines.append("⟨… this table has more than 5000 rows: the rows after the 5000th were NOT read⟩")
     return "\n".join(lines)
 
 

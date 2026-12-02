@@ -258,6 +258,17 @@ class ReviewRegressions(unittest.TestCase):
         self.assertTrue(warned, "text_truncated is reported")
         self.assertIn("this unit was cut here", bodies, "the cut is said in the text, never silent")
 
+    def test_docx_table_row_cap_is_reported(self):
+        """Codex P2 (PR #3): a table with more than 5000 rows used to lose the rest silently, with no warning."""
+        rows = "".join('<w:tr><w:tc><w:p><w:r><w:t>r%d</w:t></w:r></w:p></w:tc></w:tr>' % i for i in range(5001))
+        r = self.run_x(self.write("rows.docx", docx_bytes(doc("<w:tbl>%s</w:tbl>" % rows))), "docx")
+        _, body = self.body(r)
+        self.assertIn("r4999", body)
+        self.assertNotIn("r5000", body, "the 5001st row is not shown ...")
+        self.assertIn("NOT read", body, "... and that is said in the text")
+        self.assertIn("rows_truncated", r["meta"]["warnings"])
+        self.assertTrue(r["meta"]["truncated"])
+
     def test_emoji_docx_blocks_fit(self):
         body = "".join(para(("\U0001F600" * 300) + " %d" % i) for i in range(200))
         r = self.run_x(self.write("emoji.docx", docx_bytes(doc(body))), "docx")

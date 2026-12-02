@@ -235,7 +235,10 @@ export function createFilesService({ stateDir, extractor, pdfLib, now = Date.now
         if (r.extract.textLayer === "none" && ex && caps().ocr) {
           const o = await this.runExtractor(partPath, "pdf");
           if (!o.error) {
-            return { kind, extract: cleanExtract({ ...o.meta, ...r.extract, nextCursor: o.meta?.nextCursor, warnings: [...r.extract.warnings, ...(o.meta?.warnings ?? [])] }, "pdf"),
+            return { kind, extract: cleanExtract({ ...o.meta, ...r.extract,
+              // what the OCR derivative really covers (not the pre-check's counters): pages / characters read, and where it continues
+              ...(o.meta?.pagesRead !== undefined ? { pagesRead: o.meta.pagesRead } : {}), ...(o.meta?.charsRead !== undefined ? { charsRead: o.meta.charsRead } : {}),
+              nextCursor: o.meta?.nextCursor, warnings: [...r.extract.warnings, ...(o.meta?.warnings ?? [])] }, "pdf"),
               derivativePath: o.derivativePath, csvPaths: o.csvPaths, cleanup: o.cleanup };
           }
           o.cleanup?.();

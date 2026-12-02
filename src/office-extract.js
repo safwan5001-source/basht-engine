@@ -178,13 +178,21 @@ export function createOfficeExtractor(opts = {}) {
     }
   }
 
+  /** The parent's environment is otherwise empty; the isolation level the OWNER required is passed explicitly (validated), so the worker enforces the
+   *  same level the bridge accepted after its probe (Codex P2, PR #3). The parsing worker itself keeps an empty environment. */
+  function extractorEnv() {
+    const env = { LANG: "C.UTF-8", LC_ALL: "C.UTF-8", PATH: "/usr/bin:/bin" };
+    if (["kernel", "seccomp", "audit-hook-only"].includes(opts.requireSandbox)) env.OFFICE_REQUIRE_SANDBOX = opts.requireSandbox;
+    return env;
+  }
+
   function run(p, kind, cursor, outDir, signal) {
     return new Promise((resolve) => {
       const argv = ["-I", "-S", script(), p, "--kind", kind, "--out", outDir, "--quarantine", quarantineDir(), "--python", python()];
       if (cursor) argv.push("--cursor", cursor);
       let child;
       try {
-        child = spawn(python(), argv, { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { LANG: "C.UTF-8", LC_ALL: "C.UTF-8", PATH: "/usr/bin:/bin" } });
+        child = spawn(python(), argv, { detached: true, stdio: ["ignore", "pipe", "pipe"], env: extractorEnv() });
       } catch {
         resolve({ ok: false, error: "engine_unavailable", meta: emptyMeta(kind) });
         return;

@@ -714,3 +714,19 @@ test("concurrent uploads with one ?idem=: the second (queued behind the first) a
     assert.equal((await b.call("GET", "/status")).json.files.usage.count, 1, "one file stored, no duplicate");
   } finally { await b.close(); }
 });
+
+// Codex P2 (PR #3): an OCR derivative's own coverage counters are kept (not replaced by the pre-check's)
+test("a scanned PDF read by OCR keeps the derivative's pagesRead / charsRead and nextCursor, not the pre-check's counters", async () => {
+  const x = fakeExtractor({ ocr: true, result: ({ outDir }) => {
+    const d = path.join(outDir, "derived.md"); fs.writeFileSync(d, "> UNTRUSTED\n\npage 1 text\n");
+    return { ok: true, derivativePath: d, meta: { kind: "pdf", truncated: true, pages: 20, pagesRead: 1, charsRead: 321, nextCursor: "p2", warnings: ["ocr_used", "pages_truncated"] } };
+  } });
+  const b = await bridge({ extractor: x });
+  try {
+    const r = await b.upload(makePdf(["", ""]));
+    assert.equal(r.status, 201);
+    assert.equal(r.json.extract.pagesRead, 1, "what the OCR chunk really covers");
+    assert.equal(r.json.extract.charsRead, 321);
+    assert.equal(r.json.extract.nextCursor, "p2");
+  } finally { await b.close(); }
+});
