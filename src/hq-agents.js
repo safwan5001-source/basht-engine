@@ -10,35 +10,45 @@
 //   BASHT_HQ_AGENTS_DISCARD_JOURNAL   owner escape hatch: the 16-hex digest a refusal logged; moves that one journal aside (renamed, never deleted).
 //
 // What is true, and tested (src/hq-agents.test.mjs, src/wrapper-lock.test.mjs):
-//  1. Inert: without the switches and without a journal nothing is read, written or locked. `main` is never created, changed or removed: every config path this
-//     module writes (planner output AND every journal entry on replay) must pass one allow-list (agents.entries.<shipped spec id, never main>[.<known key>...] and the
-//     exact hooks paths), with a strict value/prior shape, no redaction marker and nothing that looks like a secret.
-//  2. Fail closed before any write: bad switches, unknown spec, other gateway, an unreadable or masked value, hooks that are not ours, a spec or a prior of an unexpected
-//     shape all stop the run with nothing written. Only the literal `${BASHT_HQ_HOOKS_TOKEN}` is ever written for the token; no value read back is persisted unless
-//     it passed the secret check, and nothing secret is logged. A `run` that goes through a shell would expand the reference (server.js uses spawn without a shell: tested).
-//  3. Leaf by leaf: an existing entry gets only missing seed keys, plus per-field tool-policy corrections; a whole object read back from `config get` is never written
-//     (rollback and REMOVE restore leaf by leaf, and refuse an entry that contains anything secret-like or resolved).
-//  4. Crash recovery: before the first write a journal (allow-listed paths, strict priors, 24 h expiry, HMAC keyed from the hooks token when it is set) is saved atomically in
-//     <dataDir>/.basht-wrapper/ (0700, not in any agent's workspace tree). It is replayed on EVERY start under the wrapper lock, before the switches are looked at: restore only
-//     where the value is still ours (compared with the planned value or the re-read taken right after each set), then `config validate`. The journal is deleted only when
-//     nothing was skipped or failed and validate exited 0; otherwise nothing further is written, the paths are logged and returned. An expired journal is moved aside, never
-//     replayed. An invalid journal stops the module: it deletes nothing and writes nothing.
-//  5. One lock (src/wrapper-lock.js) around every config-writing step of a start (server.js passes its handle in; stand-alone calls take their own). Two overlapping starts
-//     never both hold it; a lock left by a killed run (also after PID reuse) is taken over.
-//  6. REMOVE never leaves hooks enabled with an empty allowedAgentIds: if the list would become empty hooks.enabled is set to false instead (re-enable by hand), and only ids named
-//     in the REMOVE list leave the list: an id the owner added stays.
-//  7. Tool policy: a field is kept when it is tighter than or equal to the spec (profile order, alsoAllow subset, deny superset, allow subset, objects: scalars equal, lists
-//     subset, subagents.allowAgents subset); a strictly looser or unprovable field is corrected, with a warning. Unknown extra keys of the owner are left alone.
-//  8. Workspaces are seeded only when the workspace directory does not exist, after validate, into a private tmp dir that is renamed into place through a verified directory
-//     handle (/proc/self/fd): a directory swapped for a symlink mid-seed is never followed, a file the owner deleted never comes back, and a workspace configured elsewhere is
-//     not seeded (warning). No data dir or tmp path that is a symlink is followed; tmp files are opened exclusively with random names.
-//  9. Never throws: the whole body is wrapped; any error is returned as {error} and the gateway starts.
-// NOT guaranteed (residual): the wrapper and every agent run as one OS user, so an agent that can run code as that user (main with exec) can still read the journal key from the
-// environment or replace the whole container; the allow-list bounds what a forged journal can do, the HMAC stops forgery by agents limited to their workspace. The window between
-// the lock check and the next write; a CLI that normalises values makes a rollback report "skipped" (journal kept) instead of guessing; the real OpenClaw CLI was not run here.
+//  1. Inert: without the switches and without a journal nothing is read, written or locked. `main` is never created, changed or removed: every config path this module writes
+//     (planner output AND every journal entry on replay) must pass one allow-list (agents.entries.<shipped spec id, never main>[.<known key>] and the exact hooks paths) with a strict
+//     value shape. For a journal what matters is the PRIOR (that is what a restore writes): see 4.
+//  2. Fail closed before any write: bad switches, unknown spec, other gateway, an unreadable or masked value, hooks that are not ours (also: another defaultSessionKey, mappings, presets,
+//     a prefix outside hook:hq:), an entry whose workspace is not its own directory, an unknown `tools.*` key, a spec or a prior of an unexpected shape, or a config that does not
+//     validate BEFORE the first write all stop the run with nothing written. Only the literal `${BASHT_HQ_HOOKS_TOKEN}` is ever written for the token; a value read back is persisted
+//     only after the secret check; error text is redacted (this process's secret-named env values, secret shapes). A `run` that goes through a shell would expand the reference
+//     (server.js uses spawn without a shell; the token value never appears in any argv: tested).
+//  3. An existing entry gets only missing seed keys, plus per-field tool-policy corrections. Policy: a field is kept when it is tighter than or equal to the spec (profile: the spec's own
+//     value or "minimal"; alsoAllow subset; deny superset; objects: NO key the spec lacks, scalars equal, lists subset; an owner `allow` only inside the spec's alsoAllow and not denied;
+//     subagents.allowAgents subset); a looser or unprovable field, or a known tools key the spec lacks, is corrected (unset) with a warning; an UNKNOWN tools key stops the run.
+//  4. Crash recovery. Before the first write (and after the baseline `config validate` passed) a journal (allow-listed paths, strict shapes, 24 h expiry, committed flag, HMAC keyed from
+//     the hooks token when it is set) is saved atomically in <dataDir>/.basht-wrapper/ (0700, not in any agent's workspace tree) and re-saved after each set with the value re-read right
+//     after it. It is replayed on EVERY start under the wrapper lock, before the switches are acted on. EVERY RESTORE STEP IS ONE CLI CALL (an unset, or a set of one validated value), so a
+//     kill can only leave each path at the written or at the prior value, and a replay continues from whatever is left: there is no partial state to recover from. (A leaf-by-leaf restore
+//     of a removed entry was considered and rejected: a kill between its calls leaves an HQ agent without tool policy. An entry is restored whole only if it carries nothing a shipped agent
+//     does not, has its own workspace, and a tool policy and subagents at least as tight as the spec: `removableReason`.) A restore never loosens: tool/subagent fields written by a run
+//     stay when their prior is unset or not provably as tight as the spec. Restore only acts where the value is still ours (planned or re-read); `config validate` follows; the journal is
+//     deleted only when nothing was skipped or failed and validate exited 0 (or nothing of ours was left to restore). After validate passes the journal is marked committed BEFORE it is
+//     unlinked, and a committed journal is deleted without restoring anything. An expired journal is moved aside, never replayed. An invalid journal stops the module: nothing written,
+//     nothing deleted. Owner escape hatch: BASHT_HQ_AGENTS_DISCARD_JOURNAL=<digest in the log> (or `unreadable` when it cannot even be read) moves it aside, once.
+//     Token rotation: a journal signed with another token (or unsigned while a token now exists) is refused as such; discard it the same way.
+//  5. One lock (src/wrapper-lock.js) around every config-writing step of a start (server.js passes its handle in; stand-alone calls take their own). Two overlapping starts never both hold
+//     it; a lock left by a killed run (also after PID reuse) is taken over; a running holder is never stale by age; held() is checked before every journal save and every write.
+//  6. REMOVE never leaves hooks enabled with an empty allowedAgentIds: if the list would become empty hooks.enabled is set to false instead (re-enable by hand), and only ids named in the
+//     REMOVE list leave the list: an id the owner added stays.
+//  7. Workspaces are seeded only when the workspace directory does not exist (after validate and commit): an exclusive mkdir inside the <id> directory held open without following links,
+//     filled through a handle with COPYFILE_EXCL. A swapped directory is never followed, an existing directory (even empty) is never replaced, a file the owner deleted never comes back.
+//     A kill in the middle leaves a partly filled workspace that is not seeded again (delete the directory to seed again).
+//  8. Never throws: the whole body is wrapped; any error is returned as {error} and the gateway starts.
+// NOT guaranteed (residual): the wrapper and every agent run as one OS user, so an agent that can run code as that user (main with exec) can read the journal, the env, or replace anything;
+// the allow-list bounds what a forged journal can do and the HMAC stops forgery by agents limited to their workspace, but without a hooks token an allow-list-valid forged journal can still
+// remove a provisioned agent entry. The journal's MAC lets an offline attacker test token guesses: the token must be long and random. Other steps that run under the same lock before this one
+// may change the same paths (a replay then reports them as skipped). The window between the lock check and the next write. A CLI that normalises values after our re-read makes a rollback
+// report "skipped" (journal kept). A resolved secret under an innocuous key is detected only by shape, key name and equality with this process's secret-named env values. A kill between the
+// final validate and the commit marker undoes a finished run. The real OpenClaw CLI was not run here.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, constants } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
+import { copyFile, lstat, mkdir, open, readdir, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { readConfig, sameJson } from "./protection-plugins.js";
 import { WRAPPER_DIR, withWrapperLock } from "./wrapper-lock.js";
@@ -50,7 +60,7 @@ export const PROTECTED = Object.freeze(["main"]); export const MASK = "__OPENCLA
 export const JOURNAL_FILE = "hq-agents.journal.json", JOURNAL_TTL_MS = 24 * 3600_000; const JOURNAL_MAX_BYTES = 1 << 20, FUTURE_SKEW_MS = 60_000;
 const SEED_ONCE = ["name", "identity", "workspace", "model", "skills", "memory", "params"]; const ENFORCED = ["tools", "subagents"]; const ENTRY_KEYS = [...SEED_ONCE, ...ENFORCED];
 const TOOL_KEYS = ["profile", "allow", "alsoAllow", "deny", "fs", "elevated", "agentToAgent"]; const PROFILES = ["minimal", "messaging", "coding", "full"];   // tightest first
-const SEG_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/, SAFE_ITEM = /^[A-Za-z0-9_.:*/-]{1,128}$/, HID_ITEM = /^[A-Za-z0-9_-]{1,64}$/, PFX_ITEM = /^hook:[A-Za-z0-9:_-]{0,58}$/, REF_RE = /^\$\{[A-Z][A-Z0-9_]{1,63}\}$/;
+const SEG_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/, SAFE_ITEM = /^[A-Za-z0-9_.:*/-]{1,128}$/, HID_ITEM = /^[A-Za-z0-9_-]{1,64}$/, PFX_ITEM = /^hook:hq:[A-Za-z0-9:_-]{0,50}$/, REF_RE = /^\$\{[A-Z][A-Z0-9_]{1,63}\}$/;
 const SECRET_SHAPES = /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|\bgh[pousr]_[A-Za-z0-9]{16,}|\bgithub_pat_|\bxox[abeposr]-|\bAKIA[0-9A-Z]{12,}|\beyJ[A-Za-z0-9_-]{8,}\.|\bBearer\s+\S{8,}/;
 const SECRETISH_KEY = /token|secret|passw|credential|api[_-]?key|authori[sz]ation|bearer|private[_-]?key|cookie/i, ENVISH_KEY = /^(env|environment|headers)$/i;
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -102,14 +112,22 @@ export function toolValueOk(k, v) {
 }
 const toolsOk = (t) => isObj(t) && Object.keys(t).every((k) => TOOL_KEYS.includes(k) && toolValueOk(k, t[k]));
 const subagentsOk = (s) => isObj(s) && Object.keys(s).length === 1 && strList(s.allowAgents, { max: 100 });
-/** Every leaf of an object, as [path, value]; throws on a key that is not a plain path segment, on depth > 8 or more than 500 leaves. Never invents dots. */
-export function flatten(base, v, out = [], depth = 0) {
-  if (depth > 8) throw new Error("nested too deep");
-  if (isObj(v) && Object.keys(v).length) { for (const [k, x] of Object.entries(v)) { if (!SEG_RE.test(k)) throw new Error(`key ${shown(k)} is not a plain path segment`); flatten(`${base}.${k}`, x, out, depth + 1); } }
-  else { out.push([base, v]); if (out.length > 500) throw new Error("more than 500 leaves"); }
-  return out;
+const modelAnyOk = (m) => (typeof m === "string" ? MODEL_RE.test(m) : isObj(m) && Object.keys(m).every((k) => k === "primary" || k === "fallbacks") && typeof m.primary === "string" && MODEL_RE.test(m.primary) && (m.fallbacks === undefined || (Array.isArray(m.fallbacks) && m.fallbacks.length <= 8 && m.fallbacks.every((f) => typeof f === "string" && MODEL_RE.test(f)))));
+/** Why a whole entry read back from the CLI may NOT be journaled and written back later (null = it may). The restore is ONE `config set` of this value, so it must be safe to write verbatim:
+ * only keys a shipped agent carries, its workspace (if any) is its own directory, and its tool policy and subagents are at least as tight as the shipped spec (a restore never
+ * brings back a looser HQ agent), nothing secret-looking or resolved. */
+function removableReason(e, id, ctx) {
+  if (!isObj(e)) return "the entry is not an object";
+  const bad = Object.keys(e).find((k) => !ENTRY_KEYS.includes(k)); if (bad) return `it has the key ${shown(bad)}, which a shipped agent does not carry: remove it by hand`;
+  if (e.workspace !== undefined && e.workspace !== dirOf(ctx.dataDir, id)) return "its workspace is not this agent's own directory";
+  if (e.model !== undefined && !modelAnyOk(e.model)) return "its model has an unexpected shape";
+  if (e.name !== undefined && !(typeof e.name === "string" && e.name.length <= 200)) return "its name has an unexpected shape";
+  const sp = ctx.specs?.[id]; if (!isObj(sp)) return "the shipped spec of this agent is not available to check it against";
+  if (sp.tools !== undefined && !(toolsOk(e.tools) && tighterOrEqual(e.tools, sp.tools))) return "its tool policy is missing or looser than the shipped one (run BASHT_HQ_AGENTS for it first, or fix by hand)";
+  if (sp.subagents !== undefined && !(subagentsOk(e.subagents) && subset(e.subagents.allowAgents, sp.subagents.allowAgents))) return "its subagents setting is missing or looser than the shipped one";
+  if (!plain(e, ctx.secrets)) return "it contains something that looks like a secret or a resolved/masked value, or is too large";
+  return null;
 }
-const removableReason = (e, secrets) => { if (!isObj(e)) return "the entry is not an object"; try { flatten("x", e); } catch (x) { return x.message; } if (!plain(e, secrets)) return "it contains something that looks like a secret or a resolved/masked value, or is too large"; return null; };
 
 const idPat = "([a-z][a-z0-9_-]{1,31})";
 const P_ENTRY = new RegExp(`^agents\\.entries\\.${idPat}$`), P_LEAF = new RegExp(`^agents\\.entries\\.${idPat}\\.(${ENTRY_KEYS.join("|")})$`);
@@ -139,16 +157,16 @@ export function validateWrite(w, ctx) {
   if (w.after !== undefined && w.after !== null) { const a = w.after; if (!isObj(a) || !["unset", "value", "unknown"].includes(a.state) || (a.state === "value" ? !plain(a.value, ctx.secrets) : Object.keys(a).length !== 1)) return "re-read record malformed"; }
   switch (k.kind) {
     case "entry":
-      if (unset) { if (w.value !== null) return "a removal carries a value"; if (pU) return "a removal needs the prior entry"; const r = removableReason(pv, ctx.secrets); return r ? `entry cannot be backed up safely: ${r}` : null; }
+      if (unset) { if (w.value !== null) return "a removal carries a value"; if (pU) return "a removal needs the prior entry"; const r = removableReason(pv, k.id, ctx); return r ? `entry cannot be backed up safely: ${r}` : null; }
       if (!pU) return "a create needs prior unset"; { const v = w.value; if (!isObj(v) || !Object.keys(v).every((x) => ENTRY_KEYS.includes(x))) return "entry has keys outside the allow-list"; if (v.workspace !== dirOf(ctx.dataDir, k.id)) return "workspace is not this agent's directory"; if (!modelOk(v.model)) return "model malformed"; if (v.tools !== undefined && !toolsOk(v.tools)) return "tools malformed"; if (v.subagents !== undefined && !subagentsOk(v.subagents)) return "subagents malformed"; return plain(v, ctx.secrets) ? null : "entry value looks secret or is too large"; }
     case "leaf": {
       if (unset || !pU) return "a seed leaf is created from unset"; const v = w.value;
       if (k.key === "workspace") return v === dirOf(ctx.dataDir, k.id) ? null : "workspace is not this agent's directory"; if (k.key === "model") return modelOk(v) ? null : "model malformed";
       if (k.key === "tools") return toolsOk(v) ? null : "tools malformed"; if (k.key === "subagents") return subagentsOk(v) ? null : "subagents malformed"; if (k.key === "name" && !(typeof v === "string" && v.length <= 200)) return "name malformed"; return plain(v, ctx.secrets) ? null : "value looks secret or is too large"; }
     case "tool":
-      if (unset) return k.key === "allow" && w.value === null && !pU && toolValueOk("allow", pv) ? null : "only tools.allow can be unset, with its prior list";
+      if (unset) return w.value === null && !pU && toolValueOk(k.key, pv) ? null : "a tools field can only be unset with its prior value";
       return toolValueOk(k.key, w.value) && (pU || toolValueOk(k.key, pv)) ? null : "tool policy value malformed";
-    case "suba": return !unset && strList(w.value, { max: 100 }) && (pU || strList(pv, { max: 100 })) ? null : "subagents.allowAgents malformed";
+    case "suba": return !unset && strList(w.value, { max: 100, item: HID_ITEM }) && idsListOk(w.value) && (pU || (strList(pv, { max: 100, item: HID_ITEM }) && idsListOk(pv))) ? null : "subagents.allowAgents malformed";
     case "hooks": return !unset && pU && hooksWholeOk(w.value, ctx.known) ? null : "hooks value is not the one this module creates";
     case "hids": return !unset && !pU && idsListOk(w.value) && idsListOk(pv) ? null : "hooks.allowedAgentIds malformed (main, '*' and odd ids are refused)";
     case "hpfx": return !unset && !pU && strList(w.value, { max: 50, item: PFX_ITEM }) && strList(pv, { max: 50, item: PFX_ITEM }) ? null : "hooks.allowedSessionKeyPrefixes malformed";
@@ -159,20 +177,27 @@ export function validateWrite(w, ctx) {
 
 // ---- tool policy: per field, "tighter than or equal to the spec" ----
 const subset = (a, b) => Array.isArray(a) && Array.isArray(b) && a.every((x) => b.includes(x));
-/** Is the current value of one tools field at least as tight as the spec's? Absent: tighter for alsoAllow only (nothing extra allowed); looser for everything else. */
+/** Is the current value of one tools field (that the spec also has) at least as tight as the spec's? Absent: tighter for alsoAllow only (nothing extra allowed); looser for the rest.
+ * profile: only the spec's own value or "minimal" (profiles are not assumed to nest); objects: no key the spec does not have, scalars equal, lists subset. */
 export function toolVerdict(k, cur, want) {
   if (cur === undefined) return k === "alsoAllow";
-  if (k === "profile") return PROFILES.includes(cur) && PROFILES.includes(want) && PROFILES.indexOf(cur) <= PROFILES.indexOf(want);
+  if (k === "profile") return cur === want || cur === "minimal";
   if (k === "alsoAllow" || k === "allow") return subset(cur, want);
   if (k === "deny") return subset(want, cur);
-  return isObj(cur) && isObj(want) && Object.entries(want).every(([x, y]) => (Array.isArray(y) ? subset(cur[x], y) : sameJson(cur[x], y)));
+  return isObj(cur) && isObj(want) && Object.keys(cur).every((x) => Object.hasOwn(want, x)) && Object.entries(want).every(([x, y]) => (Array.isArray(y) ? subset(cur[x], y) : sameJson(cur[x], y)));
 }
-/** An owner `allow` list when the spec has none: provably no wider than the spec when every entry is already in the spec's alsoAllow and none is denied. */
-const allowOk = (cur, want) => (want.allow !== undefined ? toolVerdict("allow", cur, want.allow) : Array.isArray(cur) && cur.length > 0 && cur.every((x) => (want.alsoAllow ?? []).includes(x) && !(want.deny ?? []).includes(x)));
-/** Is the whole current tools policy at least as tight as the spec (every spec field, plus an owner `allow`)? Unknown extra keys are not judged. */
+/** A tools field the owner set that the spec does not have: acceptable only when provably narrower (allow within the spec's alsoAllow and not denied; extra deny; empty alsoAllow; profile minimal). */
+export function extraVerdict(k, cur, want) {
+  if (k === "allow") return Array.isArray(cur) && cur.length > 0 && cur.every((x) => (want.alsoAllow ?? []).includes(x) && !(want.deny ?? []).includes(x));
+  if (k === "deny") return Array.isArray(cur);
+  if (k === "alsoAllow") return Array.isArray(cur) && cur.length === 0;
+  if (k === "profile") return cur === "minimal";
+  return false;
+}
+/** Is the whole current tools policy at least as tight as the spec? Every spec field, AND every other key (a TOOL_KEYS member the spec lacks must be provably narrower; an unknown key is never ok). */
 export function tighterOrEqual(cur, want) {
   if (!isObj(cur) || !isObj(want)) return false;
-  return Object.keys(want).every((k) => toolVerdict(k, cur[k], want[k])) && (cur.allow === undefined || allowOk(cur.allow, want));
+  return Object.keys(want).every((k) => toolVerdict(k, cur[k], want[k])) && Object.keys(cur).every((k) => Object.hasOwn(want, k) || (TOOL_KEYS.includes(k) && extraVerdict(k, cur[k], want)));
 }
 const prior = (v) => (v === undefined ? { state: "unset" } : { state: "value", value: v });
 
@@ -180,12 +205,17 @@ function planTools(id, want, cur, log) {
   const at = (k) => `${entryKey(id)}.tools${k ? `.${k}` : ""}`;
   if (cur === undefined) return [{ path: at(), value: want, prior: { state: "unset" } }];
   if (!isObj(cur)) throw new PlanError(`${at()} is not an object: fix by hand`);
+  const unknown = Object.keys(cur).find((k) => !TOOL_KEYS.includes(k)); if (unknown) throw new PlanError(`${at(unknown)} is not part of the shipped tool policy: remove it by hand (nothing written)`);
   const writes = [];
   for (const k of Object.keys(want)) {
     if (toolVerdict(k, cur[k], want[k])) { if (cur[k] !== undefined && !sameJson(cur[k], want[k])) log.warn?.("hq-agents", `${id}: tools.${k} is tighter than the spec: the owner's value is kept`); continue; }
     log.warn?.("hq-agents", `${id}: tools.${k} is looser than the spec (or not provably as tight): corrected`); writes.push({ path: at(k), value: want[k], prior: prior(cur[k]) });
   }
-  if (cur.allow !== undefined && want.allow === undefined) { if (allowOk(cur.allow, want)) log.warn?.("hq-agents", `${id}: tools.allow narrows the spec: kept`); else { log.warn?.("hq-agents", `${id}: tools.allow is not provably within the spec: removed`); writes.push({ path: at("allow"), value: null, unset: true, prior: prior(cur.allow) }); } }
+  for (const k of Object.keys(cur)) {
+    if (Object.hasOwn(want, k)) continue;
+    if (extraVerdict(k, cur[k], want)) log.warn?.("hq-agents", `${id}: tools.${k} narrows the spec: kept`);
+    else { log.warn?.("hq-agents", `${id}: tools.${k} is not in the spec and not provably narrower: removed`); writes.push({ path: at(k), value: null, unset: true, prior: prior(cur[k]) }); }
+  }
   return writes;
 }
 function planSubagents(id, want, cur, log) {
@@ -200,6 +230,7 @@ export function planAgent(id, spec, cur, ws, model, fallbacks, log = {}) {
   const want = { ...structuredClone(spec.entry), workspace: ws, model: { primary: model, fallbacks: [...fallbacks] } };
   if (cur.state === "unset") return [{ path: entryKey(id), value: want, prior: cur }];
   const writes = [], e = cur.value;
+  if (e.workspace !== undefined && e.workspace !== ws) throw new PlanError(`${entryKey(id)}.workspace is ${shown(e.workspace)}, not this agent's own directory: fix it by hand (an HQ agent must never share another agent's workspace); nothing written`);
   for (const k of SEED_ONCE) if (want[k] !== undefined && e[k] === undefined) writes.push({ path: `${entryKey(id)}.${k}`, value: want[k], prior: { state: "unset" } });
   if (want.tools !== undefined) writes.push(...planTools(id, want.tools, e.tools, log));
   if (want.subagents !== undefined) writes.push(...planSubagents(id, want.subagents, e.subagents, log));
@@ -214,9 +245,10 @@ export function planHooks(cur, ids, remove = [], log = {}) {
   const h = cur.value; if (!isObj(h)) return { stop: "hooks is not a JSON object" };
   if (!ids.length && h.enabled === false && h.token === HOOKS_REF && h.path === "/hooks") return { writes: [] };   // a REMOVE-only run after this module itself disabled hooks (the last id left): nothing to do, no noise on every start
   if (h.enabled !== true || h.token !== HOOKS_REF || h.path !== "/hooks" || h.allowRequestSessionKey !== true) return { stop: "hooks already configured differently (not ours, or disabled): merge by hand" };
+  if (h.defaultSessionKey !== "hook:hq:unbound" || !Object.keys(h).every((k) => ["enabled", "token", "path", "allowRequestSessionKey", "defaultSessionKey", "allowedAgentIds", "allowedSessionKeyPrefixes"].includes(k))) return { stop: "hooks has a default session key, mappings, presets or other keys this module did not create: not ours, merge by hand" };
   const ag = h.allowedAgentIds, pf = h.allowedSessionKeyPrefixes;
   if (!Array.isArray(ag) || ag.includes("*") || !idsListOk(ag)) return { stop: "hooks.allowedAgentIds is absent, '*', routes to main or is malformed: not ours" };
-  if (!Array.isArray(pf) || !strList(pf, { max: 50, item: PFX_ITEM })) return { stop: "hooks.allowedSessionKeyPrefixes is absent or malformed: not ours" };
+  if (!Array.isArray(pf) || !strList(pf, { max: 50, item: PFX_ITEM })) return { stop: "hooks.allowedSessionKeyPrefixes is absent, malformed or has a prefix outside hook:hq: : not ours" };
   const nextAg = [...new Set([...ag, ...ids])].filter((x) => !remove.includes(x)), nextPf = [...new Set([...pf, ...(ids.length ? ["hook:hq:"] : [])])]; const writes = [];
   if (nextAg.length === 0) {
     if (ag.length === 0) { log.warn?.("hq-agents", "hooks is enabled with an empty allowedAgentIds (not created by a REMOVE of this run): left alone, check it by hand"); return { writes }; }
@@ -234,13 +266,15 @@ const openDir = (p) => open(p, constants.O_RDONLY | constants.O_DIRECTORY | cons
 const under = (fh, fallback, name) => (HAS_PROC_FD ? `/proc/self/fd/${fh.fd}/${name}` : join(fallback, name));   // a path that stays inside the directory the handle was opened on
 async function plainDir(p, what) { const st = await lstat(p); if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`${what} is a symlink or not a directory: refused`); }
 const ignoreExists = (e) => { if (e.code !== "EEXIST") throw e; };
-/** Seed <dstDir>=<root>/<id>/workspace from srcDir, ONLY if that directory does not exist (a file the owner deleted never comes back, nothing existing is touched). The files are copied
- * (COPYFILE_EXCL) into a fresh private tmp dir created inside the <id> directory, which is held open without following links; the tmp dir is then renamed into place through that
- * handle, so a directory swapped for a symlink after the check is never followed. Returns the file names created ([] when the workspace already exists). `test` hooks are for tests. */
+const gone = (e) => { if (e.code === "ENOENT") return false; throw e; };
+/** Seed <dstDir>=<root>/<id>/workspace from srcDir, ONLY if that directory does not exist (a file the owner deleted never comes back, nothing existing is touched, not even an empty
+ * directory). The <id> directory is held open without following links; the workspace is created with an EXCLUSIVE mkdir inside it (EEXIST = somebody has it: nothing is done), opened
+ * without following links and filled through that handle with COPYFILE_EXCL. A kill in the middle leaves a partly filled workspace that is never re-seeded (delete the directory to
+ * seed again). Returns the names created. `test` hooks are for tests. */
 export async function seedWorkspace(srcDir, dstDir, root, test = {}) {
   const idDir = dirname(dstDir), id = basename(idDir);
   if (dirname(idDir) !== root || basename(dstDir) !== "workspace" || !ID_RE.test(id)) throw new Error("seed target is not <root>/<id>/workspace");
-  if (!(await lstat(root).then(() => true, (e) => { if (e.code === "ENOENT") return false; throw e; }))) await mkdir(root, { mode: 0o700 }).catch(ignoreExists);
+  if (!(await lstat(root).then(() => true, gone))) await mkdir(root, { mode: 0o700 }).catch(ignoreExists);
   await plainDir(root, "the hq-agents root");
   const rootFh = await openDir(root);
   try {
@@ -248,16 +282,16 @@ export async function seedWorkspace(srcDir, dstDir, root, test = {}) {
     const idFh = await openDir(under(rootFh, root, id));
     try {
       await test.afterOpen?.();
-      if (await lstat(under(idFh, idDir, "workspace")).then(() => true, (e) => { if (e.code === "ENOENT") return false; throw e; })) return [];
+      if (await lstat(under(idFh, idDir, "workspace")).then(() => true, gone)) return [];
       const files = (await readdir(srcDir)).filter((f) => /^[A-Za-z0-9._-]+\.md$/.test(f)).sort(); if (!files.length) return [];
-      const tmpName = basename(await mkdtemp(under(idFh, idDir, ".seed-"))); let renamed = false;
+      await test.beforeCreate?.();
+      try { await mkdir(under(idFh, idDir, "workspace"), { mode: 0o700 }); } catch (e) { if (e.code === "EEXIST") return []; throw e; }
+      await test.afterMkdir?.();
+      const wsFh = await openDir(under(idFh, idDir, "workspace")), made = [];
       try {
-        const tmpFh = await openDir(under(idFh, idDir, tmpName));
-        try { for (const f of files) { const s = await lstat(join(srcDir, f)); if (!s.isFile()) continue; await copyFile(join(srcDir, f), under(tmpFh, join(idDir, tmpName), f), constants.COPYFILE_EXCL); } } finally { await tmpFh.close(); }
-        await test.beforeRename?.();
-        try { await rename(under(idFh, idDir, tmpName), under(idFh, idDir, "workspace")); renamed = true; } catch (e) { if (e.code === "ENOTEMPTY" || e.code === "EEXIST" || e.code === "ENOTDIR") return []; throw e; }
-        return files;
-      } finally { if (!renamed) await rm(under(idFh, idDir, tmpName), { recursive: true, force: true }).catch(() => {}); }
+        for (const f of files) { const s = await lstat(join(srcDir, f)); if (!s.isFile()) continue; await copyFile(join(srcDir, f), under(wsFh, dstDir, f), constants.COPYFILE_EXCL); made.push(f); }
+        return made;
+      } catch (e) { for (const f of made) await unlink(under(wsFh, dstDir, f)).catch(() => {}); throw e; } finally { await wsFh.close(); }
     } finally { await idFh.close(); }
   } finally { await rootFh.close(); }
 }
@@ -275,27 +309,36 @@ async function readSmall(path, max) {
 const canon = (v) => (Array.isArray(v) ? `[${v.map(canon).join(",")}]` : isObj(v) ? `{${Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(",")}}` : JSON.stringify(v) ?? "null");
 const macOf = (body, tok) => createHmac("sha256", createHmac("sha256", tok).update("basht-hq-agents/journal/v2").digest()).update(canon(body)).digest("hex");   // the key is derived and never stored or logged
 export const journalMac = macOf;
+/** A short fingerprint of the token's identity (not the key): lets a refusal say "the token changed" instead of "bad signature". */
+export const journalKid = (tok) => createHmac("sha256", tok).update("basht-hq-agents/journal/kid").digest("hex").slice(0, 8);
 const clean = (w) => ({ path: w.path, value: w.unset ? null : w.value, unset: Boolean(w.unset), prior: w.prior, ...(w.after ? { after: w.after } : {}) });
-async function saveJournal(ctx, gen, ts, writes) {
-  const body = { v: 2, gen, ts, expires: ts + JOURNAL_TTL_MS, keyed: Boolean(ctx.tok), writes: writes.map(clean) };
+async function saveJournal(ctx, gen, ts, writes, committed = false) {
+  const body = { v: 2, gen, ts, expires: ts + JOURNAL_TTL_MS, keyed: Boolean(ctx.tok), kid: ctx.tok ? journalKid(ctx.tok) : null, baseline: 0, committed, writes: writes.map(clean) };
   await writeAtomic(ctx.journalPath, JSON.stringify({ ...body, mac: ctx.tok ? macOf(body, ctx.tok) : null }));
 }
-/** null when the journal is acceptable (shape, allow-list on every entry, MAC rule), else the reason. */
+/** null when the journal is acceptable (shape, allow-list on every entry, MAC rule), else the reason. baseline 0 = `config validate` passed before this run wrote anything. */
 export function validateJournal(j, ctx) {
   if (!isObj(j)) return "not an object"; const { mac, ...body } = j;
-  if (Object.keys(body).sort().join() !== "expires,gen,keyed,ts,v,writes" || body.v !== 2) return "unknown shape or version";
+  if (Object.keys(body).sort().join() !== "baseline,committed,expires,gen,keyed,kid,ts,v,writes" || body.v !== 2) return "unknown shape or version";
+  if (body.baseline !== 0) return "no passing baseline validate recorded"; if (typeof body.committed !== "boolean") return "bad committed flag";
   if (typeof body.gen !== "string" || !/^[0-9a-f]{16}$/.test(body.gen)) return "bad generation";
   if (!Number.isFinite(body.ts) || !Number.isFinite(body.expires) || body.expires - body.ts !== JOURNAL_TTL_MS) return "bad timestamps";
   if (body.ts > ctx.now() + FUTURE_SKEW_MS) return "timestamp in the future";
   if (!Array.isArray(body.writes) || body.writes.length < 1 || body.writes.length > 200) return "bad write list";
   for (const w of body.writes) { const r = validateWrite(w, ctx); if (r) return `entry ${shown(w?.path)}: ${r}`; }
-  if (typeof body.keyed !== "boolean") return "bad keyed flag";
-  if (ctx.tok) { if (!body.keyed || typeof mac !== "string" || !/^[0-9a-f]{64}$/.test(mac)) return "not signed with the current hooks token"; const a = Buffer.from(mac, "hex"), b = Buffer.from(macOf(body, ctx.tok), "hex"); if (!timingSafeEqual(a, b)) return "signature does not match"; }
-  else if (mac !== null && !(typeof mac === "string" && /^[0-9a-f]{64}$/.test(mac))) return "malformed signature field";      // no token to verify with: the allow-list alone decides (an attacker could just as well omit the signature)
+  if (typeof body.keyed !== "boolean" || (body.keyed ? !/^[0-9a-f]{8}$/.test(body.kid ?? "") : body.kid !== null)) return "bad keyed flag";
+  if (ctx.tok) {
+    if (!body.keyed || typeof mac !== "string" || !/^[0-9a-f]{64}$/.test(mac)) return "not signed with the current hooks token (it was set or changed since the journal was written)";
+    if (body.kid !== journalKid(ctx.tok)) return "signed with another hooks token (rotated since the journal was written)";
+    const a = Buffer.from(mac, "hex"), b = Buffer.from(macOf(body, ctx.tok), "hex"); if (!timingSafeEqual(a, b)) return "signature does not match";
+  } else if (mac !== null && !(typeof mac === "string" && /^[0-9a-f]{64}$/.test(mac))) return "malformed signature field";      // no token to verify with: the allow-list alone decides (an attacker could just as well omit the signature)
   return null;
 }
 
 // ---- restore (rollback and replay) ----
+// Every restore step is ONE CLI call (an `unset` or a `set` of one validated value), so a kill can only ever leave each journaled path either at the written value or at its prior value:
+// replay sees "at the prior value" as done and continues with the rest. A restore never brings back something LOOSER than the shipped policy: tool and subagent fields written by this module
+// stay (they are only ever tightenings or first-time creations); an entry that is put back whole was checked by `removableReason` to be at least as tight as the spec.
 const stateOf = (w) => (w.unset ? { state: "unset" } : { state: "value", value: w.value });
 function sameMasked(a, b) {            // a CLI may print a ${REF} as the redaction marker: that matches only where we wrote a reference
   if (typeof a === "string" && a === MASK && typeof b === "string" && REF_RE.test(b)) return true;
@@ -304,45 +347,54 @@ function sameMasked(a, b) {            // a CLI may print a ${REF} as the redact
   return sameJson(a, b);
 }
 const sameState = (c, x) => Boolean(x) && ((x.state === "unset" && c.state === "unset") || (x.state === "value" && c.state === "value" && sameMasked(c.value, x.value)));
-/** How to put one write's prior back: unset / set of a LEAF. A prior object is restored leaf by leaf (unset the path, then each leaf), never as one object read back. */
-function undoOps(w, curState) {
-  if (w.prior.state === "unset") return [{ unset: w.path }];
-  const v = w.prior.value; if (!isObj(v) || !Object.keys(v).length) return [{ set: w.path, value: v }];
-  const ops = curState === "unset" ? [] : [{ unset: w.path }];
-  for (const [p, x] of flatten(w.path, v)) { if (!p.startsWith(`${w.path}.`)) throw new Error("restore path escaped its base"); ops.push({ set: p, value: x }); }
-  return ops;
-}
 const setJson = (run, path, value) => run(["config", "set", path, JSON.stringify(value), "--strict-json"]);
-/** Put back, newest first, ONLY where the current value is still ours (the planned value or the re-read taken right after our set). Returns {failed, skipped}: skipped = the value is
+/** True when putting this write's prior back would be a no-go for the tool policy: the prior is not provably at least as tight as the shipped spec (or is unset, or the spec is unknown). */
+function keepWritten(w, k, ctx) {
+  const policy = k.kind === "tool" || k.kind === "suba" || (k.kind === "leaf" && (k.key === "tools" || k.key === "subagents")); if (!policy) return false;
+  if (w.prior.state !== "value") return true; const sp = ctx.specs?.[k.id], v = w.prior.value; if (!isObj(sp)) return true;
+  if (k.kind === "suba") return !(sp.subagents && subset(v, sp.subagents.allowAgents));
+  if (k.kind === "leaf" && k.key === "subagents") return !(sp.subagents && subset(v?.allowAgents, sp.subagents.allowAgents));
+  if (k.kind === "leaf") return !(sp.tools && tighterOrEqual(v, sp.tools));
+  return !(sp.tools && (Object.hasOwn(sp.tools, k.key) ? toolVerdict(k.key, v, sp.tools[k.key]) : extraVerdict(k.key, v, sp.tools)));
+}
+/** Put back, newest first, ONLY where the current value is still ours (the planned value or the re-read taken right after our set). Returns {failed, skipped, acted}: skipped = the value is
  * neither ours nor the prior (somebody else changed it, or the CLI normalised it): left alone and REPORTED, never counted as success. */
-async function restoreWrites(run, writes, log) {
-  const failed = [], skipped = [];
+async function restoreWrites(run, writes, ctx) {
+  const failed = [], skipped = []; let acted = 0;
   for (const w of [...writes].reverse()) {
     const cur = await readConfig(run, w.path); if (cur.state === "error") { failed.push(w.path); continue; }
     if (sameState(cur, w.prior)) continue;                                                            // never applied, or already restored
     if (!(sameState(cur, stateOf(w)) || (w.after && w.after.state !== "unknown" && sameState(cur, w.after)))) { skipped.push(w.path); continue; }
-    let ops; try { ops = undoOps(w, cur.state); } catch (e) { failed.push(`${w.path} (${e.message})`); continue; }
-    for (const op of ops) { const r = op.unset ? await run(["config", "unset", op.unset]) : await setJson(run, op.set, op.value); if (r?.code !== 0) { failed.push(op.unset ?? op.set); break; } }
+    if (keepWritten(w, pathKind(w.path, ctx.known), ctx)) { ctx.log.warn?.("hq-agents", `${w.path}: the value written by this run is kept (its prior is not provably as tight as the shipped policy)`); continue; }
+    const r = w.prior.state === "unset" ? await run(["config", "unset", w.path]) : await setJson(run, w.path, w.prior.value); acted++;
+    if (r?.code !== 0) failed.push(w.path);
   }
-  if (failed.length || skipped.length) log.warn?.("hq-agents", `restore incomplete. failed: [${failed.join(", ")}] skipped (changed by someone else or normalised, left alone): [${skipped.join(", ")}]: check the config by hand`);
-  return { failed, skipped };
+  if (failed.length || skipped.length) ctx.log.warn?.("hq-agents", `restore incomplete. failed: [${failed.join(", ")}] skipped (changed by someone else or normalised, left alone): [${skipped.join(", ")}]: check the config by hand`);
+  return { failed, skipped, acted };
 }
-/** restore + `config validate`; the journal goes away only when nothing was skipped or failed and validate exited 0. */
+/** restore + `config validate`; the journal goes away only when nothing was skipped or failed and validate exited 0 (or nothing of ours was left to restore: then an invalid config is not ours). */
 async function rollback(run, writes, ctx) {
-  const { failed, skipped } = await restoreWrites(run, writes, ctx.log); const v = await run(["config", "validate"]); const ok = !failed.length && !skipped.length && v?.code === 0;
-  if (v?.code !== 0) ctx.log.warn?.("hq-agents", `config validate after the restore exited ${v?.code}: the journal is kept`);
+  const { failed, skipped, acted } = await restoreWrites(run, writes, ctx); const v = await run(["config", "validate"]);
+  const ok = !failed.length && !skipped.length && (v?.code === 0 || acted === 0);
+  if (v?.code !== 0) ctx.log.warn?.("hq-agents", acted ? `config validate after the restore exited ${v?.code}: the journal is kept` : `config validate exits ${v?.code} although nothing of this module is left in the config: not ours`);
   if (ok) await unlink(ctx.journalPath).catch((e) => ctx.log.warn?.("hq-agents", `could not delete the journal (${e.code})`));
   return { ok, failed, skipped, validateCode: v?.code };
 }
 async function quarantine(ctx, tag) { const to = `${ctx.journalPath}.${tag}-${ctx.now()}`; await rename(ctx.journalPath, to); return basename(to); }
 /** Repair a run that was killed. Runs on every start under the lock, before the switches are acted on. {state:"none"|"expired"|"repaired"} or {state:"stop", why, failed?, skipped?}. */
 async function replayJournal(run, ctx) {
-  let raw; try { raw = await readSmall(ctx.journalPath, JOURNAL_MAX_BYTES); } catch (e) { if (e.code === "ENOENT") return { state: "none" }; return { state: "stop", why: `the journal cannot be read (${e.code ?? e.message}): nothing written, nothing deleted` }; }
+  let raw; try { raw = await readSmall(ctx.journalPath, JOURNAL_MAX_BYTES); }
+  catch (e) {
+    if (e.code === "ENOENT") return { state: "none" };
+    if (ctx.env?.[DISCARD_ENV] === "unreadable") { const to = await quarantine(ctx, "discarded"); ctx.log.warn?.("hq-agents", `an unreadable journal (${e.code ?? e.message}) was moved aside to ${to} on the owner's request; remove ${DISCARD_ENV}`); return { state: "none" }; }
+    return { state: "stop", why: `the journal cannot be read (${e.code ?? "error"}): nothing written, nothing deleted; set ${DISCARD_ENV}=unreadable once to move it aside` };
+  }
   const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
   if (ctx.env?.[DISCARD_ENV] === digest) { const to = await quarantine(ctx, "discarded"); ctx.log.warn?.("hq-agents", `the journal was moved aside to ${to} on the owner's request (${DISCARD_ENV}); remove the variable`); return { state: "none" }; }
   const stop = (why) => ({ state: "stop", why: `${why}: nothing written, nothing deleted; after checking the config by hand set ${DISCARD_ENV}=${digest} once to move the journal aside` });
   let j; try { j = JSON.parse(raw); } catch { return stop("the journal is not valid JSON"); }
   const bad = validateJournal(j, ctx); if (bad) return stop(`the journal is not acceptable (${bad})`);
+  if (j.committed) { await unlink(ctx.journalPath).catch(() => {}); ctx.log.info?.("hq-agents", "the journal of a finished run was removed (nothing to undo)"); return { state: "none" }; }
   if (ctx.now() > j.expires) { const to = await quarantine(ctx, "expired"); ctx.log.warn?.("hq-agents", `a journal older than ${JOURNAL_TTL_MS / 3600_000} h was moved aside to ${to} and NOT replayed; the config may be half-applied: check it`); return { state: "expired" }; }
   ctx.log.warn?.("hq-agents", `a previous run did not finish: replaying its journal (${j.writes.length} write(s))`);
   const r = await rollback(run, j.writes, ctx);
@@ -350,41 +402,43 @@ async function replayJournal(run, ctx) {
   return { state: "repaired" };
 }
 
-/** Apply. Returns {changed, written, seeded, error?, locked?, failed?, skipped?}. Never throws. opts.lock = the wrapper-wide lock handle when the caller already holds it. */
+const redact = (s, secrets = []) => { let t = String(s).slice(0, 300); for (const x of secrets) t = t.split(x).join("[redacted]"); return t.replace(new RegExp(SECRET_SHAPES.source, "g"), "[redacted]"); };
+/** Apply. Returns {changed, written, seeded, error?, locked?, failed?, skipped?}. Never throws. opts.lock = the wrapper-wide lock handle when the caller already holds it. Error texts are redacted. */
 export async function applyHqAgents(run, env = process.env, log = console, opts = {}) {
   try { return await applyInner(run, env, log, opts); }
-  catch (err) { const msg = String(err?.message ?? err); try { log.warn?.("hq-agents", `error (${msg}); nothing further done`); } catch { /* the logger must not throw either */ } return { changed: false, written: [], seeded: [], error: msg }; }
+  catch (err) { const msg = redact(err?.message ?? err, secretValues(env)); try { log.warn?.("hq-agents", `error (${msg}); nothing further done`); } catch { /* the logger must not throw either */ } return { changed: false, written: [], seeded: [], error: msg }; }
 }
 const inside = (parent, child) => { const r = relative(parent, child); return r === "" || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r)); };
 async function applyInner(run, env, log, { appDir = env?.BASHT_APP_DIR || "/app", dataDir = env?.OPENCLAW_DATA_DIR || "/data", io = { readFile, seedWorkspace }, now = Date.now, lock = null, sys, lockWaitMs = 0, test = {} } = {}) {
-  const base = () => ({ changed: false, written: [], seeded: [] });
-  const stop = (why, extra = {}) => { log.warn?.("hq-agents", `not applied (${why}); nothing written`); return { ...base(), error: why, ...extra }; };
+  const base = () => ({ changed: false, written: [], seeded: [] }), secrets = secretValues(env);
+  const stop = (why, extra = {}) => { const w = redact(why, secrets); log.warn?.("hq-agents", `not applied (${w}); nothing written`); return { ...base(), error: w, ...extra }; };
   const pathsOk = isAbsolute(appDir) && isAbsolute(dataDir), journalPath = join(dataDir, WRAPPER_DIR, JOURNAL_FILE);
   let journalThere = false; if (pathsOk) { try { await lstat(journalPath); journalThere = true; } catch (e) { journalThere = e.code !== "ENOENT"; } }
   const p = parseAgentsEnv(env);
   if (!journalThere) { if (p.none) return base(); if (p.error) return stop(p.error); }    // inert: no switch and no journal = no read, no write, no lock
   if (!pathsOk) return stop("appDir and dataDir must be absolute paths");
   if (inside(dataDir, appDir)) return stop("appDir must not be inside dataDir (an agent could supply its own spec)");
+  const realApp = await realpath(appDir).catch(() => null), realData = await realpath(dataDir).catch(() => null);          // links resolved: a BASHT_APP_DIR that points into the data volume is refused too
+  if (!realApp) return stop("appDir cannot be resolved"); if (realData && inside(realData, realApp)) return stop("appDir resolves to a place inside dataDir (an agent could supply its own spec)");
   const root = join(dataDir, "hq-agents");
 
   const work = async (lk) => {
     const known = new Set((await readdir(join(appDir, "hq-agents")).catch(() => [])).filter((x) => ID_RE.test(x) && !PROTECTED.includes(x)));
-    const ctx = { known, dataDir, tok: validToken(env), secrets: secretValues(env), now, log, env, journalPath };
+    const parsed = {}; for (const id of known) { try { const s = JSON.parse(await io.readFile(join(appDir, "hq-agents", id, "spec.json"), "utf8")); if (isObj(s) && s.id === id && isObj(s.entry)) parsed[id] = s; } catch { /* unreadable spec: that agent cannot be checked against it */ } }
+    const specs = Object.fromEntries(Object.entries(parsed).map(([id, s]) => [id, s.entry]));
+    const ctx = { known, dataDir, tok: validToken(env), secrets, specs, now, log, env, journalPath };
     // 1. repair a killed run first, on every start, whatever the switches say
     const rp = await replayJournal(run, ctx);
-    if (rp.state === "stop") { log.warn?.("hq-agents", rp.why); return { ...base(), error: rp.why, ...(rp.failed ? { failed: rp.failed, skipped: rp.skipped } : {}) }; }
+    if (rp.state === "stop") { log.warn?.("hq-agents", redact(rp.why, secrets)); return { ...base(), error: redact(rp.why, secrets), ...(rp.failed ? { failed: rp.failed, skipped: rp.skipped } : {}) }; }
     if (p.none) return { ...base(), ...(rp.state === "repaired" ? { repaired: true } : {}) };
     if (p.error) return stop(p.error);
     if (!(await lk.held())) return stop("the wrapper lock is no longer held");
     // 2. read everything, stop before any write on anything unexpected
     for (const id of p.remove) if (!known.has(id)) return stop(`${id} has no shipped spec: it cannot be removed here`);
-    const specs = {};
     for (const id of p.ids) {
-      let s; try { s = JSON.parse(await io.readFile(join(appDir, "hq-agents", id, "spec.json"), "utf8")); } catch { return stop(`no readable spec for ${id}`); }
-      if (!isObj(s) || s.id !== id || !isObj(s.entry) || !known.has(id)) return stop(`spec of ${id} is malformed`);
+      const s = parsed[id]; if (!s) return stop(`no readable spec for ${id}`);
       if (s.gateway !== p.gateway) return stop(`${id} belongs to ${s.gateway}, this gateway is ${p.gateway}`);
-      if (!Object.keys(s.entry).every((k) => ENTRY_KEYS.includes(k)) || (s.entry.tools !== undefined && !toolsOk(s.entry.tools)) || (s.entry.subagents !== undefined && !subagentsOk(s.entry.subagents)) || !plain(s.entry, ctx.secrets)) return stop(`spec of ${id} has keys or values outside what this module may write`);
-      specs[id] = s;
+      if (!Object.keys(s.entry).every((k) => ENTRY_KEYS.includes(k)) || (s.entry.tools !== undefined && !toolsOk(s.entry.tools)) || (s.entry.subagents !== undefined && !subagentsOk(s.entry.subagents)) || !plain(s.entry, secrets)) return stop(`spec of ${id} has keys or values outside what this module may write`);
     }
     const cur = {}; for (const id of [...p.ids, ...p.remove]) cur[id] = await readConfig(run, entryKey(id));
     for (const [id, c] of Object.entries(cur)) { if (c.state === "error") return stop(`${entryKey(id)} could not be read (${c.why})`); if (c.state === "value" && (!isObj(c.value) || hasMask(c.value))) return stop(`${entryKey(id)} is not a plain readable object (masked or malformed)`); }
@@ -396,16 +450,17 @@ async function applyInner(run, env, log, { appDir = env?.BASHT_APP_DIR || "/app"
     const writes = [];
     try {
       const hp = p.ids.length && !p.tokenSet ? { writes: [] } : planHooks(hooksCur, p.ids, p.remove, log); if (hp.stop) return stop(hp.stop);
-      for (const id of p.ids) writes.push(...planAgent(id, specs[id], cur[id], dirOf(dataDir, id), p.model, p.fallbacks, log));
+      for (const id of p.ids) writes.push(...planAgent(id, parsed[id], cur[id], dirOf(dataDir, id), p.model, p.fallbacks, log));
       for (const id of p.remove) if (cur[id].state === "value") writes.push({ path: entryKey(id), value: null, unset: true, prior: cur[id] });
       writes.push(...hp.writes);
     } catch (e) { if (e instanceof PlanError) return stop(e.message); throw e; }
     for (const w of writes) { const bad = validateWrite(w, ctx); if (bad) return stop(`${shown(w.path)} is outside what this module may write or back up (${bad})`); }   // the planner obeys the same allow-list as a journal
-    // 3. journal, then write leaf by leaf (re-reading after each), then validate. Any exception after the journal exists puts back what was written.
-    const written = []; let journaled = false;
-    const undo = async (why) => { try { const rb = await rollback(run, writes, ctx); return { ...base(), error: why, ...(rb.ok ? {} : { failed: rb.failed, skipped: rb.skipped }) }; } catch (e) { log.warn?.("hq-agents", `rollback threw (${e?.message ?? e}); journal kept`); return { ...base(), error: why, failed: ["(rollback threw)"], skipped: [] }; } };
+    // 3. baseline validate, journal, then write leaf by leaf (re-reading after each), then validate and commit. Any exception after the journal exists puts back what was written.
+    const written = []; let journaled = false, committed = false;
+    const undo = async (why) => { try { const rb = await rollback(run, writes, ctx); return { ...base(), error: redact(why, secrets), ...(rb.ok ? {} : { failed: rb.failed, skipped: rb.skipped }) }; } catch (e) { log.warn?.("hq-agents", `rollback threw (${redact(e?.message ?? e, secrets)}); journal kept`); return { ...base(), error: redact(why, secrets), failed: ["(rollback threw)"], skipped: [] }; } };
     try {
       if (writes.length) {
+        const b = await run(["config", "validate"]); if (b?.code !== 0) return stop(`config validate exits ${b?.code} BEFORE this run writes anything: the config is already invalid, fix it first`);
         const gen = rnd(), ts = now();
         if (!(await lk.held())) return stop("the wrapper lock is no longer held");
         await saveJournal(ctx, gen, ts, writes); journaled = true;
@@ -414,23 +469,22 @@ async function applyInner(run, env, log, { appDir = env?.BASHT_APP_DIR || "/app"
           const r = w.unset ? await run(["config", "unset", w.path]) : await setJson(run, w.path, w.value);
           if (r?.code !== 0) { log.warn?.("hq-agents", `config ${w.unset ? "unset" : "set"} ${w.path} failed (exit=${r?.code}); putting back`); return await undo(`${w.path} exit ${r?.code}`); }
           written.push(w);
-          const rr = await readConfig(run, w.path); w.after = rr.state === "unset" ? { state: "unset" } : rr.state === "value" && plain(rr.value, ctx.secrets) ? { state: "value", value: rr.value } : { state: "unknown" };
+          const rr = await readConfig(run, w.path); w.after = rr.state === "unset" ? { state: "unset" } : rr.state === "value" && plain(rr.value, secrets) ? { state: "value", value: rr.value } : { state: "unknown" };
+          if (!(await lk.held())) { log.warn?.("hq-agents", "the wrapper lock was lost mid-run: no further writes; the journal is kept for the next start"); return { ...base(), error: "the wrapper lock was lost mid-run" }; }
           await saveJournal(ctx, gen, ts, writes);
         }
+        const v = await run(["config", "validate"]);
+        if (v?.code !== 0) { log.warn?.("hq-agents", `config validate failed (exit=${v?.code}); putting back ${written.length} change(s)`); return await undo(`config validate exit ${v?.code}`); }
+        await saveJournal(ctx, gen, ts, writes, true); committed = true;   // COMMIT: from here a replay deletes the journal and restores nothing
+      } else {
+        const v = await run(["config", "validate"]); if (v?.code !== 0) { log.warn?.("hq-agents", "the config does not validate (nothing of this run is written): left as is"); return { ...base(), error: `config validate exit ${v?.code}` }; }
       }
-      const v = await run(["config", "validate"]);
-      if (v?.code !== 0) {
-        if (!written.length) { log.warn?.("hq-agents", "the config does not validate (nothing of this run is written): left as is"); return { ...base(), error: `config validate exit ${v?.code}` }; }
-        log.warn?.("hq-agents", `config validate failed (exit=${v?.code}); putting back ${written.length} change(s)`); return await undo(`config validate exit ${v?.code}`);
-      }
-    } catch (e) { log.warn?.("hq-agents", `error (${e?.message ?? e}); putting back ${written.length} change(s)`); return journaled ? await undo(String(e?.message ?? e)) : { ...base(), error: String(e?.message ?? e) }; }
-    if (writes.length) await unlink(journalPath).catch((e) => log.warn?.("hq-agents", `could not delete the journal (${e.code}): the next start will replay it and re-apply`));
+    } catch (e) { log.warn?.("hq-agents", `error (${redact(e?.message ?? e, secrets)}); putting back ${written.length} change(s)`); return journaled ? await undo(String(e?.message ?? e)) : { ...base(), error: redact(e?.message ?? e, secrets) }; }
+    if (committed) { await test.afterCommit?.(); await unlink(journalPath).catch((e) => log.warn?.("hq-agents", `could not delete the committed journal (${e.code}): the next start removes it without undoing anything`)); }
     // 4. only now the filesystem: one agent's trouble never blocks the others or the config
     const seeded = [];
     for (const id of p.ids) {
-      const ws = cur[id].state === "value" && typeof cur[id].value.workspace === "string" ? cur[id].value.workspace : dirOf(dataDir, id);
-      if (ws !== dirOf(dataDir, id)) { log.warn?.("hq-agents", `${id}: its workspace is configured elsewhere (${shown(ws)}): not seeded`); continue; }
-      try { seeded.push(...(await io.seedWorkspace(join(appDir, "hq-agents", id, "workspace"), dirOf(dataDir, id), root, test.seed)).map((f) => `${id}/${f}`)); } catch (e) { log.warn?.("hq-agents", `${id}: workspace not seeded (${e?.message ?? e}); the other agents are unaffected`); }
+      try { seeded.push(...(await io.seedWorkspace(join(appDir, "hq-agents", id, "workspace"), dirOf(dataDir, id), root, test.seed)).map((f) => `${id}/${f}`)); } catch (e) { log.warn?.("hq-agents", `${id}: workspace not seeded (${redact(e?.message ?? e, secrets)}); the other agents are unaffected`); }
     }
     log.info?.("hq-agents", written.length ? `applied (${written.map((w) => w.path).join(", ")}); workspaces seeded: ${seeded.length} file(s)` : "already in place; nothing written");
     return { changed: written.length > 0, written: written.map((w) => w.path), seeded };
