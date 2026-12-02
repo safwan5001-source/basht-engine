@@ -13,8 +13,8 @@ const walk = (d) => readdirSync(d).flatMap((n) => { const p = join(d, n); return
 
 test('skill-sync source set (skills/basht-daftra, and every other synced skill) contains no hq-* file and no static HQ import', () => {
   const sync = readFileSync(join(repo, 'skill-sync.sh'), 'utf8');
-  assert.match(sync, /case "\$NAME" in basht-daftra\|basht-accounting\|basht-transport-sales\)/, 'the synced skill set is what this test covers');
-  for (const skill of ['basht-daftra', 'basht-accounting', 'basht-transport-sales']) {
+  assert.match(sync, /case "\$NAME" in basht-daftra\|basht-accounting\|basht-transport-sales\|basht-office-documents\)/, 'the synced skill set is what this test covers');
+  for (const skill of ['basht-daftra', 'basht-accounting', 'basht-transport-sales', 'basht-office-documents']) {
     const files = walk(join(repo, 'skills', skill)).map((p) => p.slice(repo.length + 1));
     assert.deepEqual(files.filter((f) => /(^|\/)hq-[^/]*$/.test(f)), [], skill + ' must not carry HQ files');
     for (const f of files.filter((x) => x.endsWith('.mjs')))
