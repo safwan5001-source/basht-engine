@@ -291,9 +291,7 @@ export const AGENT_TOOLS = Object.freeze([
 // character EXCEPT ZWNJ / ZWJ (U+200C / U+200D: real Arabic / Persian typography). That covers zero-width and soft hyphen, LRM / RLM,
 // U+061C, bidi overrides / embeddings / isolates, word joiner, BOM, tag characters, variation selectors, Hangul fillers, CGJ, ...
 // ZWNJ / ZWJ stay in text, but the DLP skeleton (below) drops them, so they cannot hide protected data.
-const HIDDEN = new RegExp('[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F-\\u009F\\u2028\\u2029]|(?![\\u200C\\u200D])[\\p{Default_Ignorable_Code_Point}\\p{Cf}]', 'gu');
-const HAS_HIDDEN = new RegExp(HIDDEN.source, 'u');
-const IGNORABLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu;
+import { HIDDEN, HAS_HIDDEN, IGNORABLE } from './hidden-chars.mjs';   // ONE hidden-character definition, shared with evidence-gate.mjs
 /** What the DLP must also see: NFKC, every ignorable / format character gone (ZWJ, ZWNJ, LRM, RLM, SHY, U+061C included), Arabic folded (tatweel,
  *  harakat, alef / ya / ta-marbuta variants), every combining mark (Mn / Me, after NFD) gone, every Unicode digit -> ASCII, and Cyrillic / Greek
  *  look-alikes of Latin letters -> Latin. It can only make a protected value MATCH; the sent text is never changed by it. */
