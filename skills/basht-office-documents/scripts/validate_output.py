@@ -86,12 +86,13 @@ def xlsx_checks(path, spec):
         r0 = 1 if sh.get("title") else 0
         tr = r0 + len(rows) + 2                       # 1-based row of the totals line
         for c in tot.get("sum", []):
-            # sum at the source's own precision and round ONCE, exactly like make_xlsx.py (rounding each value first would disagree on sub-cent amounts)
+            # the exact sum at the source's own precision, like make_xlsx.py
             ctype = ((sh.get("columns") or [])[int(c)].get("type", "text") if int(c) < len(sh.get("columns") or []) else "text")
-            src = money(sum((Decimal(str(r[c])) for r in rows if c < len(r) and ctype in ("money", "number", "int", "percent")
-                             and isinstance(r[c], (int, float)) and not isinstance(r[c], bool)), Decimal(0)))
+            src = sum((Decimal(str(r[c])) for r in rows if c < len(r) and ctype in ("money", "number", "int", "percent")
+                             and isinstance(r[c], (int, float)) and not isinstance(r[c], bool)), Decimal(0))
             got = ws.cell(row=tr, column=int(c) + 1).value
-            ok = got is not None and abs(money(got) - src) <= Decimal("0.005")
+            # the cached value must be what the SUM formula evaluates to: the exact source sum (not cents), within float noise
+            ok = got is not None and abs(Decimal(str(got)) - src) <= Decimal("1e-9") * max(Decimal(1), abs(src))
             check("total:%s!col%d" % (ws.title, int(c) + 1), ok, "file=%s source=%s" % (got, src))
         if sh.get("freeze", True):
             check("freeze:%s" % ws.title, wf[ws.title].freeze_panes is not None)

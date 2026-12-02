@@ -67,8 +67,19 @@ class SkillScripts(unittest.TestCase):
             self.assertTrue(r["ok"], [c for c in r["checks"] if not c["ok"]])
         self.assertEqual(out["marker"][:8], "[[file: ")
 
-    def test_validator_rounds_the_source_total_once_like_the_writer(self):
-        """Codex P2 (PR #3): two values of 1.005 total 2.01 (sum, then round once); rounding each value first gave 2.02 and rejected the file."""
+    def test_cached_total_is_the_exact_sum_never_rounded_to_cents(self):
+        """Codex P2 (PR #3): the cache is what the SUM formula evaluates to. 0.001 + 0.002 caches 0.003 (not 0.0); two values of 1.005 cache 2.01 (summed exactly,
+        not rounded value by value); the validator agrees and still catches a wrong figure."""
+        sub = {"id": "subcent-number", "sheets": [{"name": "S", "columns": [{"header": "a"}, {"header": "b", "type": "number"}, {"header": "c", "type": "percent"}],
+               "rows": [["x", 0.001, 0.125], ["y", 0.002, 0.25]], "totals": {"label": "T", "label_column": 0, "sum": [1, 2]}}]}
+        out0, sp0 = self.make("make_xlsx", sub)
+        self.assertEqual(sorted(out0["totals"].values()), [0.003, 0.375])
+        self.assertTrue(self.validate(out0["path"], sp0)["ok"])
+        wrong = json.loads(json.dumps(sub))
+        wrong["sheets"][0]["rows"][0][1] = 0.5
+        with open(sp0, "w") as fh:
+            json.dump(wrong, fh)
+        self.assertIn("total", self.failed(self.validate(out0["path"], sp0)))
         spec = {"id": "subcent", "sheets": [{"name": "ورقة", "columns": [{"header": "البند", "type": "text"}, {"header": "المبلغ", "type": "money"}],
                 "rows": [["أ", 1.005], ["ب", 1.005]], "totals": {"label": "الإجمالي", "label_column": 0, "sum": [1]}}]}
         out, sp = self.make("make_xlsx", spec)
@@ -94,7 +105,7 @@ class SkillScripts(unittest.TestCase):
 
     def test_xlsx_totals_cached_and_text_stays_text(self):
         out, _ = self.make("make_xlsx", XLSX)
-        self.assertEqual(out["totals"], {"ميزان المراجعة!C6": 1250.81, "ميزان المراجعة!D6": 300.2})
+        self.assertEqual(out["totals"], {"ميزان المراجعة!C6": 1250.805, "ميزان المراجعة!D6": 300.2})
         from openpyxl import load_workbook
         ws = load_workbook(out["path"]).active
         self.assertEqual(ws["B4"].value, "=cmd|' /C calc'!A0")

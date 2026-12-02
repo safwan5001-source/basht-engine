@@ -23,7 +23,7 @@ Prints {ok, path, relpath, marker, totals:{"<sheet>!<cell>": value}}. Then run v
 import datetime as dt
 import os
 import sys
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from office_common import (AR_FONT, DATE_FORMAT, INT_FORMAT, LATIN_FONT, MONEY_FORMAT, PERCENT_FORMAT, has_arabic,  # noqa: E402
@@ -119,7 +119,7 @@ def build(spec, path):
                 if c >= len(cols) or cols[c].get("type", "text") not in NUMERIC_TYPES:
                     raise SystemExit("totals.sum column %d must have type money, number, int or percent" % c)
                 value = sum((dec(row[c]) for row in rows if c < len(row) and numeric_cell(cols[c].get("type", "text"), row[c])), Decimal(0))
-                value = float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+                value = float(value)          # the cache is what the formula evaluates to: the exact sum, NEVER rounded to cents (Codex P2; display rounding is the number format's job)
                 cell = "%s%d" % (col_letter(c), tr + 1)
                 ws.write_formula(tr, c, "=SUM(%s%d:%s%d)" % (col_letter(c), r0 + 2, col_letter(c), last + 1),
                                  fmt["total"], value)
