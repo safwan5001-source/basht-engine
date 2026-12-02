@@ -151,6 +151,61 @@ test("hooks: not ours (disabled, other token/path, no agent list, '*', main in t
   const f = fakeClaw({ hooks: { enabled: false, mappings: [1] } }); const r = await run1(await sandbox(), f); assert.match(r.error, /not ours/); assert.equal(f.writes().length, 0);
 });
 
+const INTERNAL = { entries: { "session-memory": { enabled: true } } };   // what a stock OpenClaw keeps in `hooks` (its own internal hook handlers)
+test("hooks.internal (OpenClaw's own settings): preserved byte-for-byte whenever hooks is created or extended; never judged as ours; only a plain object is accepted", async () => {
+  const cur = (v) => ({ state: "value", value: v });
+  const p = planHooks(cur({ internal: INTERNAL }), ["mizan", "rawaj"]);
+  assert.equal(p.writes.length, 1); assert.equal(p.writes[0].path, "hooks"); assert.deepEqual(p.writes[0].prior, cur({ internal: INTERNAL }), "the prior is the whole object: a restore puts exactly that back");
+  assert.deepEqual(p.writes[0].value, { ...OURS(["mizan", "rawaj"]), internal: INTERNAL }); assert.notEqual(p.writes[0].value.internal, INTERNAL, "a copy, never the same object");
+  assert.deepEqual(planHooks(cur({ internal: INTERNAL }), []).writes, [], "no ids: nothing to create");
+  const q = planHooks(cur({ ...OURS(["rawaj"], []), internal: INTERNAL }), ["mizan"]);
+  assert.deepEqual(q.writes.map((w) => w.path), ["hooks.allowedAgentIds", "hooks.allowedSessionKeyPrefixes"], "an existing ours-plus-internal is extended by LEAF writes only: internal is never rewritten");
+  for (const bad of ["x", 1, null, [1], true]) assert.ok(planHooks(cur({ internal: bad }), ["mizan"]).stop, `internal=${JSON.stringify(bad)} stops`);
+  for (const h of [{ internal: INTERNAL, enabled: false }, { internal: INTERNAL, token: "literal", enabled: true, path: "/hooks", allowRequestSessionKey: true }, { ...OURS(["rawaj"], []), internal: INTERNAL, mappings: [1] }, { ...OURS(["rawaj", "main"], []), internal: INTERNAL }]) assert.ok(planHooks(cur(h), ["mizan"]).stop, "internal does not launder a foreign hooks: " + JSON.stringify(h));
+  const ctx = { known, dataDir: "/d", secrets: [] }, w = p.writes[0];
+  assert.equal(validateWrite(w, ctx), null, "the planner's own output passes the allow-list");
+  const withPrior = (value, prior) => ({ ...w, value, prior });
+  assert.match(validateWrite(withPrior({ ...w.value, internal: { entries: { x: 1 } } }, w.prior), ctx), /not the one this module creates/, "internal changed");
+  { const v = { ...w.value }; delete v.internal; assert.match(validateWrite(withPrior(v, w.prior), ctx), /not the one/, "internal dropped (it would erase OpenClaw's own settings)"); }
+  assert.match(validateWrite(withPrior(w.value, { state: "unset" }), ctx), /not the one/, "internal invented over an unset prior");
+  assert.match(validateWrite(withPrior(w.value, cur({ internal: INTERNAL, mappings: [1] })), ctx), /not the one/, "a prior with other keys is not ours to wrap");
+  assert.match(validateWrite(withPrior(w.value, cur({ internal: "x" })), ctx), /not the one/);
+  assert.match(validateWrite(withPrior({ ...w.value, extra: 1 }, w.prior), ctx), /not the one/, "an extra key next to internal");
+  { const sec = { entries: { x: { token: "abcdefghijklmnop" } } }; assert.match(validateWrite(withPrior({ ...w.value, internal: sec }, cur({ internal: sec })), ctx), /not the one/, "a secret-looking internal is never copied"); }
+  assert.equal(validateWrite({ ...w, value: { ...w.value, allowedAgentIds: ["main"] } }, ctx) !== null, true, "main in the list is still refused");
+});
+
+test("hooks.internal end to end: agents are provisioned, internal survives byte-for-byte, a second run is a no-op, the hooks write is the only one touching it", async () => {
+  const sb = await sandbox(); const f = fakeClaw({ agents: { entries: { main: { name: "BASHT" } } }, hooks: { internal: INTERNAL } }); const warns = [];
+  const r = await applyHqAgents(f.run, ENV, { info() {}, warn: (_, m) => warns.push(m) }, sb);
+  assert.equal(r.error, undefined, JSON.stringify(r)); assert.equal(r.changed, true); assert.deepEqual(r.written, ["agents.entries.mizan", "agents.entries.rawaj", "hooks"]); assert.deepEqual(warns, []);
+  assert.deepEqual(f.cfg.hooks.internal, INTERNAL); assert.equal(f.cfg.hooks.token, "${BASHT_HQ_HOOKS_TOKEN}"); assert.deepEqual(f.cfg.hooks.allowedAgentIds, ["mizan", "rawaj"]); assert.equal(f.cfg.hooks.enabled, true);
+  assert.deepEqual(f.cfg.agents.entries.main, { name: "BASHT" }); assert.equal(JSON.stringify(f.cfg).includes(TOKEN), false); assert.equal(await exists(jf(sb)), false);
+  assert.deepEqual(f.writePaths(), ["set agents.entries.mizan", "set agents.entries.rawaj", "set hooks"]);
+  const again = await run1(sb, f); assert.deepEqual({ changed: again.changed, written: again.written }, { changed: false, written: [] }, "idempotent: ours-plus-internal is accepted as ours");
+  const f2 = fakeClaw(f.cfg); const third = await run1(sb, f2, { ...ENV, BASHT_HQ_AGENTS: "mizan,rawaj,ibdaa" });
+  assert.equal(third.error, undefined, JSON.stringify(third)); assert.deepEqual(f2.writePaths().filter((x) => x.includes("hooks")), ["set hooks.allowedAgentIds"], "adding an id later rewrites only the list");
+  assert.deepEqual(f2.cfg.hooks.internal, INTERNAL);
+});
+
+test("hooks.internal: a failed write after hooks was set puts hooks back to EXACTLY {internal}; a failed validate does the same; REMOVE of every id disables ours and leaves internal", async () => {
+  const sb = await sandbox(); const f = fakeClaw({ agents: { entries: { main: { n: 1 } } }, hooks: { internal: INTERNAL } }, { failValidate: (cfg, calls) => nValidate(calls) === 2 });
+  const r = await applyHqAgents(f.run, { ...ENV, BASHT_HQ_AGENTS: "mizan" }, quiet, sb);
+  assert.match(r.error, /validate/); assert.deepEqual(f.cfg.hooks, { internal: INTERNAL }, "restored whole, internal intact"); assert.equal(await exists(jf(sb)), false);
+  const sb2 = await sandbox(); const g = fakeClaw({ agents: { entries: { main: { n: 1 } } }, hooks: { internal: INTERNAL } });
+  await applyHqAgents(g.run, { ...ENV, BASHT_HQ_AGENTS: "mizan" }, quiet, sb2);
+  const rm1 = await applyHqAgents(g.run, { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN }, quiet, sb2);
+  assert.equal(rm1.error, undefined, JSON.stringify(rm1)); assert.equal(g.cfg.hooks.enabled, false); assert.deepEqual(g.cfg.hooks.internal, INTERNAL); assert.equal(g.cfg.agents.entries.mizan, undefined);
+});
+
+test("hooks.internal: a forged journal cannot use the `internal` carve-out: wrong prior shape, changed or dropped internal, invented internal, main in the list: zero config calls", async () => {
+  const sb = await sandbox(); const f = fakeClaw({ hooks: { internal: INTERNAL } });
+  const good = { path: "hooks", value: { ...OURS(["mizan"]), internal: INTERNAL }, prior: { state: "value", value: { internal: INTERNAL } } };
+  for (const w of [{ ...good, value: { ...good.value, internal: {} } }, { ...good, prior: { state: "unset" } }, { ...good, prior: { state: "value", value: { internal: INTERNAL, other: 1 } } }, { ...good, value: { ...good.value, allowedAgentIds: ["main"] } }, { ...good, value: { ...good.value, token: "literal" } }]) {
+    await forge(sb, [w]); const r = await applyHqAgents(f.run, {}, quiet, sb); assert.ok(r.error, JSON.stringify(w)); assert.equal(f.writes().length, 0, "zero writes for a forged journal"); await rm(jf(sb), { force: true });
+  }
+});
+
 test("finding 9: REMOVE of the LAST id never leaves an empty allowedAgentIds on enabled hooks: hooks.enabled=false instead (and back again on rollback)", async () => {
   const sb = await sandbox(); const cfg = { agents: { entries: { main: { n: 1 }, mizan: ENTRY() } }, hooks: OURS(["mizan"]) };
   const renv = { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN };

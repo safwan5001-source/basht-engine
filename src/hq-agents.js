@@ -151,7 +151,10 @@ export function pathKind(path, known) {
   return null;
 }
 const priorOk = (p) => isObj(p) && ((p.state === "unset" && Object.keys(p).length === 1) || (p.state === "value" && Object.keys(p).length === 2 && p.value !== undefined));
-const hooksWholeOk = (v, known) => isObj(v) && Object.keys(v).sort().join() === "allowRequestSessionKey,allowedAgentIds,allowedSessionKeyPrefixes,defaultSessionKey,enabled,path,token" && v.enabled === true && v.token === HOOKS_REF && v.path === "/hooks" && v.allowRequestSessionKey === true
+// OpenClaw keeps its OWN internal-hook settings (e.g. hooks.internal.entries.session-memory) in the same `hooks` object. They are not ours and never become ours: a whole-object write may carry
+// `internal` ONLY as an unchanged copy of what the prior held (anything else, or an `internal` the prior did not have, is refused), and a restore puts the prior back whole, `internal` included.
+const hooksWholeOk = (v, known, internal) => isObj(v) && Object.keys(v).filter((k) => k !== "internal").sort().join() === "allowRequestSessionKey,allowedAgentIds,allowedSessionKeyPrefixes,defaultSessionKey,enabled,path,token"
+  && Object.hasOwn(v, "internal") === (internal !== undefined) && (internal === undefined || sameJson(v.internal, internal)) && v.enabled === true && v.token === HOOKS_REF && v.path === "/hooks" && v.allowRequestSessionKey === true
   && v.defaultSessionKey === "hook:hq:unbound" && strList(v.allowedAgentIds, { max: 20, item: HID_ITEM }) && v.allowedAgentIds.length > 0 && v.allowedAgentIds.every((x) => known.has(x) && !PROTECTED.includes(x)) && sameJson(v.allowedSessionKeyPrefixes, ["hook:hq:"]);
 const idsListOk = (v) => strList(v, { max: 200, item: HID_ITEM }) && !v.includes("*") && !v.some((x) => x.toLowerCase().replace(/[^a-z0-9]/g, "") === "main");   // "Main" / "m-a-i-n" must not slip past an exact compare
 /** null when the write is one this module could have produced; else the reason. Used on the planner's own output AND on every journal entry at replay. */
@@ -173,7 +176,9 @@ export function validateWrite(w, ctx) {
       if (unset) return w.value === null && !pU && toolValueOk(k.key, pv) ? null : "a tools field can only be unset with its prior value";
       return toolValueOk(k.key, w.value) && (pU || toolValueOk(k.key, pv)) ? null : "tool policy value malformed";
     case "suba": return !unset && strList(w.value, { max: 100, item: HID_ITEM }) && idsListOk(w.value) && (pU || (strList(pv, { max: 100, item: HID_ITEM }) && idsListOk(pv))) ? null : "subagents.allowAgents malformed";
-    case "hooks": return !unset && pU && hooksWholeOk(w.value, ctx.known) ? null : "hooks value is not the one this module creates";
+    case "hooks": {
+      const keep = !pU && isObj(pv) && Object.keys(pv).length === 1 && isObj(pv.internal) && plain(pv.internal, ctx.secrets) ? pv.internal : undefined;   // the prior may be OpenClaw's own `internal` and nothing else
+      return !unset && (pU || keep !== undefined) && hooksWholeOk(w.value, ctx.known, keep) ? null : "hooks value is not the one this module creates"; }
     case "hids": return !unset && !pU && idsListOk(w.value) && idsListOk(pv) ? null : "hooks.allowedAgentIds malformed (main, '*' and odd ids are refused)";
     case "hpfx": return !unset && !pU && strList(w.value, { max: 50, item: PFX_ITEM }) && strList(pv, { max: 50, item: PFX_ITEM }) ? null : "hooks.allowedSessionKeyPrefixes malformed";
     case "hen": return !unset && w.value === false && !pU && pv === true ? null : "hooks.enabled may only go from true to false";
@@ -250,7 +255,13 @@ export function planAgent(id, spec, cur, ws, model, fallbacks, log = {}) {
 export function planHooks(cur, ids, remove = [], log = {}) {
   if (!cur || cur.state === "error") return { stop: `hooks could not be read (${cur?.why ?? "no answer"})` };
   if (cur.state === "unset") return ids.length ? { writes: [{ path: "hooks", value: { enabled: true, token: HOOKS_REF, path: "/hooks", allowRequestSessionKey: true, defaultSessionKey: "hook:hq:unbound", allowedAgentIds: [...ids], allowedSessionKeyPrefixes: ["hook:hq:"] }, prior: cur }] } : { writes: [] };
-  const h = cur.value; if (!isObj(h)) return { stop: "hooks is not a JSON object" };
+  const h0 = cur.value; if (!isObj(h0)) return { stop: "hooks is not a JSON object" };
+  // `internal` is OpenClaw's own (internal hook handlers such as session-memory): preserved untouched, never judged as ours. Only a plain object is accepted there.
+  const hasInternal = Object.hasOwn(h0, "internal"), { internal, ...h } = h0;
+  if (hasInternal && !isObj(internal)) return { stop: "hooks.internal is not a plain object: merge by hand" };
+  if (hasInternal && Object.keys(h).length === 0) {   // nothing but OpenClaw's own settings: create ours next to them (prior = the whole object, so a restore puts exactly that back)
+    return ids.length ? { writes: [{ path: "hooks", value: { enabled: true, token: HOOKS_REF, path: "/hooks", allowRequestSessionKey: true, defaultSessionKey: "hook:hq:unbound", allowedAgentIds: [...ids], allowedSessionKeyPrefixes: ["hook:hq:"], internal: structuredClone(internal) }, prior: cur }] } : { writes: [] };
+  }
   if (!ids.length && h.enabled === false && h.token === HOOKS_REF && h.path === "/hooks") return { writes: [] };   // a REMOVE-only run after this module itself disabled hooks (the last id left): nothing to do, no noise on every start
   if (h.enabled !== true || h.token !== HOOKS_REF || h.path !== "/hooks" || h.allowRequestSessionKey !== true) return { stop: "hooks already configured differently (not ours, or disabled): merge by hand" };
   if (h.defaultSessionKey !== "hook:hq:unbound" || !Object.keys(h).every((k) => ["enabled", "token", "path", "allowRequestSessionKey", "defaultSessionKey", "allowedAgentIds", "allowedSessionKeyPrefixes"].includes(k))) return { stop: "hooks has a default session key, mappings, presets or other keys this module did not create: not ours, merge by hand" };
