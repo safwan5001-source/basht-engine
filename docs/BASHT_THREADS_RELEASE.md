@@ -655,6 +655,34 @@ the owner CLI before the next):**
 | `plugins`, `gateway`, `openclaw` tools | denied by D-B4-12 | – | unchanged |
 | skill install (`openclaw skills install` via exec) / `skill_workshop` | exec: as row 1; `skill_workshop` writes skill text in the workspace, which cannot change the config by itself | none | exec: asked/blocked; a skill that later tells the agent to tamper meets the same checks |
 
+**B6-0 hardening of the approval (the owner can now see the call).** The approval the guard raises in an owner turn used to say only
+"This call may change the engine's protections (reason). Allow <tool>?". Its description is now `<that text> Flagged: <fragments> |
+Preview: <preview>`, at most **480 characters** (OpenClaw refuses over 512):
+- **Flagged:** up to 3 fragments (deduped, each at most 60 characters) of what made the guard stop the call, e.g. `openclaw plugins
+  disable basht-resume-guard`, `tools.deny`, `openclaw.json`. They are matches of the guard's own tamper pattern, a fixed vocabulary,
+  so they are shown **unredacted**: no redaction can hide them (flags between `openclaw` and its subcommand, which may carry a value,
+  show as `…`; the two words after the subcommand are redacted). For file tools they come from the content.
+- **Preview:** one printable line (control and bidi characters stripped), at most 200 characters, redacted. `exec`/`process`/`terminal`/
+  `bash`: the command, **windowed around its first tamper match** when it is long; file tools: the resolved target path(s) (as
+  OpenClaw resolves them) and the first ~80 characters of the content; `secrets`: the action and the secret **name** (never a value),
+  also for the secrets-delete ask. A preview that was cut says ` …shortened`, one that had anything hidden says ` …redacted`.
+- **Redacted before it reaches the card:** Bearer/Basic/Digest and `Authorization:` values, `Cookie:`, `sk-…`, `ghp_…`/`github_pat_…`,
+  `xox…`, AWS/Google/JWT shapes, private-key blocks (BEGIN to END; with no END only the header and up to 3 base64 lines), `NAME=value`
+  / `"name":"value"` (escaped quotes too) where the name contains KEY, TOKEN, SECRET, PASSWORD, PASS, AUTH, CREDENTIAL or COOKIE,
+  `--token|--password|--value|--strict-json VALUE`, `config set a.b.token VALUE`, `user:pass@` / `token@` in a URL, `curl -u`,
+  `mysql|psql|sshpass|ssh -p VALUE`, `openclaw secrets store set NAME VALUE`, and any 32+ character base64/hex-looking run.
+  Zero-width and bidi characters are removed before matching. A `$( … )`, a backtick or a newline is never swallowed as a value.
+  Best-effort: it hides more than it must, never less on purpose.
+- **Linear time:** the hook is synchronous, so every pattern is bounded and linear: redaction reads at most 2048 characters, and the
+  tamper scan finds exactly what the pattern `TAMPER_RE` finds, in linear time (the pattern itself is quadratic on a long run of
+  `openclaw openclaw …`; a differential test pins the two together). Regression tests run 200 KB adversarial inputs under 30 ms.
+
+A blocked call (hard block, or any run that is not an owner turn) carries **no** preview or fragment in its reason. **Log words (final
+decision, never the command or the preview):** `protection tamper (asked): <tool>` (approval requested, owner turn), `protection tamper
+(blocked): <tool>` (hard block: protected path, unreadable target) and `protection tamper (blocked (not an owner turn)): <tool>` (the
+call would be asked in an owner turn, but this run is not one). The older word `(approval)` is gone: it was logged even when the call
+was then blocked.
+
 **Mitigation (implemented, ships with the resume guard, i.e. loaded at W2 with the threads; no switch of its own):**
 `before_tool_call` in **every** session and run, before the resume logic:
 - **Where a file tool really writes** (round 5, B1). The target is resolved the way OpenClaw 2026.11.10's own tools resolve it, and
@@ -778,6 +806,14 @@ every gateway start. A variable change is a redeploy, so the §11 gate applies (
   `openclaw config validate`, then applies the D-B4-12 deny. Each value is read first and written only if different; a failed read
   or an unexpected value writes nothing; a failed write or an invalid config puts back exactly the prior values. Log lines:
   `[protection-plugins] on: applied (…)` or `already in place`, then `[agent-admin-tools] deny: …`.
+  **Idempotent (B6-0):** only the fields the switch owns are compared (guard: `enabled` `true` and `hooks.allowConversationAccess`
+  `true`; thread-tools: `enabled` `true`). OpenClaw adds fields of its own to an entry, so an entry with extra fields counts as in
+  place: nothing is written and the log says `on: already in place; nothing written` on every later start. When a write is needed it
+  is **merged** onto the current object (unknown fields kept, only the owned fields set), and a failed write or an invalid config
+  still puts back the exact prior object. A current entry (or the load paths) holding OpenClaw's `__OPENCLAW_REDACTED__` mask anywhere
+  is unreadable: the switch stops and writes nothing (a masked field is never written back). `off` is unchanged.
+  **A killed `openclaw config …` is a failure (B6-0):** the wrapper's `runCmd` reports a child killed by a signal as exit `128 + signal`
+  (137 SIGKILL, 143 SIGTERM; `signal` is still returned) instead of 0, so both switches treat it as a failed read/write.
 - **Off (rollback):** `BASHT_PROTECTION_PLUGINS=off` and `BASHT_AGENT_ADMIN_TOOLS=allow` (the exact D-B4-12 rollback), redeploy.
   The entries get `enabled:false`, and a listed plugin file with no entry (which OpenClaw loads and enables by default) gets
   `{"enabled":false}`; the load paths stay (BUG-3). A disable that fails does not undo the others (`off: INCOMPLETE …` in the log).
