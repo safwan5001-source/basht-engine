@@ -24,7 +24,7 @@ import { join, resolve } from 'node:path';
 import { approvalSecret, approvalPhrase, readSecret, resolveCode, tenantOf, macEqual } from './daftra-auth.mjs';
 import { createProposal } from './daftra-proposal.mjs';
 import { proposeDuplicate } from './daftra-duplicate.mjs';
-import { executeProposal, resolveProposal, WriteRefused } from './daftra-write.mjs';
+import { executeProposal, resolveProposal, WriteRefused, hqGuardMarkerPath } from './daftra-write.mjs';
 import { acquireLock, loadProposal, readLedger, updateProposal, ledgerDir, stateForHash } from './daftra-ledger.mjs';
 import { publicProposal, safeText } from './daftra-public.mjs';
 import { reviewLines } from './daftra-approve.mjs';
@@ -273,12 +273,22 @@ export function createBrokerService(options = {}) {
     index.set(id, entry); indexBytes += entry.bytes;
     if (p.status === 'DECLINED' && p.request_hash) declined.set(p.request_hash, (Date.parse(p.approved_at) || entry.created) + declineTtlMs);
   }
+  // Returns true when the entry now mirrors the file (or the file is gone). A read/parse error is NOT taken as "gone": the entry is
+  // kept (or, at boot, created) as AMBIGUOUS + unreadable, so the HQ sibling scan still sees it and blocks (fail closed) and prune()
+  // never deletes it; the next successful refresh restores the real state.
   async function indexRefresh(id) {
+    const file = join(proposalsDir(), id + '.json');
     try {
-      const file = join(proposalsDir(), id + '.json');
       const [raw, st] = await Promise.all([readFile(file, 'utf8'), stat(file)]);
       indexSet(id, JSON.parse(raw), st.size);
-    } catch { const prev = index.get(id); if (prev) { indexBytes -= prev.bytes; index.delete(id); } }
+      return true;
+    } catch (e) {
+      const prev = index.get(id);
+      if (e?.code === 'ENOENT') { if (prev) { indexBytes -= prev.bytes; index.delete(id); } return true; }
+      if (prev) { prev.status = 'AMBIGUOUS'; prev.unreadable = true; }
+      else index.set(id, { created: now(), expires: 0, status: 'AMBIGUOUS', bytes: 0, hash: undefined, unreadable: true });
+      return false;
+    }
   }
   async function indexLoad() {
     index.clear(); indexBytes = 0;
@@ -294,7 +304,10 @@ export function createBrokerService(options = {}) {
     const t = now();
     for (const [h, until] of declined) if (until < t) declined.delete(h);
     for (const [id, e] of [...index]) {
-      const dead = (TRANSIENT.has(e.status) || (e.status === 'READY_FOR_APPROVAL' && e.expires < t)) && t > e.expires + 5 * 60_000;
+      // never delete a proposal that was sent without a recorded outcome (or whose file could not be read), whatever its age or
+      // BROKER_RETAIN_DAYS: it is the evidence the operator resolves, and the HQ effect-class guard blocks on it
+      if (e.status === 'SUBMITTING' || e.status === 'AMBIGUOUS' || e.unreadable) continue;
+      const dead =(TRANSIENT.has(e.status) || (e.status === 'READY_FOR_APPROVAL' && e.expires < t)) && t > e.expires + 5 * 60_000;
       const old = t - e.created > retainMs;
       if (dead || old) await removeProposal(id);
     }
@@ -645,19 +658,28 @@ export function createBrokerService(options = {}) {
   // before the lock is released, and every later check reports it as SUBMITTING until its decide() has finished and the index carries
   // its durable state. Two different proposals of one kind can therefore never both pass (single broker process: the volume is
   // mounted on this service only).
-  const executing = new Map();                                      // proposal id -> type, admitted past the sibling check
+  // Review r6: an entry stays in `executing` when its decide() ended but the index refresh failed (the durable state is unknown):
+  // it is then marked `settled` and dropped only once a later refresh succeeds (fail closed, never forgotten).
+  const executing = new Map();                                      // proposal id -> { type, settled }, admitted past the sibling check
   const SIBLING_LIVE = new Set(['READY_FOR_APPROVAL', 'SUBMITTING', 'AMBIGUOUS']);
   let siblingLock = Promise.resolve();
   function admitSiblings(self) {
     const run = siblingLock.then(async () => {
       const out = [];
-      for (const [id, type] of executing) if (id !== self.id) out.push({ id, type, status: 'SUBMITTING' });
-      for (const [id, e] of [...index]) {
-        if (id === self.id || executing.has(id) || !SIBLING_LIVE.has(e.status)) continue;
-        try { const q = await loadProposal(id, brokerEnv); if (q.status === 'SUBMITTING' || q.status === 'AMBIGUOUS') out.push({ id, type: q.type, status: q.status }); }
-        catch { if (e.status !== 'READY_FOR_APPROVAL') out.push({ id, type: null, status: e.status }); }
+      for (const [id, x] of [...executing]) {
+        if (id === self.id) continue;
+        if (x.settled && await indexRefresh(id)) { executing.delete(id); continue; }   // durable state readable now: the index scan below decides
+        out.push({ id, type: x.type, status: 'SUBMITTING' });
       }
-      executing.set(self.id, self.type);                            // admitted: later checks see it until its decide() ends
+      for (const [id] of [...index]) {
+        if (id === self.id || executing.has(id)) continue;
+        if (index.get(id)?.unreadable) await indexRefresh(id);    // retry a transient read error before judging it
+        const e = index.get(id);
+        if (!e || !SIBLING_LIVE.has(e.status)) continue;
+        try { const q = await loadProposal(id, brokerEnv); if (q.status === 'SUBMITTING' || q.status === 'AMBIGUOUS') out.push({ id, type: q.type, status: q.status }); }
+        catch { if (e.status !== 'READY_FOR_APPROVAL') out.push({ id, type: null, status: e.status }); }   // type unknown: the guard blocks every class
+      }
+      executing.set(self.id, { type: self.type, settled: false });  // admitted: later checks see it until its decide() ends
       return out;
     });
     siblingLock = run.catch(() => {});
@@ -729,7 +751,12 @@ export function createBrokerService(options = {}) {
         await resolveProposal({ id, created, recordId: recordId || undefined, code: resolveCode(brokerEnv, id, created), actor }, { env: brokerEnv });
       } catch (e) { return htmlA(res, 409, 'Refused', '<div class="bad">Refused (' + esc(e.code ?? 'error') + '): ' + esc(scrub(e.message)) + '</div>'); }
       return htmlA(res, 200, 'Recorded', '<div class="ok">Recorded. / تم التسجيل</div><a href="/console">← Back</a>');
-    } finally { busy.delete(id); await indexRefresh(id).catch(() => {}); executing.delete(id); }   // the index now carries the durable state
+    } finally {
+      busy.delete(id);
+      const durable = await indexRefresh(id).catch(() => false);
+      if (durable) executing.delete(id);                            // the index now carries the durable state
+      else if (executing.has(id)) executing.get(id).settled = true; // fail closed: keep reporting it until a refresh succeeds
+    }
   }
 
   async function handleConsole(req, res) {
@@ -860,6 +887,13 @@ export function createBrokerService(options = {}) {
     if (!configured) log({ level: 'warn', msg: 'SERVICE NOT CONFIGURED: writes impossible', issues });
     else if (!writesEnabled()) log({ level: 'info', msg: 'writes are DISABLED (DAFTRA_WRITES_ENABLED is not 1)' });
     await auth.ready();
+    if (configured) {
+      // review r6: mark the ledger as HQ-guarded so the direct execute paths (daftra-cli / socket broker) refuse on this volume;
+      // a failure to write the marker while HQ is on is fatal (the guard could otherwise be bypassed from a shell)
+      const marker = hqGuardMarkerPath(brokerEnv);
+      if (hq) { mkdirSync(ledgerDir(brokerEnv), { recursive: true, mode: 0o700 }); await writeFile(marker, 'broker-service HQ guard\n', { mode: 0o600 }); }
+      else await unlink(marker).catch(() => {});
+    }
     if (configured) { await indexLoad(); await prune(); try { await ensureAuditHead(); } catch (e) { if (e.code === 'AUDIT_TAMPERED') log({ level: 'error', msg: 'audit chain failed verification: approvals are refused until the audit file is investigated' }); } }
     if (env.OPERATOR_STATE_RESET === '1') {
       // Break-glass: ALWAYS clears lock counters (never the replay high-water mark); a corrupt state file is replaced as well.

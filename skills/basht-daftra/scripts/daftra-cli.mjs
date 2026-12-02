@@ -22,7 +22,7 @@ import { reconcileClientPayments } from './daftra-reconcile.mjs';
 import { ACTION_TYPES } from './daftra-finance-preflight.mjs';
 import { createProposal } from './daftra-proposal.mjs';
 import { proposeDuplicate, DUP_SOURCES } from './daftra-duplicate.mjs';
-import { executeProposal, resolveProposal, WriteRefused } from './daftra-write.mjs';
+import { executeProposal, resolveProposal, WriteRefused, assertDirectExecuteAllowed } from './daftra-write.mjs';
 import { loadProposal } from './daftra-ledger.mjs';
 import { publicProposal } from './daftra-public.mjs';
 import { callBroker, BrokerRefused } from './daftra-broker-client.mjs';
@@ -272,6 +272,7 @@ async function runCommand(argv, { env = process.env, fetcher = fetch, sleep, bro
     }
     case 'execute': {
       if (!a1 || flags.phrase === undefined) throw Error('Usage: execute <proposal-id> --phrase "APPROVE ..." [--actor name]');
+      assertDirectExecuteAllowed(env);                            // HQ guards execution: only the broker console may execute
       return await executeProposal({ id: a1, phrase: flags.phrase, actor }, { env, fetcher });
     }
     case 'resolve': {
