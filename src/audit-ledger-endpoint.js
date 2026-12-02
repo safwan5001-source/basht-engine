@@ -14,13 +14,23 @@
 //   * POST /internal/v1/audit-ledger only, JSON body {method, params} of at most 4 KiB.
 //   * Request signature (HMAC-SHA256, key BASHT_AUDIT_LEDGER_SECRET, rotation: BASHT_AUDIT_LEDGER_SECRET_PREVIOUS is accepted too):
 //       x-basht-ledger-caller   ^[a-z][a-z0-9-]{1,31}$           (signed; the per-caller rate limit key)
-//       x-basht-ledger-ts       unix ms, within +-60 s, not before this process started
+//       x-basht-ledger-ts       unix ms (^[1-9][0-9]{12,15}$; the RAW header string is what is signed), within +-60 s, not before
+//                               this process started
 //       x-basht-ledger-nonce    ^[A-Za-z0-9_-]{16,64}$, single use (replay cache)
 //       x-basht-ledger-signature hex HMAC of "basht-ledger-v1\nPOST\n<path>\n<caller>\n<ts>\n<nonce>\n<sha256hex(body)>"
 //     compared in constant time.
 //   * method whitelist (audit.activity.list, audit.run.inspect) and CLOSED params (the link's own validators, src/gateway-link.js
 //     AUDIT_LINK_METHODS: one agentId, one runId, kind tool_action, `after`, limit 1..200; inspect by runId only).
-//   * per-peer pre-auth and per-caller rate limits, a small concurrency cap.
+//   * data minimisation (review r6): `agentId` must be one of the configured HQ agent ids (BASHT_AUDIT_LEDGER_AGENTS, else
+//     BASHT_HQ_AGENTS + main; none => every activity read is refused, 403 LEDGER_AGENT_NOT_ALLOWED), and the gateway's answer is
+//     PROJECTED to exactly the fields the broker's correlator reads (broker/hq/lib/hq-attestation.mjs createAuditCorrelator):
+//       activity: events[].{eventType, eventId, sequence, occurredAt, kind, action, status, agentId, runId, toolCallId, toolName, sessionKey}
+//       inspect : identity.{state, context.{runId, agentPrincipal.{kind, principalRef}}} (a principal outside the agent list => unknown)
+//     with a response size cap (LEDGER_MAX_RESPONSE; larger => 502 LEDGER_RESPONSE_TOO_LARGE). Anything else is dropped.
+//   * per-peer pre-auth and per-caller rate limits, a small concurrency cap, at most LEDGER_MAX_CONNECTIONS open sockets.
+//   * port: must differ (numerically) from PORT, INTERNAL_GATEWAY_PORT (18789) and the exec-sandbox sshd port (BASHT_SBX_PORT, 2222),
+//     else the endpoint is OFF. If its listener cannot bind, the wrapper exits non-zero (src/server.js: fail closed, so no other
+//     same-uid process can hold the port and answer in its place).
 //   * fails closed: no secret => 503 LEDGER_NOT_CONFIGURED; link absent/down => 503 LEDGER_LINK_DOWN; timeout => 503 LEDGER_TIMEOUT.
 //     The broker turns any non-200 into AUDIT_UNAVAILABLE (fail closed, 503 to the agent).
 //   * every answer after authentication carries x-basht-ledger-response-signature: hex HMAC (the key that verified the request) of
@@ -37,13 +47,16 @@ export const LEDGER_RESPONSE_SPEC = "basht-ledger-resp-v1";
 export const LEDGER_MAX_BODY = 4 * 1024;
 export const LEDGER_MAX_SKEW_MS = 60_000;
 export const LEDGER_DEFAULT_PORT = 8091;
+export const LEDGER_MAX_RESPONSE = 512 * 1024;
+export const LEDGER_MAX_CONNECTIONS = 64;
 export const LEDGER_HEADERS = Object.freeze({
   caller: "x-basht-ledger-caller", ts: "x-basht-ledger-ts", nonce: "x-basht-ledger-nonce",
   signature: "x-basht-ledger-signature", response: "x-basht-ledger-response-signature",
 });
 const CALLER_RE = /^[a-z][a-z0-9-]{1,31}$/;
 const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
-const TS_RE = /^[0-9]{1,16}$/;
+const TS_RE = /^[1-9][0-9]{12,15}$/;   // canonical unix ms only: no leading zero, sign, exponent or padding (review r6)
+const AGENT_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/;
 const SIG_RE = /^[0-9a-f]{64}$/;
 // Headers that only a proxy/edge adds; a private-network call never carries them.
 const EDGE_HEADER = /^(x-forwarded-.*|forwarded|x-real-ip|x-railway-.*|cf-.*|true-client-ip|x-envoy-.*|x-request-start|via)$/;
@@ -77,13 +90,50 @@ export function auditLedgerConfigFromEnv(env = process.env) {
     const n = Number(portRaw);
     if (Number.isSafeInteger(n) && n > 0 && n < 65536) port = n; else issues.push("BASHT_AUDIT_LEDGER_PORT is not a port: using " + LEDGER_DEFAULT_PORT);
   }
-  if (String(port) === String(env.PORT ?? "8080")) { issues.push("BASHT_AUDIT_LEDGER_PORT must differ from PORT (the public port): the audit-ledger endpoint is OFF"); secrets.length = 0; }
+  // review r6: compare NUMERICALLY ("08080" is 8080) against every port this container already serves
+  const portOf = (v, dflt) => { const n = Number(String(v ?? dflt).trim()); return Number.isSafeInteger(n) && n > 0 && n < 65536 ? n : Number(dflt); };
+  const taken = [["PORT (the public port)", portOf(env.PORT, 8080)], ["INTERNAL_GATEWAY_PORT (the gateway)", portOf(env.INTERNAL_GATEWAY_PORT, 18789)],
+    ["BASHT_SBX_PORT (the exec sandbox sshd)", portOf(env.BASHT_SBX_PORT, 2222)]];
+  for (const [what, p] of taken) if (port === p) { issues.push(`BASHT_AUDIT_LEDGER_PORT must differ from ${what}: the audit-ledger endpoint is OFF`); secrets.length = 0; }
   const hosts = new Set();
   const add = (h) => { const v = String(h ?? "").trim().toLowerCase().replace(/:\d+$/, ""); if (v) hosts.add(v); };
   add(env.RAILWAY_PRIVATE_DOMAIN);
   for (const h of String(env.BASHT_AUDIT_LEDGER_HOSTS ?? "").split(",")) add(h);
   if (secrets.length && hosts.size === 0) issues.push("no private Host is configured (RAILWAY_PRIVATE_DOMAIN / BASHT_AUDIT_LEDGER_HOSTS): the audit-ledger endpoint refuses every request");
-  return { enabled: secrets.length > 0, secrets, port, hosts, issues };
+  // review r6: the agent ids whose activity may be read. Explicit list, else the HQ team (BASHT_HQ_AGENTS) plus main (the broker also
+  // attests main's calls). An invalid id is ignored (and reported); an empty list refuses every activity read (fail closed).
+  const agents = new Set();
+  const explicit = set(env.BASHT_AUDIT_LEDGER_AGENTS);
+  const ids = explicit ? String(env.BASHT_AUDIT_LEDGER_AGENTS).split(",") : [...String(env.BASHT_HQ_AGENTS ?? "").split(","), ...(set(env.BASHT_HQ_AGENTS) ? ["main"] : [])];
+  for (const raw of ids) { const id = raw.trim(); if (!id) continue; if (AGENT_ID_RE.test(id)) agents.add(id); else issues.push(`${explicit ? "BASHT_AUDIT_LEDGER_AGENTS" : "BASHT_HQ_AGENTS"} holds an invalid agent id: it is ignored`); }
+  if (secrets.length && agents.size === 0) issues.push("no HQ agent id is configured (BASHT_AUDIT_LEDGER_AGENTS, or BASHT_HQ_AGENTS): the audit-ledger endpoint refuses every activity read");
+  return { enabled: secrets.length > 0, secrets, port, hosts, agents, issues };
+}
+
+// Review r6 data minimisation: only what the broker's correlator reads leaves the wrapper (primitive values, bounded strings).
+const ACTIVITY_FIELDS = ["eventType", "eventId", "sequence", "occurredAt", "kind", "action", "status", "agentId", "runId", "toolCallId", "toolName", "sessionKey"];
+const MAX_FIELD = 512;
+const prim = (v) => (typeof v === "string" ? (v.length <= MAX_FIELD ? v : undefined) : (typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean" ? v : undefined);
+const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+/** The projected answer, or null when the gateway's answer does not have the documented shape (=> 502, fail closed). */
+export function projectLedgerResult(method, result, { agents, limit }) {
+  if (!isObj(result)) return null;
+  if (method === "audit.activity.list") {
+    if (!Array.isArray(result.events)) return null;
+    const events = [];
+    for (const e of result.events.slice(0, limit)) {
+      if (!isObj(e)) continue;
+      if (!agents.has(e.agentId)) continue;                       // never another agent's rows, whatever the gateway returned
+      const o = {}; for (const k of ACTIVITY_FIELDS) { const v = prim(e[k]); if (v !== undefined) o[k] = v; }
+      events.push(o);
+    }
+    return { events };
+  }
+  const id = isObj(result.identity) ? result.identity : null;
+  const state = typeof id?.state === "string" && id.state.length <= 40 ? id.state : "unknown";
+  const ctx = isObj(id?.context) ? id.context : null; const ap = isObj(ctx?.agentPrincipal) ? ctx.agentPrincipal : null;
+  if (state !== "present" || !ctx || !ap || !agents.has(ap.principalRef)) return { identity: { state: state === "present" ? "unknown" : state } };
+  return { identity: { state, context: { runId: prim(ctx.runId), agentPrincipal: { kind: prim(ap.kind), principalRef: ap.principalRef } } } };
 }
 
 function readBody(req, limit) {
@@ -116,9 +166,10 @@ function windowLimiter({ perMin, now, maxKeys = 2000 }) {
  *   getLink(): the wrapper's gateway link (src/gateway-link.js, created with `auditLedger: true`), or null when it is off.
  * Returns { handle(req, res) } for a node http server.
  */
-export function createAuditLedgerEndpoint({ secrets = [], getLink = () => null, allowedHosts = [], log = null, now = Date.now,
-  ratePerMin = 300, peerPerMin = 600, maxInflight = 8, timeoutMs = 4000, maxSkewMs = LEDGER_MAX_SKEW_MS, replayMax = 20_000 } = {}) {
+export function createAuditLedgerEndpoint({ secrets = [], getLink = () => null, allowedHosts = [], agents: agentList = [], log = null, now = Date.now,
+  ratePerMin = 300, peerPerMin = 600, maxInflight = 8, timeoutMs = 4000, maxSkewMs = LEDGER_MAX_SKEW_MS, replayMax = 20_000, maxResponse = LEDGER_MAX_RESPONSE } = {}) {
   const keys = secrets.filter((s) => typeof s === "string" && s.length >= 32);
+  const agents = new Set([...agentList].filter((a) => typeof a === "string" && AGENT_ID_RE.test(a)));
   const hosts = new Set([...allowedHosts].map((h) => String(h).toLowerCase()));
   const startedAt = now();
   const replay = new Map(); // nonce -> expiry
@@ -163,24 +214,27 @@ export function createAuditLedgerEndpoint({ secrets = [], getLink = () => null, 
     try { raw = await readBody(req, LEDGER_MAX_BODY); }
     catch (e) { return send(res, e.status === 413 ? 413 : 400, { ok: false, code: e.status === 413 ? "LEDGER_BODY_TOO_LARGE" : "LEDGER_BAD_REQUEST" }); }
     const ts = Number(tsRaw);
-    const key = matchingKey(keys, ledgerCanonical({ caller, ts, nonce, body: raw }), sig);
+    const key = matchingKey(keys, ledgerCanonical({ caller, ts: tsRaw, nonce, body: raw }), sig);   // the RAW header string is signed
     if (!key) { note("LEDGER_AUTH_INVALID", { peer: peerHash(peer) }); return send(res, 401, { ok: false, code: "LEDGER_AUTH_INVALID" }); }
     // authenticated from here on: answers are signed (with the key that verified the request) and bound to this nonce
     const auth = { nonce, key };
     if (Math.abs(now() - ts) > maxSkewMs || ts < startedAt - 1000) { note("LEDGER_AUTH_STALE", { caller }); return send(res, 401, { ok: false, code: "LEDGER_AUTH_STALE" }, auth); }
-    if (!useNonce(nonce)) { note("LEDGER_AUTH_REPLAY", { caller }); return send(res, 401, { ok: false, code: "LEDGER_AUTH_REPLAY" }); }
+    if (!useNonce(nonce)) { note("LEDGER_AUTH_REPLAY", { caller }); return send(res, 401, { ok: false, code: "LEDGER_AUTH_REPLAY" }, auth); }
     if (!callerOk(caller)) { note("LEDGER_RATE_LIMITED", { caller }); return send(res, 429, { ok: false, code: "LEDGER_RATE_LIMITED" }, auth); }
     let msg; try { msg = JSON.parse(raw.toString("utf8")); } catch { return send(res, 400, { ok: false, code: "LEDGER_BAD_REQUEST" }, auth); }
     if (!msg || typeof msg !== "object" || Array.isArray(msg) || Object.keys(msg).sort().join(",") !== "method,params") return send(res, 400, { ok: false, code: "LEDGER_BAD_REQUEST" }, auth);
     const { method, params } = msg;
     if (typeof method !== "string" || !AUDIT_LINK_METHODS.has(method)) { note("LEDGER_METHOD_NOT_ALLOWED", { caller }); return send(res, 403, { ok: false, code: "LEDGER_METHOD_NOT_ALLOWED" }, auth); }
     if (!validAuditParams(method, params)) { note("LEDGER_BAD_PARAMS", { caller, method }); return send(res, 400, { ok: false, code: "LEDGER_BAD_PARAMS" }, auth); }
+    if (method === "audit.activity.list" && !agents.has(params.agentId)) { note("LEDGER_AGENT_NOT_ALLOWED", { caller, method }); return send(res, 403, { ok: false, code: "LEDGER_AGENT_NOT_ALLOWED" }, auth); }
     const link = getLink();
     if (!link || !link.isUp()) { note("LEDGER_LINK_DOWN", { caller, method }); return send(res, 503, { ok: false, code: "LEDGER_LINK_DOWN" }, auth); }
     if (inflight >= maxInflight) return send(res, 503, { ok: false, code: "LEDGER_BUSY" }, auth);
     inflight += 1;
     try {
-      const result = await link.request(method, params, { timeoutMs });
+      const result = projectLedgerResult(method, await link.request(method, params, { timeoutMs }), { agents, limit: params.limit ?? 1 });
+      if (!result) { note("LEDGER_GATEWAY_ERROR", { caller, method, shape: "unexpected" }); return send(res, 502, { ok: false, code: "LEDGER_GATEWAY_ERROR" }, auth); }
+      if (Buffer.byteLength(JSON.stringify({ ok: true, result })) > maxResponse) { note("LEDGER_RESPONSE_TOO_LARGE", { caller, method }); return send(res, 502, { ok: false, code: "LEDGER_RESPONSE_TOO_LARGE" }, auth); }
       return send(res, 200, { ok: true, result }, auth);
     } catch (err) {
       const code = err?.code === "link_down" ? "LEDGER_LINK_DOWN" : err?.code === "timeout" ? "LEDGER_TIMEOUT"
@@ -198,6 +252,7 @@ export function startAuditLedgerServer({ endpoint, port = LEDGER_DEFAULT_PORT, h
   const server = http.createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, endpoint.handle);
   server.keepAliveTimeout = 5_000;
   server.maxHeadersCount = 40;
+  server.maxConnections = LEDGER_MAX_CONNECTIONS;                 // review r6: unauthenticated idle sockets cannot pile up
   server.on("clientError", (_err, socket) => { try { socket.destroy(); } catch { /* ignore */ } });
   return new Promise((resolve, reject) => {
     server.once("error", reject);

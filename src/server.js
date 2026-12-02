@@ -785,8 +785,15 @@ const BASHT_THREADS_ON = threadsEnabled(process.env);
 // the two closed audit reads (audit.activity.list, audit.run.inspect) for the broker's attestation correlation; nothing else changes.
 const AUDIT_LEDGER = auditLedgerConfigFromEnv(process.env);
 for (const issue of AUDIT_LEDGER.issues) log.warn("audit-ledger", issue);
-delete process.env.BASHT_AUDIT_LEDGER_SECRET; // never inherited by the gateway, its tools or CLI children
+// Removed from process.env so that it is NOT INHERITED by the gateway, its tools or CLI children (they are spawned with a copy of
+// process.env). This does NOT remove it from the kernel's copy of this process's initial environment: /proc/<wrapper-pid>/environ
+// still holds it and is readable by any process running as the SAME uid. The claim "main's exec cannot read the ledger secret" therefore
+// holds only with BASHT_MAIN_EXEC_SANDBOX=1 (main's exec runs as a separate, unprivileged user: docs/HQ-MAIN-EXEC-SANDBOX.md); hence
+// the warning below when the ledger is on without it (review r6).
+delete process.env.BASHT_AUDIT_LEDGER_SECRET;
 delete process.env.BASHT_AUDIT_LEDGER_SECRET_PREVIOUS;
+if (AUDIT_LEDGER.enabled && process.env.BASHT_MAIN_EXEC_SANDBOX !== "1")
+  log.warn("audit-ledger", "WARNING: BASHT_AUDIT_LEDGER_SECRET is set but BASHT_MAIN_EXEC_SANDBOX is not 1: the secret stays readable from /proc/<wrapper-pid>/environ by any same-uid process, including main's exec; enable the exec sandbox (docs/HQ-MAIN-EXEC-SANDBOX.md)");
 const pendingLink = createGatewayLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log, threads: BASHT_THREADS_ON, auditLedger: AUDIT_LEDGER.enabled });
 // Owner review #3 (item 1): the readiness gate. With the flag on, the thread routes and capability ids exist only while the last pass
 // verified every protection (src/threads-protection.js says exactly what a pass reads). Its only gateway RPCs are config.get and
@@ -842,12 +849,19 @@ let auditLedgerServer = null;
 if (AUDIT_LEDGER.enabled) {
   if (!appBridge) log.warn("audit-ledger", "BASHT_AUDIT_LEDGER_SECRET is set but the gateway link is off (BASHT_APP_TOKEN unset or too short): every ledger request is refused (503 LEDGER_LINK_DOWN)");
   const endpoint = createAuditLedgerEndpoint({
-    secrets: AUDIT_LEDGER.secrets, allowedHosts: AUDIT_LEDGER.hosts, log, getLink: () => gatewayLink,
+    secrets: AUDIT_LEDGER.secrets, allowedHosts: AUDIT_LEDGER.hosts, agents: AUDIT_LEDGER.agents, log, getLink: () => gatewayLink,
     ratePerMin: Number(process.env.BASHT_AUDIT_LEDGER_RATE_PER_MIN) > 0 ? Number(process.env.BASHT_AUDIT_LEDGER_RATE_PER_MIN) : 300,
   });
   startAuditLedgerServer({ endpoint, port: AUDIT_LEDGER.port, host: process.env.BASHT_AUDIT_LEDGER_BIND || "::" })
     .then((srv) => { auditLedgerServer = srv; log.info("audit-ledger", `internal audit-ledger endpoint listening on port ${AUDIT_LEDGER.port} (private network only)`); })
-    .catch((err) => log.error("audit-ledger", `audit-ledger endpoint could not listen: ${err?.code || err?.message}`));
+    // review r6: fail closed. A ledger that is configured but not listening would leave the port free for any same-uid process to
+    // bind and answer the broker (it still needs the secret to sign, but the secret is readable without the exec sandbox): exit
+    // non-zero, stopping the gateway first, so the platform restarts the service and the operator sees the error.
+    .catch(async (err) => {
+      log.error("audit-ledger", `audit-ledger endpoint could not listen on port ${AUDIT_LEDGER.port}: ${err?.code || err?.message}; exiting (fail closed)`);
+      try { await stopGatewayProcess({ graceMs: 5_000 }); } catch { /* exiting anyway */ }
+      process.exit(1);
+    });
 }
 else app.use("/app/v1", (_req, res) => res.status(404).json({ ok: false, error: "not_enabled" }));
 

@@ -17,7 +17,9 @@ import { config, getOne } from './daftra-readonly.mjs';
 import { ACTION_TYPES, hashRequest, assertBodyShape } from './daftra-finance-preflight.mjs';
 import { collectChecks } from './daftra-proposal.mjs';
 import { approvalSecret, approvalPhrase, resolveCode, macEqual } from './daftra-auth.mjs';
-import { acquireLock, forceUnlock, appendLedger, readLedger, loadProposal, updateProposal, isBlockedByLedger, proposalWasUsed, stateForHash, writesInLastHour } from './daftra-ledger.mjs';
+import { acquireLock, forceUnlock, appendLedger, readLedger, loadProposal, updateProposal, isBlockedByLedger, proposalWasUsed, stateForHash, writesInLastHour, ledgerDir } from './daftra-ledger.mjs';
+import { existsSync } from 'node:fs';
+import { join as joinPath } from 'node:path';
 import { parseDecimal } from './daftra-money.mjs';
 
 // Static create endpoints, and id-bearing update endpoints (PUT) for products and product categories only.
@@ -53,6 +55,19 @@ function rejectionDetail(payload) {
 
 export class WriteRefused extends Error {
   constructor(code, message) { super(message); this.name = 'WriteRefused'; this.code = code; }
+}
+
+// BASHT HQ (review r6): when the HQ extension guards execution (R4 H4 effect-class rule, holds, control-plane effects ledger), the
+// ONLY execute path is the broker service's operator console (daftra-broker-service.mjs decide() -> hq.guardExecution). The direct
+// paths (daftra-cli.mjs `execute`, the socket broker daftra-broker.mjs `execute`) call executeProposal() without that guard or its
+// admission lock, so they are REFUSED (nothing sent) when BROKER_HQ_ENABLED=1 in their environment OR the broker service has marked
+// the ledger as HQ-guarded (HQ_GUARD_MARKER in the ledger directory, written at service start while HQ is on, removed while it is
+// off) — the marker covers a shell on the broker volume that lacks the service's env. Resolve stays available (it sends nothing).
+export const HQ_GUARD_MARKER = 'HQ_GUARDED_EXECUTION';
+export function hqGuardMarkerPath(env = process.env) { return joinPath(ledgerDir(env), HQ_GUARD_MARKER); }
+export function assertDirectExecuteAllowed(env = process.env) {
+  if (env.BROKER_HQ_ENABLED === '1' || existsSync(hqGuardMarkerPath(env)))
+    throw new WriteRefused('HQ_GUARDED_EXECUTION', 'BASHT HQ guards execution on this ledger: approve the proposal in the broker operator console (the effect-class guard and holds apply there). Nothing was sent.');
 }
 
 export function assertWriteAllowed(type, request) {

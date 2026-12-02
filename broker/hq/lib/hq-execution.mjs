@@ -59,7 +59,8 @@ export function createProposalContextStore({ dir, key }) {
 /**
  * createExecutionGuard({ cp, tenantId, contexts, preflight, legacyHolds, audit })
  * guard({ proposal, execute, siblings }) -> the executeProposal() result (plus result.hq_effect for CP-tracked ones)
- *   siblings(): [{ id, type, status }] of the other proposals of this broker (the service's index)
+ *   siblings(): [{ id, type, status }] of the other proposals of this broker (the service's index); `type: null` = unreadable
+ *   (blocks every class while SUBMITTING / AMBIGUOUS: fail closed)
  * Throws ExecutionRefused before anything is sent.
  */
 export function createExecutionGuard({ cp, tenantId, contexts, preflight, legacyHolds = 'enforce', fingerprints = 'enforce', audit = () => {}, leaseSeconds = 600 }) {
@@ -96,12 +97,19 @@ export function createExecutionGuard({ cp, tenantId, contexts, preflight, legacy
     const taskOf = async (id) => { try { return (await contexts?.read(id))?.task ?? null; } catch { return 'unreadable'; } };
     // (1) class rule over the broker's own proposals: SUBMITTING / AMBIGUOUS of the same (tenant, task, type) blocks
     const mine = ctx?.task ?? null;
+    // An unresolved sibling whose TYPE is unknown (its proposal file could not be read / authenticated: the service reports
+    // `type: null`) may be of this very class, so it BLOCKS (fail closed) before the type comparison; the operator repairs or
+    // resolves it first. Its task is unknowable too, so it blocks every task.
     for (const s of await siblings()) {
-      if (s.id === proposal.id || s.type !== proposal.type || !UNRESOLVED_STATUS.has(s.status)) continue;
-      const theirs = await taskOf(s.id);
+      if (s.id === proposal.id || !UNRESOLVED_STATUS.has(s.status)) continue;
+      const unknownType = typeof s.type !== 'string' || s.type === '';
+      if (!unknownType && s.type !== proposal.type) continue;
+      const theirs = unknownType ? 'unreadable' : await taskOf(s.id);
       if (theirs === mine || theirs === 'unreadable') {
-        audit('hq_effect_unresolved_block', { id: proposal.id, blocking: s.id, class: cls, legacy: !ctx });
-        throw new ExecutionRefused(409, 'EFFECT_UNRESOLVED', `BASHT HQ: proposal ${s.id} of the same kind (${cls}) is ${s.status === 'AMBIGUOUS' ? 'ambiguous' : 'still being sent'}; record its outcome (Resolve) before executing another one. Nothing was sent.`, { blocking: s.id });
+        audit('hq_effect_unresolved_block', { id: proposal.id, blocking: s.id, class: cls, legacy: !ctx, ...(unknownType ? { unreadable: true } : {}) });
+        throw new ExecutionRefused(409, 'EFFECT_UNRESOLVED', unknownType
+          ? `BASHT HQ: proposal ${s.id} is ${s.status === 'AMBIGUOUS' ? 'ambiguous' : 'still being sent'} and its file could not be read, so it may be of the same kind (${cls}); repair it or record its outcome (Resolve) before executing another one. Nothing was sent.`
+          : `BASHT HQ: proposal ${s.id} of the same kind (${cls}) is ${s.status === 'AMBIGUOUS' ? 'ambiguous' : 'still being sent'}; record its outcome (Resolve) before executing another one. Nothing was sent.`, { blocking: s.id });
       }
     }
     // (3) kill switch / holds

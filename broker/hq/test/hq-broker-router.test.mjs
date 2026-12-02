@@ -358,6 +358,80 @@ test('H4: two approvals of the same kind admitted concurrently (both past the si
   } finally { await c.stop(); }
 });
 
+// Review r6 (probe guard.mjs): the service reports an unresolved sibling it cannot load as `type: null`; the guard used to skip it at
+// the type comparison and send a second write. An unknown-type unresolved sibling now blocks every class.
+test('r6: guard() — an unresolved sibling of UNKNOWN type (unreadable file) blocks; a known other type does not', async () => {
+  const { createExecutionGuard } = await import('../lib/hq-execution.mjs');
+  const g = createExecutionGuard({ cp: null, tenantId: 't', contexts: { read: async () => null }, preflight: { legacyControls: async () => null }, legacyHolds: 'off', fingerprints: 'off' });
+  let sent = 0; const execute = async () => { sent++; return 'sent'; };
+  const run = (sib) => g.guard({ proposal: { id: 'B', type: 'invoice', request: {} }, execute, siblings: async () => [sib] }).then((r) => r, (e) => e.code);
+  assert.equal(await run({ id: 'A', type: 'invoice', status: 'SUBMITTING' }), 'EFFECT_UNRESOLVED');
+  for (const type of [null, undefined, '']) for (const status of ['SUBMITTING', 'AMBIGUOUS']) assert.equal(await run({ id: 'A', type, status }), 'EFFECT_UNRESOLVED', String(type) + '/' + status);
+  assert.equal(sent, 0, 'nothing was sent');
+  assert.equal(await run({ id: 'A', type: 'estimate', status: 'AMBIGUOUS' }), 'sent', 'another known kind is independent');
+  assert.equal(await run({ id: 'A', type: null, status: 'READY_FOR_APPROVAL' }), 'sent', 'an unreadable never-sent proposal does not block');
+});
+
+test('r6: an AMBIGUOUS proposal whose file becomes unreadable still blocks the next write (live and after a restart), and prune never deletes it', async () => {
+  const { writeFile: wf, readFile: rf } = await import('node:fs/promises');
+  const { ledgerDir } = await import('../../../skills/basht-daftra/scripts/daftra-ledger.mjs');
+  const env = { ...HQ_ENV, BROKER_RETAIN_DAYS: '0.0000001' };     // ~9 ms: everything not protected would be pruned
+  let c = await start({ env });
+  const base = c.base;
+  try {
+    const op = await c.operator();
+    const id = async (q) => { const r = await c.call('/v1/propose', { type: 'sales_invoice', input: inv(q) }); assert.equal(r.status, 200, r.text); return r.json.result.proposal_id; };
+    const a = await id(140);
+    c.fake.postError = new TypeError('socket hang up');
+    assert.match((await c.approve(op, a)).text, /ambiguous/i); c.fake.postError = null;
+    const posts = c.fake.posts.length;
+    const fileA = join(ledgerDir(c.service._brokerEnv), 'proposals', a + '.json');
+    const original = await rf(fileA, 'utf8');
+    await wf(fileA, '{ not json');                                         // unreadable (corrupt / torn / transient)
+    const b = await id(141);
+    const r1 = await c.approve(op, b);
+    assert.equal(r1.status, 409, r1.text); assert.match(r1.text, /EFFECT_UNRESOLVED/); assert.match(r1.text, new RegExp(a));
+    assert.equal(c.fake.posts.length, posts, 'nothing was sent');
+    await new Promise((r) => setTimeout(r, 20)); await c.service._prune();
+    assert.equal(await rf(fileA, 'utf8'), '{ not json', 'prune kept the unreadable AMBIGUOUS file');
+    await c.close();
+    c = await start({ env, base, clock: { t: c.clock.t + 120_000 } });     // boot: indexLoad meets the unreadable file
+    const op2 = await c.operator();
+    const d = await id(142);                                               // (b itself was pruned: retention is ~9 ms here)
+    const r2 = await c.approve(op2, d);
+    assert.equal(r2.status, 409, r2.text); assert.match(r2.text, /EFFECT_UNRESOLVED/);
+    assert.equal(c.fake.posts.length, 0, 'nothing was sent after the restart either');
+    await wf(fileA, original);                                             // repaired: back to a readable AMBIGUOUS
+    await new Promise((r) => setTimeout(r, 20)); await c.service._prune();
+    assert.equal((await loadProposal(a, c.service._brokerEnv)).status, 'AMBIGUOUS', 'an AMBIGUOUS proposal outlives BROKER_RETAIN_DAYS');
+    assert.match((await c.approve(op2, await id(143))).text, /EFFECT_UNRESOLVED/, 'still blocked until it is resolved');
+    assert.equal(c.fake.posts.length, 0);
+  } finally { await c.close().catch(() => {}); await rm(base, { recursive: true, force: true }); }
+});
+
+test('r6: with HQ on, the direct execute paths (daftra-cli execute, socket broker execute) are refused; the service marks the ledger', async () => {
+  const { existsSync } = await import('node:fs');
+  const { handle } = await import('../../../skills/basht-daftra/scripts/daftra-broker.mjs');
+  const { run } = await import('../../../skills/basht-daftra/scripts/daftra-cli.mjs');
+  const { hqGuardMarkerPath } = await import('../../../skills/basht-daftra/scripts/daftra-write.mjs');
+  const c = await start({ env: HQ_ENV });
+  try {
+    const p = (await c.call('/v1/propose', { type: 'sales_invoice', input: inv(150) })).json.result.proposal_id;
+    const benv = c.service._brokerEnv;
+    assert.ok(existsSync(hqGuardMarkerPath(benv)), 'the HQ service marks its ledger');
+    const { BROKER_HQ_ENABLED, ...noFlag } = benv;                         // a shell on the broker volume without the service env
+    for (const e of [benv, noFlag]) {
+      await assert.rejects(handle({ cmd: 'execute', id: p, phrase: 'APPROVE x' }, { env: e, fetcher: c.fake.fetch.bind(c.fake) }), (err) => err.code === 'HQ_GUARDED_EXECUTION');
+      const out = await run(['execute', p, '--phrase', 'APPROVE x'], { env: e, fetcher: c.fake.fetch.bind(c.fake) }).then((r) => r, (err) => ({ refused: err.code }));
+      assert.equal(out.refused ?? out.code, 'HQ_GUARDED_EXECUTION', JSON.stringify(out));
+    }
+    assert.equal(c.fake.posts.length, 0);
+    await c.close();
+    const off = await start({ env: {}, base: c.base });                    // HQ off again: the marker is removed
+    try { assert.ok(!existsSync(hqGuardMarkerPath(off.service._brokerEnv))); } finally { await off.close(); }
+  } finally { await c.close().catch(() => {}); await rm(c.base, { recursive: true, force: true }); }
+});
+
 test('H4: legacy execute path obeys holds / kill switch at approve time and fails closed when the control plane is down', async () => {
   const c = await start({ env: HQ_ENV });
   try {
