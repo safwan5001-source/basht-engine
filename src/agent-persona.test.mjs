@@ -48,6 +48,26 @@ test('persona files carry no secrets and keep the approval rule', () => {
   assert.match(agents, /explicit, per-operation approval/);
 });
 
+test("AGENTS.md carries the owner's engine-state reading guidance (2026-12-01) and a fresh workspace is seeded with it; existing files are never touched", () => {
+  const agents = fs.readFileSync(new URL('./persona/AGENTS.md', import.meta.url), 'utf8');
+  const at = agents.indexOf('## قراءة حالة المحرك (توجيه المالك، 2026-12-01)');
+  assert.ok(at > 0, 'the section heading');
+  const section = agents.slice(at);
+  for (const needle of ['exec', 'مجلد حالة المحرك', 'موافقة المالك', 'أداة automations', 'list / get / runs / status', 'أداة sessions', '`openclaw automations …`', '`openclaw models status`', '`openclaw status`', 'أداة read']) {
+    assert.ok(section.includes(needle), needle);
+  }
+  assert.equal(agents.split('قراءة حالة المحرك (توجيه المالك').length - 1, 1, 'exactly one section');
+  const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'persona-ws-'));
+  const seeded = seedPersonaFiles(fresh, { disabled: false });
+  assert.ok(seeded.created.includes('AGENTS.md'));
+  assert.ok(fs.readFileSync(path.join(fresh, 'AGENTS.md'), 'utf8').includes('قراءة حالة المحرك (توجيه المالك، 2026-12-01)'));
+  // create-if-absent: a workspace whose AGENTS.md exists keeps its own text
+  fs.writeFileSync(path.join(fresh, 'AGENTS.md'), 'my edited rules');
+  assert.ok(seedPersonaFiles(fresh, { disabled: false }).skipped.includes('AGENTS.md'));
+  assert.equal(fs.readFileSync(path.join(fresh, 'AGENTS.md'), 'utf8'), 'my edited rules');
+  fs.rmSync(fresh, { recursive: true, force: true });
+});
+
 test('defaults come only from valid env vars', () => {
   assert.deepEqual(buildAgentDefaults({}).sets, []);
   const ok = buildAgentDefaults({ OPENCLAW_DEFAULT_MODEL: 'anthropic/claude-sonnet-5-5', OPENCLAW_THINKING_DEFAULT: 'Medium' });

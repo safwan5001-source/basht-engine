@@ -285,12 +285,42 @@ export const EXEC_TOOL_RE = /^(?:exec|process|terminal|bash|power_?shell)$/;
 // --verbose, inspect|info [id] --all/--runtime/--json; skills-cli: list --json/--eligible/--verbose/--agent, info <name> --json/--agent)
 // and are not matched as such; anything else on the line is still scanned (a plugin id like basht-resume-guard still matches).
 const RO_END = String.raw`(?![-\w.])`;
-export const TAMPER_RE = new RegExp([
-  String.raw`\bopenclaw(?:\.mjs)?["']?\s+(?:[-\w=]+\s+)*?(?:config|configure|plugin|gateway|doctor|update|uninstall|reset|onboard|setup|approvals|exec-policy|hooks|daemon|service|plugins\b(?!\s+(?:list|inspect|info)${RO_END})|skills\b(?!\s+(?:list|info)${RO_END})|secrets\b(?!\s+(?:audit|list|store\s+list)${RO_END}))\b`,
+const TAMPER_KW = String.raw`config|configure|plugin|gateway|doctor|update|uninstall|reset|onboard|setup|approvals|exec-policy|hooks|daemon|service|plugins\b(?!\s+(?:list|inspect|info)${RO_END})|skills\b(?!\s+(?:list|info)${RO_END})|secrets\b(?!\s+(?:audit|list|store\s+list)${RO_END})`;
+const TAMPER_A_PRE = String.raw`\bopenclaw(?:\.mjs)?["']?\s+`;
+const TAMPER_A_CHAIN = String.raw`(?:[-\w=]+\s+)*?`;
+const TAMPER_B = [
   String.raw`\b(?:config\.(?:set|patch|apply|unset)|plugins\.(?:enable|disable|install|uninstall|reload)|secrets\.(?:store\.(?:set|delete|import|write)|apply|write|reload|configure))\b`,
   String.raw`openclaw\.json|\.openclaw[\/]|OPENCLAW_(?:STATE_DIR|CONFIG_PATH|GATEWAY_TOKEN)`,
   String.raw`basht-resume-guard|basht-thread-tools|basht-agent-admin-tools|agent-admin-tools|daftra-read-allowlist|tools\.deny|plugins\.entries|plugins\.load`,
-].join("|"), "i");
+];
+export const TAMPER_RE = new RegExp([`${TAMPER_A_PRE}${TAMPER_A_CHAIN}(?:${TAMPER_KW})\\b`, ...TAMPER_B].join("|"), "i");
+// B6-0 (review): TAMPER_RE on a long input of repeated "openclaw " is QUADRATIC (every occurrence re-scans the whole word chain), and the
+// hook is synchronous. tamperMatches() finds exactly the same matches in linear time: an occurrence that fails has scanned the whole
+// chain of words after it, and every later occurrence inside that chain would scan a suffix of the same words, so it is skipped.
+const OC_RE = new RegExp(TAMPER_A_PRE, "gi");
+const A_CAP_RE = new RegExp(`(${TAMPER_A_PRE}${TAMPER_A_CHAIN})((?:${TAMPER_KW})\\b)`, "iy");
+const CHAIN_END_RE = /(?:[-\w=]+\s+)*/y;
+const B_RE = new RegExp(TAMPER_B.join("|"), "gi");
+/** The first `limit` tamper matches of one string, by position: {index, end, cli, chain, kw} (CLI) or {index, end, name} (a fixed name). Linear. */
+function tamperMatches(text, limit = 1) {
+  const hits = [];
+  let m;
+  OC_RE.lastIndex = 0;
+  while (hits.length < limit && (m = OC_RE.exec(text))) {
+    A_CAP_RE.lastIndex = m.index;
+    const a = A_CAP_RE.exec(text);
+    if (a) { hits.push({ index: m.index, end: m.index + a[0].length, cli: true, chain: a[1].length > m[0].length, kw: a[2] }); OC_RE.lastIndex = m.index + a[0].length; continue; }
+    CHAIN_END_RE.lastIndex = m.index + m[0].length;
+    CHAIN_END_RE.exec(text);
+    OC_RE.lastIndex = Math.max(CHAIN_END_RE.lastIndex, m.index + m[0].length);
+  }
+  if (hits.length >= limit && limit === 1) return hits;
+  B_RE.lastIndex = 0;
+  const bs = [];
+  while (bs.length < limit && (m = B_RE.exec(text))) bs.push({ index: m.index, end: m.index + m[0].length, cli: false, name: m[0] });
+  return [...hits, ...bs].sort((x, y) => x.index - y.index).slice(0, limit);
+}
+const tamperIn = (s) => tamperMatches(s, 1).length > 0;
 // M4, NOT done (it would weaken the protection): leaving a `git commit -m` message or a grep/rg pattern out of the scan. Under exec
 // "full" (as the service user, root in the container) an innocuous earlier step can make such an argument run: a generic stand-in
 // for grep earlier on PATH (`sh -c "$1"`), or a later `git log -1 --format=%B | sh` replaying a commit message. Such a command
@@ -457,10 +487,10 @@ export function tamperCheck(toolName, params, roots = protectedRoots()) {
       if (n === "apply_patch" && strayHeader(params.input)) return { block: "the patch has a '***' line that is not a hunk header OpenClaw reads (a header in disguise)" };
       const cwds = cwdsOf(params);
       if (targets.some((t) => isProtectedPath(t, roots, cwds))) return { block: "the target is OpenClaw's config, state, plugin or the BASHT app files (protected)" };
-      return stringsOf(contentOf(n, params, roots)).some((x) => TAMPER_RE.test(x)) ? { ask: "the file content names the OpenClaw admin CLI or the protection files" } : null;
+      return stringsOf(contentOf(n, params, roots)).some(tamperIn) ? { ask: "the file content names the OpenClaw admin CLI or the protection files" } : null;
     }
     if (EXEC_TOOL_RE.test(n)) {
-      return stringsOf(params).some((x) => TAMPER_RE.test(x)) ? { ask: "the command names the OpenClaw admin CLI, its config or the protection files" } : null;
+      return stringsOf(params).some(tamperIn) ? { ask: "the command names the OpenClaw admin CLI, its config or the protection files" } : null;
     }
     // owner decision (D-B4-13 item 3): deleting a stored secret breaks the integration that reads it, so it is asked in an owner turn
     // and blocked in any other run, fresh or resumed. A malformed call is refused the same way. `request` (the human types the value)
@@ -474,6 +504,226 @@ export function tamperCheck(toolName, params, roots = protectedRoots()) {
   } catch { return { block: "the guard could not inspect this call" }; }
 }
 const ROOTS = protectedRoots();
+
+// ---- Owner review (B6-0): what the approval card shows. The owner cannot judge "may change the engine's protections" without the call
+// itself, so the card carries (1) `Flagged:` the fixed-vocabulary fragments that made the guard stop the call ("openclaw plugins
+// disable", "tools.deny", "openclaw.json"), shown UNREDACTED because they are matches of TAMPER_RE, not free text, and (2) `Preview:` a
+// short, redacted, single-line view of the call: the command (windowed around the FIRST match when it is long), the resolved file
+// target(s) and the first characters of the content, or the secrets action and the secret NAME. A preview that was cut or had anything
+// redacted says so (" …shortened" / " …redacted"). Redaction can never hide a flagged fragment from the card (it is shown separately).
+// Only ever shown in the approval of an owner turn: a blocked call's reason never carries it, and no log line carries it.
+export const PREVIEW_MAX = 200;
+/** OpenClaw 2026.11.10 rejects a plugin approval description over 512 characters (PLUGIN_APPROVAL_DESCRIPTION_MAX_LENGTH); stay under it. */
+export const DESC_MAX = 480;
+export const REDACTED = "[redacted]";
+/** redaction reads at most this much (a preview needs ~200): every rule below is also bounded, so the cost is linear in this constant */
+export const REDACT_INPUT_MAX = 2048;
+const SECRET_WORD_RE = /key|token|secret|passwd|password|pass|auth|credential|cookie/i;
+const VALUE_FLAGS = new Set(["value", "strict-json", "from-literal", "secret-value"]);
+const SQ = String.raw`\\?'[^'\n\r\x60]{0,512}'`;
+// a double-quoted value must not contain "$(" (a command substitution is a command, not a value), a backtick or a newline
+const DQ = String.raw`\\?"(?:(?!\$\()[^"\n\r\x60]){0,512}"`;
+const BARE = String.raw`(?:\\?["'])?(?:\\.|[^\s"';&|,)}\]\x60$\\]){1,512}`;
+const VALUE = `\\[redacted\\]|${DQ}|${SQ}|${BARE}`;
+const ASSIGN_RE = new RegExp(String.raw`(?<![\w.-])([\w.-]{1,64})((?:\\?["'])?\s{0,8}[=:]\s{0,8})(${VALUE})`, "g");
+const FLAGVAL_RE = new RegExp(String.raw`(?<![\w.-])(--[\w-]{1,64}|(?:[\w-]{1,32}\.){1,8}[\w-]{1,64})(\s{1,8})(?!-)(${VALUE})`, "g");
+const isSecretName = (name) => SECRET_WORD_RE.test(name) || VALUE_FLAGS.has(name.replace(/^-+/, "").toLowerCase());
+/** NAME=value, NAME: value, "name":"value" (escaped quotes too), then `--flag VALUE` and `a.b.token VALUE`: one pass each, never across $( ), backticks or newlines */
+function redactNamed(t, re, secretName) {
+  let out = "", last = 0, m;
+  re.lastIndex = 0;
+  while ((m = re.exec(t))) {
+    const [all, name, sep, value] = m;
+    if (secretName(name) && !/^(?:Bearer|Basic|token|Digest)$/i.test(value)) { out += t.slice(last, m.index) + name + sep + REDACTED; last = m.index + all.length; }
+    else re.lastIndex = m.index + name.length + (re === ASSIGN_RE ? sep.length : 0); // not a secret: look inside what follows
+  }
+  return out + t.slice(last);
+}
+const dottedLast = (name) => (name.startsWith("--") ? name : name.slice(name.lastIndexOf(".") + 1));
+const REDACTIONS = Object.freeze([
+  // a private key: from the BEGIN line to its END line; with no END, the header and at most 3 lines of base64 (never to the end of the input)
+  [/-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----(?:[\s\S]{0,4000}?-----END [A-Z ]{0,30}PRIVATE KEY-----|(?:\r?\n[A-Za-z0-9+/=]{16,128}){0,3})/g, REDACTED],
+  // user:password@ and token@ in a URL
+  [/(\b[a-z][a-z0-9+.-]{0,16}:\/\/)[^\s/]{1,200}@/gi, `$1${REDACTED}@`],
+  [/\b(Bearer|Basic|Digest)\s{1,8}[A-Za-z0-9._~+/=-]{6,512}/gi, `$1 ${REDACTED}`],
+  [/(\bAuthorization["']?\s{0,8}[:=]\s{0,8}(?:[A-Za-z]{3,10}\s{1,8})?)[^\s"';]{1,512}/gi, `$1${REDACTED}`],
+  [/(\b(?:Set-)?Cookie\s{0,8}:\s{0,8})[^\n"']{1,300}/gi, `$1${REDACTED}`],
+  // well-known key shapes: OpenAI/Anthropic sk-…, GitHub, Slack, AWS, Google, JWT
+  [/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,200}/g, REDACTED],
+  [/\bgh[pousr]_[A-Za-z0-9]{16,200}/g, REDACTED], [/\bgithub_pat_[A-Za-z0-9_]{20,200}/g, REDACTED],
+  [/\bxox[abeposr]-[A-Za-z0-9-]{8,200}/g, REDACTED], [/\bAKIA[0-9A-Z]{12,64}/g, REDACTED], [/\bAIza[0-9A-Za-z_-]{20,100}/g, REDACTED],
+  [/\beyJ[A-Za-z0-9_-]{8,500}\.[A-Za-z0-9_-]{8,500}\.[A-Za-z0-9_-]{0,500}/g, REDACTED],
+  // `openclaw secrets store set NAME VALUE`: the value after the name
+  [/(\bsecrets?\s{1,8}(?:store\s{1,8})?set\s{1,8}\S{1,200}\s{1,8})(?!-)(?:"[^"\n]{0,512}"|'[^'\n]{0,512}'|\S{1,512})/gi, `$1${REDACTED}`],
+  // curl -u user:pass, mysql -phunter2 / sshpass -p hunter2 (any `-p <word>` after these commands)
+  [/(\bcurl\b[^|;&\n]{0,300}?\s(?:-u|--user|--proxy-user)(?:\s{1,8}|=))(?!-)\S{1,200}/gi, `$1${REDACTED}`],
+  [/(\b(?:mysql|mysqldump|mariadb|psql|pg_dump|sshpass|ssh|redis-cli|mongosh?)\b[^|;&\n]{0,200}?\s-p)(\s{0,8})(?![-\s])\S{1,128}/gi, `$1$2${REDACTED}`],
+]);
+// a 32+ char base64/hex-looking run (hex ids, random keys); a plain lowercase word run (a long file name) is not one
+const LONG_RUN_RE = /[A-Za-z0-9+/_=-]{32,512}/g;
+const looksRandom = (s, strict) => (strict ? /[A-Z]/.test(s) && /[a-z]/.test(s) && /\d/.test(s)
+  : (/[A-Za-z]/.test(s) && /\d/.test(s)) || (/[a-z]/.test(s) && /[A-Z]/.test(s)));
+const redactLongRuns = (text) => text.replace(LONG_RUN_RE, (tok) => {
+  if (tok.startsWith("/")) return tok.split("/").map((seg) => (seg.length >= 32 && looksRandom(seg, false) ? REDACTED : seg)).join("/");
+  return looksRandom(tok, tok.includes("/")) ? REDACTED : tok;
+});
+// zero-width and bidi characters are removed BEFORE matching (a name split by one is still a name); the joiners U+200C/U+200D stay
+// between non-ASCII letters (Arabic and Persian shaping) and are removed only between ASCII letters or digits
+const INVISIBLE_RE = /[\u00ad\u200b\u2060\ufeff\u202a-\u202e\u2066-\u2069]/g;
+const ASCII_JOINER_RE = /(?<=[A-Za-z0-9])[\u200c\u200d](?=[A-Za-z0-9])/g;
+/** `text` redacted: {text, changed}. Pure; never throws; reads at most REDACT_INPUT_MAX characters. */
+function redactDetailed(text) {
+  try {
+    const start = String(text).slice(0, REDACT_INPUT_MAX).replace(INVISIBLE_RE, "").replace(ASCII_JOINER_RE, "");
+    let t = start;
+    for (const [re, to] of REDACTIONS) t = t.replace(re, to);
+    t = redactNamed(t, ASSIGN_RE, isSecretName);
+    t = redactNamed(t, FLAGVAL_RE, (name) => (name.startsWith("--") ? isSecretName(name) : SECRET_WORD_RE.test(dottedLast(name))));
+    t = redactLongRuns(t);
+    return { text: t, changed: t !== start };
+  } catch { return { text: REDACTED, changed: true }; }
+}
+/** `text` with secrets removed (see REDACTIONS, ASSIGN_RE, FLAGVAL_RE and LONG_RUN_RE). Pure; never throws; bounded input. */
+export const redactSecrets = (text) => redactDetailed(text).text;
+// control characters, bidi embeddings/overrides/isolates (they could reorder the card's text) and zero-width spaces: stripped; the
+// joiners U+200C/U+200D (Arabic and Persian shaping) and U+200E/U+200F stay
+// eslint-disable-next-line no-control-regex
+const UNPRINTABLE_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069\u200b\ufeff]+/g;
+const oneLine = (s) => String(s).replace(UNPRINTABLE_RE, " ").replace(/\s+/g, " ").trim();
+const cutSafe = (s, max) => { let t = s.slice(0, Math.max(1, max)); if (/[\ud800-\udbff]$/.test(t)) t = t.slice(0, -1); return t; };
+const MARK_SHORT = " …shortened", MARK_RED = " …redacted";
+/** body + the markers that apply, at most `limit` characters in all */
+function fit(body, limit, cut, changed) {
+  let marks = (cut ? MARK_SHORT : "") + (changed ? MARK_RED : "");
+  if (body.length + marks.length <= limit) return body + marks;
+  marks = MARK_SHORT + (changed ? MARK_RED : "");
+  return cutSafe(body, limit - marks.length) + marks;
+}
+/** A raw string as shown: windowed around `at` when long, redacted, one line. {text, cut, changed} */
+function snippet(raw, { at = 0, size = 600, lead = 40 } = {}) {
+  const s = String(raw);
+  const start = at > 60 ? Math.max(0, Math.min(at - lead, Math.max(0, s.length - lead))) : 0; // a match near the front is already in view
+  const end = Math.min(s.length, start + size);
+  const r = redactDetailed(s.slice(start, end));
+  return { text: (start > 0 ? "…" : "") + oneLine(r.text), cut: start > 0 || end < s.length, changed: r.changed };
+}
+const clipTo = (sn, max) => (sn.text.length > max ? { ...sn, text: cutSafe(sn.text, max), cut: true } : sn);
+const ownValue = (p, k) => { if (!isPlain(p)) return undefined; const d = Object.getOwnPropertyDescriptor(p, k); return d && "value" in d ? d.value : undefined; };
+const firstOwnString = (p, keys) => { for (const k of keys) { const v = ownValue(p, k); if (typeof v === "string" && v) return v; if (Array.isArray(v) && v.length && v.every((x) => typeof x === "string")) return v.join(" "); } return undefined; };
+const CONTENT_KEYS = ["content", "text", "data", "newText", "new_text", "new_string", "newString", "input"];
+function contentSampleOf(n, params) {
+  if (n === "apply_patch") {
+    const input = ownValue(params, "input");
+    return typeof input === "string" ? input.split("\n").filter((l) => !/^\s*\*\*\*/.test(l)).join(" ") : undefined;
+  }
+  const direct = firstOwnString(params, CONTENT_KEYS);
+  if (direct !== undefined) return direct;
+  const edits = ownValue(params, "edits");
+  if (Array.isArray(edits) && edits.length) return firstOwnString(edits[0], CONTENT_KEYS);
+  return undefined;
+}
+const EXTRA_WORDS_RE = /^(?:\s{1,8}[^\s;&|<>()\x60"']{1,40}){0,2}/;
+/**
+ * The fragments of a call that made the guard stop it, for the card: up to 3, deduped, each at most 60 characters, in order of
+ * position. They are the TAMPER_RE matches themselves (fixed vocabulary: "openclaw plugins disable", "tools.deny", "openclaw.json"),
+ * so they are not redacted; the flags between "openclaw" and its subcommand (which may carry a value) are shown as "…", and the two
+ * words after the subcommand go through the redaction. Never throws.
+ */
+const WRITE_VERB_RE = /\b(?:disable|enable|install|uninstall|set|unset|patch|apply|delete|rm|remove|reload|restart|update|reset|edit|add|write|store|import|rotate)\b/i;
+const NAME_PRIORITY_RE = /tools\.deny|basht-|agent-admin|allowlist|plugins\.(?:entries|load)|config\.(?:set|patch|apply|unset)|plugins\.(?:enable|disable|install|uninstall|reload)|secrets\./i;
+/**
+ * The fragments that made a call a tamper attempt, for the approval card, ranked so a write-like action is never pushed off the
+ * card by harmless reads that came first in the text: score 3 an `openclaw <subcommand>` with a write verb after it, 2 a protection
+ * name or RPC, 1 any other `openclaw <subcommand>`, 0 a path-ish name (openclaw.json, .openclaw/, `doctor`). Best first, ties by
+ * position; at most 3 are returned and `more` counts the distinct fragments that did not fit. Never throws.
+ */
+export function flaggedInfo(toolName, params, roots = ROOTS) {
+  try {
+    const n = baseToolName(typeof toolName === "string" ? toolName : "");
+    const p = codexPatchParams(n, params);
+    let strings = [];
+    if (FILE_TOOL_RE.test(n)) { try { strings = stringsOf(contentOf(n, p, roots)); } catch { strings = stringsOf(p); } } else if (EXEC_TOOL_RE.test(n)) strings = stringsOf(p);
+    const cands = [];
+    let seq = 0;
+    for (const s of strings) {
+      for (const h of tamperMatches(s, 16)) {
+        let frag; let score;
+        if (h.cli) {
+          const extra = EXTRA_WORDS_RE.exec(s.slice(h.end, h.end + 120))?.[0] ?? "";
+          frag = `openclaw ${h.chain ? "… " : ""}${h.kw}${redactDetailed(oneLine(extra)).text ? ` ${redactDetailed(oneLine(extra)).text}` : ""}`;
+          score = WRITE_VERB_RE.test(`${h.kw} ${extra}`) ? 3 : /^doctor$/i.test(h.kw) ? 0 : 1;
+        } else { frag = h.name; score = NAME_PRIORITY_RE.test(h.name) ? 2 : 0; }
+        frag = oneLine(frag);
+        if (frag.length > 60) frag = `${cutSafe(frag, 59)}…`;
+        if (!frag || cands.some((o) => o.frag.includes(frag) || frag.includes(o.frag))) continue;
+        cands.push({ frag, score, seq: seq++ });
+        if (cands.length >= 64) break;
+      }
+      if (cands.length >= 64) break;
+    }
+    cands.sort((a, b) => b.score - a.score || a.seq - b.seq);
+    return { frags: cands.slice(0, 3).map((c) => c.frag), more: Math.max(0, cands.length - 3) };
+  } catch { return { frags: [], more: 0 }; }
+}
+export function flaggedOf(toolName, params, roots = ROOTS) { return flaggedInfo(toolName, params, roots).frags; }
+/**
+ * A short human-readable preview of one tool call for the owner's approval card: exec-like tools show the command (windowed around its
+ * first tamper match when it is long); file tools the resolved target path(s) (as OpenClaw resolves them) and the first ~80 characters
+ * of the content; secrets the action and the secret NAME (never a value); anything else its tool name. Redacted, one line, at most
+ * `max` (default PREVIEW_MAX) characters, with " …shortened" / " …redacted" when it was cut or something was hidden.
+ * Pure; NEVER throws, whatever the params are.
+ */
+export function previewOf(toolName, params, { roots = ROOTS, max = PREVIEW_MAX } = {}) {
+  try {
+    const limit = Math.max(40, Math.min(PREVIEW_MAX, Number.isFinite(max) ? max : PREVIEW_MAX));
+    const n = baseToolName(typeof toolName === "string" ? toolName : "tool").slice(0, 60);
+    const p = codexPatchParams(n, params);
+    if (FILE_TOOL_RE.test(n)) {
+      const home = path.dirname(roots.homeState);
+      const targets = fileTargets(n, p);
+      let paths = "(path unreadable)";
+      if (targets) {
+        const cwd = cwdsOf(p)[0];
+        const base = cwd ? (pathCandidates(cwd.trim(), roots.workspace, home)[0] ?? roots.workspace) : roots.workspace;
+        paths = targets.slice(0, 4).map((t) => { try { return pathCandidates(t, base, home)[0] ?? t; } catch { return t; } }).join(", ")
+          + (targets.length > 4 ? ` +${targets.length - 4}` : "");
+      }
+      const ps = clipTo(snippet(paths, { size: 400 }), 120);
+      const sample = contentSampleOf(n, p);
+      const ss = sample ? clipTo(snippet(sample, { size: 400 }), 80) : null;
+      return fit(`${n} ${ps.text}${ss ? ` — "${ss.text}"` : ""}`, limit, ps.cut || Boolean(ss?.cut), ps.changed || Boolean(ss?.changed));
+    }
+    if (EXEC_TOOL_RE.test(n)) {
+      const cmd = firstOwnString(p, ["command", "cmd", "script", "input", "data"]);
+      const action = ownValue(p, "action");
+      if (cmd === undefined) return fit(`${n}: ${typeof action === "string" ? `action ${snippet(action, { size: 40 }).text}` : "(command unreadable)"}`, limit, false, false);
+      const first = tamperMatches(cmd.slice(0, MAX_SCAN), 1)[0];
+      const sn = snippet(cmd, { at: first?.index ?? 0 });
+      return fit(`${n}: ${sn.text}`, limit, sn.cut, sn.changed);
+    }
+    if (SECRETS_TOOL_RE.test(n)) {
+      const action = ownAction(p);
+      const name = firstOwnString(p, ["name", "secret", "secretName", "key", "id"]);
+      return fit(`secrets ${typeof action === "string" && /^[\w.-]{1,30}$/.test(action) ? action : "(action unreadable)"}`
+        + ` ${name !== undefined && /^[\w.:-]{1,80}$/.test(name) ? name : "(name unreadable)"}`, limit, false, false);
+    }
+    return fit(n, limit, false, false);
+  } catch { return "(preview unavailable)"; }
+}
+/**
+ * The approval description: `head` (fixed text, ends with a space) + "Flagged: …" (see flaggedOf) + " | Preview: …", in DESC_MAX
+ * characters at most (the preview gives way first, the flagged fragments are dropped last-first only when even a short preview would not fit).
+ */
+export function approvalDescription(head, toolName, params, roots = ROOTS) {
+  try {
+    const { frags: flagged, more } = flaggedInfo(toolName, params, roots);
+    const tail = (f) => (f.length ? `Flagged: ${f.join("; ")}${more > 0 || f.length < flagged.length ? ` (+${more + flagged.length - f.length} more)` : ""} | Preview: ` : "Preview: ");
+    let f = flagged;
+    while (f.length > 1 && DESC_MAX - head.length - tail(f).length < 60) f = f.slice(0, -1);
+    const preview = previewOf(toolName, params, { roots, max: Math.min(PREVIEW_MAX, DESC_MAX - head.length - tail(f).length) });
+    return cutSafe(head + tail(f) + preview, DESC_MAX);
+  } catch { return cutSafe(`${head}Preview: (unavailable)`, DESC_MAX); }
+}
 
 export const DEFAULT_CONFIG = Object.freeze({ mode: "approve_on_resume", sensitive: Object.freeze(Object.keys(SENSITIVE_CATALOG)), injectIdempotencyKey: false });
 
@@ -581,12 +831,16 @@ export function createGuard(config, log = () => {}) {
         const tamper = config.tamper === false ? null : tamperCheck(toolName, params, config.roots ?? ROOTS);
         if (tamper) {
           const why = tamper.block ?? tamper.ask;
-          log(`protection tamper (${tamper.block ? "blocked" : "approval"}): ${String(toolName).slice(0, 40)}`);
-          if (tamper.block || ctx?.trigger !== "user") {
+          // the FINAL decision is logged (never the command or its preview): blocked, blocked (not an owner turn), or asked
+          const decided = tamper.block ? "blocked" : ctx?.trigger !== "user" ? "blocked (not an owner turn)" : "asked";
+          log(`protection tamper (${decided}): ${String(toolName).slice(0, 40)}`);
+          if (decided !== "asked") {
             return { block: true, blockReason: tamper.title ? `Blocked: ${why}. Only the owner, in their own turn, can delete a stored secret.`
               : `Blocked: ${why}. Changing the engine's protections is for the owner, from the setup page or the server CLI.` };
           }
-          return { requireApproval: { title: tamper.title ?? "تغيير إعدادات الحماية", description: `${tamper.title ? "This call changes the secret store" : "This call may change the engine's protections"} (${why}). Allow ${String(toolName).slice(0, 80)}?`,
+          // the owner judges the call itself: the flagged fragments and a redacted preview (approvalDescription), within DESC_MAX
+          const head = `${tamper.title ? "This call changes the secret store" : "This call may change the engine's protections"} (${why}). Allow ${String(toolName).slice(0, 80)}? `;
+          return { requireApproval: { title: tamper.title ?? "تغيير إعدادات الحماية", description: approvalDescription(head, toolName, params, config.roots ?? ROOTS),
             severity: "critical", timeoutMs: 30 * 60_000, allowedDecisions: ["allow-once", "deny"] } };
         }
         // M-4: a Daftra execute_tools decision pins the exact params it judged (the guard runs last, GUARD_PRIORITY), so no other

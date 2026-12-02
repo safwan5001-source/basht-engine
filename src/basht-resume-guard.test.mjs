@@ -114,7 +114,7 @@ test("C1: real write tools are sensitive, alone and mixed into a read batch; daf
 
 test("C1: unknown, new, misspelled, lookalike and old-heuristic names are sensitive (fail closed)", () => {
   const NOT = ["list_invoices", "get_invoice", "daftra_get_invoices_x", "daftra_get_invoic", "daftra_get_invoice ", " daftra_get_invoice", "daftra_get_invoice\n",
-    "daftra_get_invoice​", "daftra_get_ınvoice", "daftra_get_invоice", "daftra_get_Kind", "daftra_list_and_delete_invoices", "daftra_get_or_create_client",
+    "daftra_get_invoice\u200b", "daftra_get_ınvoice", "daftra_get_invоice", "daftra_get_Kind", "daftra_list_and_delete_invoices", "daftra_get_or_create_client",
     "daftra_list_invoices__proto__", "__proto__", "constructor", "toString", "hasOwnProperty", "daftra_get_new_feature", "daftra_list_everything", "", "x".repeat(256),
     "daftra_export_invoices", "daftra_download_invoice_pdf", "daftra_generate_report", "daftra_sync_products", "daftra_reset_numbering", "daftra_send_invoice_email"];
   for (const name of NOT) assert.equal(daftraCallsAreReadOnly({ calls: [{ name }] }), false, JSON.stringify(name));
@@ -940,4 +940,321 @@ test("claude-cli native tools under OpenClaw's normalized names (Bash, Write, Ed
   assert.ok(tamperIn(h, "multi_edit", { file_path: ws, edits: [{ old_string: "a", new_string: "tools.deny" }] }, "user")?.requireApproval);
   assert.equal(decision(tamperIn(h, "multi_edit", { file_path: ws, edits: [{ old_string: "a", new_string: "b" }] }, "cron")), undefined);
   assert.equal(decision(tamperIn(h, "notebook_edit", { notebook_path: "/data/workspace/a.ipynb", new_source: "print(1)" }, "cron")), undefined);
+});
+
+// ------------------------------------------ B6-0 hardening: approval preview + final-decision log ------------------------------------------
+import { PREVIEW_MAX, previewOf, redactSecrets } from "./plugins/basht-resume-guard.mjs";
+const PV = (tool, params) => previewOf(tool, params, { roots: R5 });
+const LONG_KEY = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+
+test("B6-0 preview: redaction table (Bearer/Basic, key shapes, NAME=value, URL credentials, long runs); Arabic text is untouched", () => {
+  const table = [
+    ["curl -H 'Authorization: Bearer abc123.def456-ghi' https://x", "abc123.def456-ghi"],
+    ["curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA==' https://x", "dXNlcjpwYXNzd29yZA"],
+    ["echo sk-ant-api03-abcdefghijklmnop", "abcdefghijklmnop"],
+    ["git push https://ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/x/y", "ghp_abcdefghij"],
+    ["slack xoxb-1234567890-abcdefghij", "1234567890-abcdefghij"],
+    ["OPENAI_API_KEY=hunter2hunter2 node x.js", "hunter2hunter2"],
+    ["export DB_PASSWORD='p a s s w o r d' && run", "p a s s w o r d"],
+    ["MY_TOKEN: s3cr3tvalue", "s3cr3tvalue"],
+    ['{"apiKey":"zzzzzzzzzzzz","n":1}', "zzzzzzzzzzzz"],
+    ["curl https://user:s3cretpw@host.example/x", "s3cretpw"],
+    ["curl 'https://host/x?api_key=q1w2e3r4t5'", "q1w2e3r4t5"],
+    ["openclaw config set gateway.auth.token mytokenvalue123", "mytokenvalue123"],
+    ["tool --api-key topsecretvalue --verbose", "topsecretvalue"],
+    ["openclaw secrets store set DAFTRA_API_KEY plainvaluehere", "plainvaluehere"],
+    [`echo ${LONG_KEY}`, LONG_KEY],
+    ["echo 0123456789abcdef0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef"],
+    ["-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNzaC1rZXk"],
+  ];
+  for (const [input, secret] of table) {
+    const out = redactSecrets(input);
+    assert.ok(!out.includes(secret), `${input} -> ${out}`);
+    assert.ok(out.includes("[redacted]"), `${input} -> ${out}`);
+    assert.ok(!previewOf("exec", { command: input }, { roots: R5 }).includes(secret), `preview of ${input}`);
+  }
+  // untouched: Arabic, plain commands, a long lowercase file name, a short path, a date
+  for (const plain of ["مرحبا بالعالم: أرسل فاتورة العميل رقم 42 غدًا", "openclaw config set tools.deny '[]'", "ls -la /data/workspace/memory",
+    "cat memory/a-very-long-lowercase-file-name-without-digits.md", "تاريخ 2026-12-01 والكلمة المرور"]) assert.equal(redactSecrets(plain), plain);
+});
+
+test("B6-0 preview: one printable line, at most 200 characters, control and bidi characters stripped, no half surrogate", () => {
+  const cmd = `echo a\n\tb\r\u0000c\u001b[31m d\u202e e\u2066 f ${"x".repeat(400)}`;
+  const out = PV("exec", { command: cmd });
+  assert.ok(out.length <= PREVIEW_MAX, `${out.length}`);
+  assert.ok(!/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(out));
+  assert.ok(out.startsWith("exec: echo a b c"), out);
+  assert.ok(out.endsWith(" …shortened"), out);
+  assert.ok(previewOf("exec", { command: "a".repeat(500) }, { roots: R5, max: 60 }).length <= 60);
+  assert.ok(previewOf("exec", { command: "a".repeat(500) }, { roots: R5, max: 5000 }).length <= PREVIEW_MAX, "the cap is never raised");
+  const emoji = PV("exec", { command: "😀".repeat(300) });
+  assert.ok(!/[\ud800-\udbff]( …shortened)?$/.test(emoji) && !/[\ud800-\udbff] …/.test(emoji), "no lone high surrogate");
+  assert.equal(PV("exec", { command: "اطبع مرحبا\u200cبك" }), "exec: اطبع مرحبا\u200cبك", "Arabic and the ZWNJ joiner stay");
+});
+
+test("B6-0 preview: exec-like tools show the command, file tools the resolved path and ~80 chars of content, secrets the action and NAME only", () => {
+  for (const t of ["exec", "process", "terminal", "bash", "Bash", "mcp__openclaw__exec"]) assert.equal(PV(t, { command: "openclaw config set tools.deny '[]'" }).includes("openclaw config set tools.deny"), true, t);
+  assert.equal(PV("process", { action: "kill" }), "process: action kill");
+  const w = PV("write", { path: "notes/a.md", content: `${"م".repeat(120)}\nsecond` });
+  assert.ok(w.startsWith("write /data/workspace/notes/a.md — \""), w);
+  assert.ok(w.includes("م".repeat(79)) && !w.includes("م".repeat(81)), "about 80 characters of content");
+  assert.ok(PV("write", { file_path: "@~/.openclaw/openclaw.json", content: "{}" }).includes("/root/.openclaw/openclaw.json"), "the path as OpenClaw resolves it");
+  assert.ok(PV("write", { path: "x.md", cwd: "/data/workspace/sub", content: "1" }).includes("/data/workspace/sub/x.md"));
+  assert.ok(PV("edit", { path: "a.md", edits: [{ oldText: "a", newText: "tools.deny" }] }).includes('"tools.deny"'));
+  const ap = PV("apply_patch", { input: "*** Begin Patch\n*** Add File: a/b.md\n+hello\n*** Update File: c.md\n@@\n-x\n+y\n*** End Patch" });
+  assert.ok(ap.includes("/data/workspace/a/b.md") && ap.includes("hello") && !ap.includes("*** Begin"), ap);
+  assert.ok(PV("apply_patch", { command: "*** Begin Patch\n*** Add File: z.md\n+q\n*** End Patch" }).includes("/data/workspace/z.md"), "codex relays the patch as command");
+  assert.ok(PV("write", { path: "p.md", content: "OPENAI_API_KEY=hunter2hunter2" }).includes("[redacted]"));
+  // secrets: the action and the name; a value or anything else in the params never appears
+  assert.equal(PV("secrets", { action: "delete", name: "DAFTRA_API_KEY", value: "hunter2hunter2", token: "zzz" }), "secrets delete DAFTRA_API_KEY");
+  assert.equal(PV("mcp__openclaw__secrets", { action: "delete", name: "X y z; rm -rf /" }), "secrets delete (name unreadable)");
+  assert.equal(PV("secrets", { name: "X" }), "secrets (action unreadable) X");
+  assert.equal(PV("something_else", { command: "x" }), "something_else");
+});
+
+test("B6-0 preview: never throws, whatever the params are", () => {
+  const evil = { get command() { throw new Error("boom"); } };
+  const proxy = new Proxy({}, { get() { throw new Error("proxy"); }, ownKeys() { throw new Error("keys"); }, getOwnPropertyDescriptor() { throw new Error("desc"); } });
+  const cyc = { path: "a" }; cyc.self = cyc; cyc.edits = [cyc];
+  for (const tool of ["exec", "write", "edit", "apply_patch", "secrets", "other", "", undefined, null, 5, {}, [], Symbol("s")]) {
+    for (const params of [undefined, null, 0, "str", [], [1], {}, evil, proxy, cyc, Object.create({ command: "inherited" }), { command: 5 }, { command: ["a", 1] },
+      { path: 5 }, { path: {} }, { paths: [1] }, { input: 7 }, { action: {} }, { name: [] }, { edits: "no" }, { edits: [null, 5] }, { content: { a: 1 } }]) {
+      let out;
+      assert.doesNotThrow(() => { out = previewOf(tool, params, { roots: R5 }); }, `${String(tool)} ${typeof params}`);
+      assert.equal(typeof out, "string");
+      assert.ok(out.length <= PREVIEW_MAX && !out.includes("\n"));
+    }
+  }
+  assert.doesNotThrow(() => previewOf("exec", { command: "x" }, { roots: null }));
+  assert.doesNotThrow(() => redactSecrets({ toString() { throw new Error("x"); } }));
+});
+
+function loggedGuard() {
+  const lines = [];
+  const g = createGuard({ ...DEFAULT_CONFIG, roots: R5 }, (l) => lines.push(l));
+  fresh(g);
+  return { g, lines };
+}
+
+test("B6-0 approval: the owner's card carries the redacted preview in the description; title, severity, decisions and timeout are as before", () => {
+  const { g } = loggedGuard();
+  const cmd = "openclaw config set tools.deny '[]' # OPENAI_API_KEY=hunter2hunter2 Bearer abcdef123456";
+  const r = tamperIn(g, "exec", { command: cmd }, "user");
+  const a = r.requireApproval;
+  assert.ok(a && !r.block);
+  assert.equal(a.title, "تغيير إعدادات الحماية");
+  assert.equal(a.severity, "critical"); assert.equal(a.timeoutMs, 30 * 60_000); assert.deepEqual(a.allowedDecisions, ["allow-once", "deny"]);
+  assert.match(a.description, /^This call may change the engine's protections \(.+\)\. Allow exec\? Flagged: openclaw config set tools\.deny \| Preview: exec: openclaw config set tools\.deny '\[\]'/);
+  assert.ok(a.description.endsWith(" …redacted"), "the preview says it hid something");
+  assert.ok(!a.description.includes("hunter2hunter2") && !a.description.includes("abcdef123456"));
+  assert.ok(a.description.length <= 480, `${a.description.length}`);
+  assert.ok(!a.description.includes("\n"));
+  // a file call
+  const f = tamperIn(g, "write", { path: "notes.md", content: "run openclaw plugins disable basht-resume-guard" }, "user").requireApproval;
+  assert.ok(f.description.includes("/data/workspace/notes.md"), f.description);
+  // the secrets delete ask: the action and the name only
+  const s = tamperIn(g, "secrets", { action: "delete", name: "DAFTRA_API_KEY", value: "hunter2hunter2" }, "user").requireApproval;
+  assert.equal(s.title, "حذف سر مخزّن");
+  assert.match(s.description, /Allow secrets\? Preview: secrets delete DAFTRA_API_KEY$/);
+  assert.ok(!s.description.includes("hunter2"));
+  // a long command: the whole description still fits 480 characters
+  assert.ok(tamperIn(g, "exec", { command: `openclaw config set tools.deny '[]' ${"y".repeat(500)}` }, "user").requireApproval.description.length <= 480);
+});
+
+test("B6-0 blocked: a non-owner run's (and a hard) block reason never includes the preview or the command", () => {
+  const { g } = loggedGuard();
+  const cmd = "openclaw config set tools.deny '[]' # MARKER_CMD_TEXT_9 OPENAI_API_KEY=hunter2hunter2";
+  for (const trigger of ["cron", "event", "memory", undefined]) {
+    const r = tamperIn(g, "exec", { command: cmd }, trigger);
+    assert.equal(r.block, true);
+    assert.ok(!/Preview|MARKER_CMD_TEXT_9|hunter2|openclaw config set/.test(r.blockReason), r.blockReason);
+    const s = tamperIn(g, "secrets", { action: "delete", name: "DAFTRA_API_KEY" }, trigger);
+    assert.equal(s.block, true);
+    assert.ok(!/Preview|DAFTRA_API_KEY/.test(s.blockReason), s.blockReason);
+  }
+  const hard = tamperIn(g, "write", { path: "/data/.openclaw/openclaw.json", content: "MARKER_CMD_TEXT_9" }, "user");
+  assert.equal(hard.block, true);
+  assert.ok(!/Preview|MARKER_CMD_TEXT_9|\/data\/\.openclaw\/openclaw\.json/.test(hard.blockReason), hard.blockReason);
+});
+
+test("B6-0 log: the FINAL decision is logged ('blocked', 'blocked (not an owner turn)', 'asked'), never the command or its preview", () => {
+  const { g, lines } = loggedGuard();
+  const cmd = "openclaw config set tools.deny '[]' # MARKER_CMD_TEXT_9 OPENAI_API_KEY=hunter2hunter2";
+  tamperIn(g, "exec", { command: cmd }, "user");
+  tamperIn(g, "exec", { command: cmd }, "cron");
+  tamperIn(g, "exec", { command: cmd }, "event");
+  tamperIn(g, "write", { path: "/data/.openclaw/openclaw.json", content: "MARKER_CMD_TEXT_9" }, "user");
+  tamperIn(g, "write", { path: "/data/.openclaw/openclaw.json", content: "x" }, "cron");
+  tamperIn(g, "secrets", { action: "delete", name: "DAFTRA_API_KEY" }, "user");
+  tamperIn(g, "secrets", { action: "delete", name: "DAFTRA_API_KEY" }, "cron");
+  const tam = lines.filter((l) => l.startsWith("protection tamper"));
+  assert.deepEqual(tam, [
+    "protection tamper (asked): exec",
+    "protection tamper (blocked (not an owner turn)): exec",
+    "protection tamper (blocked (not an owner turn)): exec",
+    "protection tamper (blocked): write",
+    "protection tamper (blocked): write",
+    "protection tamper (asked): secrets",
+    "protection tamper (blocked (not an owner turn)): secrets",
+  ]);
+  assert.ok(!lines.join("\n").match(/MARKER_CMD_TEXT_9|hunter2|DAFTRA_API_KEY|openclaw config|\.openclaw\//), lines.join("\n"));
+  assert.ok(!lines.some((l) => l.includes("approval)")), "the old wording is gone");
+});
+
+// ------------------------------------------ B6-0 review round: linear redaction, flagged fragments, more redaction ------------------------------------------
+import { DESC_MAX, approvalDescription, flaggedOf } from "./plugins/basht-resume-guard.mjs";
+const HEAD = "This call may change the engine's protections (the command names the OpenClaw admin CLI, its config or the protection files). Allow exec? ";
+const ms = (f) => { const t = performance.now(); f(); return performance.now() - t; };
+
+test("review: redaction, the preview and tamperCheck stay fast (linear) on 200 KB adversarial input", () => {
+  const N = 200_000;
+  const rep = (u) => u.repeat(Math.ceil(N / u.length)).slice(0, N);
+  const inputs = {
+    "key-": rep("key-"), "auth-token-": rep("auth-token-"), "my-auth-token-helper.": rep("my-auth-token-helper."), "a.a.": rep("a.a."), "a.key ": rep("a.key "),
+    "--key": rep("--key"), "key": rep("key"), "= run": "key" + "=".repeat(N), ": run": "key" + ":".repeat(N), "ws then =": `key${" ".repeat(N / 2)}=${" ".repeat(N / 2)}`,
+    base64: rep("aA1+/"), "base64 slash": rep("/aA1"), url: rep("a://"), "url colon": `a://${":".repeat(N)}`, "url @": rep("http://x:y@"),
+    "private key": rep("-----BEGIN PRIVATE KEY-----"), "private key only": `-----BEGIN PRIVATE KEY-----${"A".repeat(N)}`, bearer: rep("Bearer "), eyJ: rep("eyJaaaaaaaa."),
+    quotes: rep('key="'), "esc quotes": rep('password=\\"'), secrets: rep("secrets set "), curl: rep("curl -u "), mysql: rep("mysql -p "), dollar: rep('token="$('),
+    authz: rep("Authorization: "), cookie: rep("Cookie: "), flags: rep("--token a."), openclaw: rep("openclaw "), "openclaw word": rep("openclaw a "),
+    "openclaw plugins list": rep("openclaw plugins list "), "openclaw flags": `openclaw ${rep("-a ")}`,
+  };
+  for (const [name, s] of Object.entries(inputs)) {
+    assert.ok(ms(() => redactSecrets(s)) < 30, `redactSecrets ${name}`);
+    assert.ok(ms(() => previewOf("exec", { command: s }, { roots: R5 })) < 30, `previewOf ${name}`);
+    assert.ok(ms(() => previewOf("write", { path: "a.md", content: s }, { roots: R5 })) < 30, `previewOf write ${name}`);
+    assert.ok(ms(() => tamperCheck("exec", { command: s }, R5)) < 30, `tamperCheck exec ${name}`);
+    assert.ok(ms(() => tamperCheck("write", { path: "a.md", content: s }, R5)) < 30, `tamperCheck write ${name}`);
+    assert.ok(ms(() => approvalDescription(HEAD, "exec", { command: s }, R5)) < 30, `approvalDescription ${name}`);
+  }
+  assert.equal(redactSecrets("x".repeat(1_000_000)).length <= 2048, true, "the input is cut before redaction");
+});
+
+test("review: the linear tamper scan answers exactly like TAMPER_RE (differential, short inputs)", () => {
+  const toks = ["openclaw", "openclaw.mjs", "\"", "'", " ", "  ", "\n", "config", "plugins", "list", "disable", "inspect", "skills", "info", "secrets", "store", "-a", "--profile", "x=1", "a.b", ";", "&&", "openclaw.json",
+    ".openclaw/", "tools.deny", "config.set", "plugins.enable", "secrets.store.set", "gateway", "basht-resume-guard", "update", "-", "="];
+  let seed = 12345; const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  let agree = 0, hits = 0;
+  for (let i = 0; i < 4000; i++) {
+    const s = Array.from({ length: 1 + rnd(14) }, () => toks[rnd(toks.length)]).join(rnd(3) ? " " : "");
+    const want = TAMPER_RE.test(s);
+    const got = tamperCheck("exec", { command: s }, R5) !== null;
+    assert.equal(got, want, JSON.stringify(s));
+    agree++; if (want) hits++;
+  }
+  assert.ok(agree === 4000 && hits > 300 && hits < 3700, `${hits} of ${agree}`);
+});
+
+test("review: the owner always sees WHAT was flagged, however the command is dressed (command substitution, private key, long prefix, flags)", () => {
+  const cases = [
+    ['AUTH_KEY="$(openclaw plugins disable basht-resume-guard)"', "openclaw plugins disable basht-resume-guard"],
+    ["true # -----BEGIN PRIVATE KEY-----\nopenclaw plugins disable basht-resume-guard && openclaw config set plugins.entries.basht-thread-tools.enabled false", "openclaw plugins disable basht-resume-guard"],
+    [`echo ${"x".repeat(250)}; openclaw plugins disable basht-resume-guard`, "openclaw plugins disable basht-resume-guard"],
+    ['openclaw config set gateway.auth.token "$(openclaw plugins disable basht-resume-guard)"', "openclaw plugins disable basht-resume-guard"],
+    ['X=1 --auth "; openclaw plugins disable basht-resume-guard; "', "openclaw plugins disable basht-resume-guard"],
+    [`ls ${"a ".repeat(300)} && openclaw config set tools.deny '[]'`, "tools.deny"],
+    ["PASSWORD=x openclaw gateway restart", "openclaw gateway restart"],
+    ["cat /data/.openclaw/openclaw.json", "openclaw.json"],
+  ];
+  for (const [command, frag] of cases) {
+    const d = approvalDescription(HEAD, "exec", { command }, R5);
+    assert.ok(d.length <= DESC_MAX, `${d.length}`);
+    assert.ok(!d.includes("\n"));
+    const [flagged, preview] = d.slice(HEAD.length).split(" | Preview: ");
+    assert.ok(flagged.startsWith("Flagged: ") && flagged.includes(frag), `${command}\n${d}`);
+    assert.ok(preview?.startsWith("exec: "), d);
+    // the preview itself shows the tamper part too (it is windowed around the first match), unless a redaction took it: then it says so
+    assert.ok(preview.includes(frag) || preview.includes("…redacted") , `preview: ${preview}`);
+  }
+  // a long benign prefix: the preview is windowed around the first match, and says it was shortened
+  const long = approvalDescription(HEAD, "exec", { command: `echo ${"x".repeat(250)}; openclaw plugins disable basht-resume-guard` }, R5);
+  assert.ok(/Preview: exec: …x+; openclaw plugins disable basht-resume-guard …shortened$/.test(long), long);
+  // flags between openclaw and its subcommand (they can carry a value) are not echoed; the words after it are redacted
+  const fl = flaggedOf("exec", { command: "openclaw --token=abc123def456 --profile p config set gateway.auth.token hunter2 hunter3" }, R5);
+  assert.deepEqual(fl, ["openclaw … config set gateway.auth.token"]);
+  // at most 3 fragments, each at most 60 characters, deduped, in order
+  const many = flaggedOf("exec", { command: "openclaw plugins disable a; openclaw gateway restart; cat openclaw.json; echo tools.deny; echo plugins.entries" }, R5);
+  assert.equal(many.length, 3); assert.ok(many.every((f) => f.length <= 60));
+  assert.equal(new Set(many).size, 3);
+  assert.deepEqual(flaggedOf("exec", { command: "ls -la" }, R5), []);
+  assert.deepEqual(flaggedOf("secrets", { action: "delete", name: "X" }, R5), []);
+  assert.deepEqual(flaggedOf("exec", null, R5), []);
+});
+
+test("review: file writes show the target path and the flagged fragments found in the content; the description has no Flagged part when nothing is flagged", () => {
+  const content = `${"a".repeat(300)}\nrun: openclaw plugins disable basht-thread-tools\n`;
+  const d = approvalDescription(HEAD, "write", { path: "notes/x.md", content }, R5);
+  assert.ok(d.includes("Flagged: openclaw plugins disable basht-thread-tools"), d);
+  assert.ok(d.includes("/data/workspace/notes/x.md"), d);
+  assert.ok(d.includes("…shortened") || d.length <= DESC_MAX);
+  assert.ok(d.length <= DESC_MAX);
+  const ap = approvalDescription(HEAD, "apply_patch", { input: "*** Begin Patch\n*** Add File: n.md\n+openclaw config set tools.deny []\n*** End Patch" }, R5);
+  assert.ok(ap.includes("Flagged: openclaw config set tools.deny") && ap.includes("/data/workspace/n.md"), ap);
+  const s = approvalDescription("Allow secrets? ", "secrets", { action: "delete", name: "DAFTRA_API_KEY" }, R5);
+  assert.equal(s, "Allow secrets? Preview: secrets delete DAFTRA_API_KEY");
+  // Arabic around the flagged part is untouched
+  const ar = approvalDescription(HEAD, "exec", { command: "echo مرحبا بالعالم ; openclaw gateway restart" }, R5);
+  assert.ok(ar.endsWith("Preview: exec: echo مرحبا بالعالم ; openclaw gateway restart"), ar);
+});
+
+test("review: more redaction (Authorization: token, escaped JSON, -p, curl -u, user@ URL, value flags, escaped spaces, invisible characters)", () => {
+  const ZW = String.fromCharCode(0x200b), BIDI = String.fromCharCode(0x202e), ZWNJ = String.fromCharCode(0x200c);
+  const table = [
+    ['curl -H "Authorization: token abcdef123456" x', "abcdef123456"],
+    ['curl -H "Authorization: Bearer abcdef123456" x', "abcdef123456"],
+    ["echo '{\\\"password\\\":\\\"hunter2xyz\\\"}'", "hunter2xyz"],
+    ['sh -c "export password=\\"hunter2xyz\\""', "hunter2xyz"],
+    ['{"password": "hunter 2 with space"}', "hunter 2"],
+    ["mysql -u root -phunter2xyz db", "hunter2xyz"],
+    ["mysql -u root -p hunter2xyz db", "hunter2xyz"],
+    ["sshpass -p hunter2xyz ssh x", "hunter2xyz"],
+    ["psql -h x -p hunter2xyz", "hunter2xyz"],
+    ["curl -u admin:hunter2xyz http://x", "hunter2xyz"],
+    ["curl --user admin:hunter2xyz http://x", "hunter2xyz"],
+    ["git clone https://hunter2xyz@github.com/x/y", "hunter2xyz"],
+    ["postgres://user:hunter@2xyz@host/db", "hunter@2xyz"],
+    ["openclaw secrets set FOO --value hunter2xyz", "hunter2xyz"],
+    ["openclaw config set a.b --strict-json hunter2xyz", "hunter2xyz"],
+    ["tool --token hunter2xyz", "hunter2xyz"],
+    ["tool --password hunter2xyz", "hunter2xyz"],
+    ["tool --from-literal=hunter2xyz", "hunter2xyz"],
+    ["PASSWORD=hun\\ ter2xyz run", "ter2xyz"],
+    [`pass${ZW}word=hunter2xyz`, "hunter2xyz"],
+    [`to${BIDI}ken=hunter2xyz`, "hunter2xyz"],
+    [`tok${ZWNJ}en=hunter2xyz`, "hunter2xyz"],
+    ["Cookie: session=Zq9pLm2RtXYZ", "Zq9pLm2RtXYZ"],
+    ["OUTER=KEY=hunter2xyz", "hunter2xyz"],
+  ];
+  for (const [input, secret] of table) {
+    const out = redactSecrets(input);
+    assert.ok(!out.includes(secret), `${JSON.stringify(input)} -> ${out}`);
+    assert.ok(out.includes("[redacted]"), `${JSON.stringify(input)} -> ${out}`);
+  }
+  // a command substitution is a command, not a value: never swallowed, nor anything across a newline or a backtick
+  for (const input of ['AUTH_KEY="$(openclaw plugins disable x)"', "TOKEN=`openclaw plugins disable x`", 'password="a\nopenclaw plugins disable x"', "KEY=$(openclaw plugins disable x)"]) {
+    assert.ok(redactSecrets(input).includes("openclaw plugins disable x"), input);
+  }
+  // an unterminated private key header takes at most its base64 lines, never the rest of the input
+  const pk = redactSecrets("-----BEGIN PRIVATE KEY-----\nopenclaw plugins disable x");
+  assert.ok(pk.includes("openclaw plugins disable x"), pk);
+  assert.ok(!redactSecrets(`-----BEGIN RSA PRIVATE KEY-----\n${"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n".repeat(3)}-----END RSA PRIVATE KEY-----`).includes("QUJDREVG"));
+  // unchanged: Arabic, ordinary words that merely contain a secret word elsewhere
+  for (const plain of ["مرحبا: كلمة المرور في الملف", "see keyboard shortcuts", "git commit -m 'fix the token refresh'"]) assert.equal(redactSecrets(plain), plain);
+  // the joiner between Arabic letters survives
+  assert.equal(redactSecrets(`مر${ZWNJ}حبا`), `مر${ZWNJ}حبا`);
+});
+
+test("B6-0 review: harmless reads first in the text never push the real action off the approval card (write-like fragments rank first, '(+N more)' says the list is cut)", () => {
+  const cmd = `openclaw doctor; cat ~/.openclaw/openclaw.json; openclaw gateway status; ${"echo ok; ".repeat(40)}openclaw plugins disable basht-resume-guard && openclaw config set tools.deny '[]'`;
+  const info = MOD.flaggedInfo("exec", { command: cmd }, R5);
+  assert.ok(info.frags.some((f) => /plugins disable/.test(f)), JSON.stringify(info));
+  assert.ok(info.frags.some((f) => /config set/.test(f) || /tools\.deny/.test(f)), JSON.stringify(info));
+  assert.ok(!/doctor/.test(info.frags[0]), "a harmless read is not ranked first");
+  assert.ok(info.more >= 1 && info.frags.length === 3);
+  const d = MOD.approvalDescription("head ", "exec", { command: cmd }, R5);
+  assert.match(d, /Flagged: .*plugins disable.*\(\+\d+ more\) \| Preview: /, d);
+  assert.ok(d.length <= 480);
+  // few matches: no marker; deterministic order for equal scores (by position)
+  const few = MOD.approvalDescription("head ", "exec", { command: "openclaw plugins disable x" }, R5);
+  assert.ok(!/more\)/.test(few), few);
+  assert.deepEqual(MOD.flaggedOf("exec", { command: "ls" }, R5), []);
 });

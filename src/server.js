@@ -31,6 +31,7 @@ import { applyProtectionPlugins } from "./protection-plugins.js";
 import { applyHqPlugin } from "./hq-plugin.js";
 import { applyHqAgents } from "./hq-agents.js";
 import { withWrapperLock } from "./wrapper-lock.js";
+import { exitCodeOf } from "./exit-code.js";
 import { validateSessionRpc } from "./session-rpc-guard.js";
 import { threadsEnabled } from "./thread-keys.js";
 import { PROTECTION_RPC, RETRY_CLOSED_MS, createThreadsProtection, markPluginNotFound, verifyEveryFromEnv } from "./threads-protection.js";
@@ -1276,7 +1277,8 @@ function runCmd(cmd, args, opts = {}) {
       resolve({ code: 127, output: out });
     });
 
-    proc.on("close", (code, signal) => resolve({ code: code ?? 0, output: out, signal: signal ?? null }));
+    // a child killed by a signal has code null: never report that as success (src/exit-code.js)
+    proc.on("close", (code, signal) => resolve({ code: exitCodeOf(code, signal), output: out, signal: signal ?? null }));
   });
 }
 

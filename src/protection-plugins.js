@@ -5,7 +5,11 @@
 //   unset (default) / anything else  no change at all (a merge or deploy changes nothing)
 //   "on"   plugins.load.paths gains the two plugin files (merged, other entries kept, order kept), and the entries are set to
 //          basht-resume-guard {"enabled":true,"hooks":{"allowConversationAccess":true}} and basht-thread-tools {"enabled":true};
-//          then `openclaw config validate`. Every value is read first; a value already right is not written.
+//          then `openclaw config validate`. Every value is read first. Only the fields this switch OWNS are compared (guard: enabled
+//          true and hooks.allowConversationAccess true; thread-tools: enabled true): OpenClaw adds fields of its own to an entry, so an
+//          entry with extra fields counts as in place and is not written (a start with nothing to change logs "already in place").
+//          When a write IS needed it is MERGED onto the current object (unknown fields kept, only the owned fields set); a current value
+//          that holds OpenClaw's masking placeholder (__OPENCLAW_REDACTED__) anywhere is unreadable: stop, nothing written.
 //   "off"  each entry that exists and is not disabled gets `enabled: false`; a listed plugin file with NO entry (loaded and enabled
 //          by default) gets {"enabled":false}. The load paths stay (removing a path while its entry exists is BUG-3). A disable that
 //          fails does not undo the others (the rollback never re-enables anything).
@@ -34,8 +38,23 @@ export const pluginFiles = (appDir = "/app") => {
   return [`${base}/src/plugins/${GUARD_ID}.mjs`, `${base}/src/plugins/${THREAD_TOOLS_ID}.mjs`];
 };
 
+/** OpenClaw prints a secret field as this placeholder in some outputs; a masked value must never be written back (B6-0 review). */
+export const REDACTED_PLACEHOLDER = "__OPENCLAW_REDACTED__";
+const isMasked = (state) => state?.state === "value" && JSON.stringify(state.value)?.includes(REDACTED_PLACEHOLDER);
 const isStringList = (v) => Array.isArray(v) && v.every((x) => typeof x === "string");
 const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+/** Is every field of `want` (the owned ones, recursively) already what `have` holds? Extra fields in `have` do not matter. */
+export function ownedInPlace(have, want) {
+  if (!isPlainObject(want)) return sameJson(have, want);
+  return isPlainObject(have) && Object.keys(want).every((k) => Object.prototype.hasOwnProperty.call(have, k) && ownedInPlace(have[k], want[k]));
+}
+/** `have` with the owned fields of `want` set (recursively); every other field of `have` is kept. Pure: neither argument changes. */
+export function mergeOwned(have, want) {
+  if (!isPlainObject(want)) return structuredClone(want);
+  const out = isPlainObject(have) ? { ...structuredClone(have) } : {};
+  for (const k of Object.keys(want)) out[k] = mergeOwned(isPlainObject(have) ? have[k] : undefined, want[k]);
+  return out;
+}
 /** Deep equality for JSON values. */
 export function sameJson(a, b) {
   if (a === b) return true;
@@ -70,6 +89,7 @@ export function planProtection(mode, current, appDir = "/app") {
     if (!p || p.state === "error") return { stop: `${LOAD_PATHS} could not be read (${p?.why ?? "no answer"})` };
     const list = p.state === "unset" ? [] : p.value;
     if (!isStringList(list)) return { stop: `${LOAD_PATHS} is not a JSON array of strings` };
+    if (isMasked(p)) return { stop: `${LOAD_PATHS} contains a masked value (${REDACTED_PLACEHOLDER}): not readable, nothing written` };
     const missing = pluginFiles(appDir).filter((f) => !list.includes(f));
     if (missing.length) writes.push({ path: LOAD_PATHS, value: [...list, ...missing], prior: p });
     for (const [id, want] of Object.entries(ENTRY_VALUES)) {
@@ -77,8 +97,9 @@ export function planProtection(mode, current, appDir = "/app") {
       const e = current[key];
       if (!e || e.state === "error") return { stop: `${key} could not be read (${e?.why ?? "no answer"})` };
       if (e.state === "value" && !isPlainObject(e.value)) return { stop: `${key} is not a JSON object` };
-      if (e.state === "value" && sameJson(e.value, want)) continue;
-      writes.push({ path: key, value: want, prior: e });
+      if (isMasked(e)) return { stop: `${key} contains a masked value (${REDACTED_PLACEHOLDER}): not readable, nothing written` };
+      if (e.state === "value" && ownedInPlace(e.value, want)) continue; // extra fields OpenClaw added do not count
+      writes.push({ path: key, value: e.state === "value" ? mergeOwned(e.value, want) : structuredClone(want), prior: e });
     }
     return { writes };
   }
