@@ -387,7 +387,7 @@ test('engine neutrality: a journal written by a different engine adapter (plain 
 test('hidden-character definition is the one cp-tools uses (shared module, unchanged behaviour)', () => {
   assert.equal(cpSkeleton('a\u200Bb\u200Dc'), 'abc');   // cp-tools' skeleton folds more (Arabic, homoglyphs) but shares the same ignorable set
   assert.equal(skeleton('a\u200Bb\u200Dc'), 'abc');
-  assert.equal(hasHidden('a\u200Db'), false, 'ZWJ / ZWNJ are honest Arabic typography');
+  assert.equal(hasHidden('a\u200Db'), true, 'ZWJ between Latin letters hides text (CP rule)'); assert.equal(hasHidden('\u0645\u200C\u0645'), false, 'ZWNJ between Arabic letters is typography');
   assert.equal(hasHidden('a\u202Eb'), true); assert.equal(hasHidden('a\u0007b'), true); assert.equal(hasHidden('plain نص عادي 123'), false);
   assert.ok(HIDDEN.global);
   assert.equal(normalizeForMatch('  تَخْضَعُ\u200B   ١٢٣  “X” '), 'تخضع 123 "x"');

@@ -111,7 +111,7 @@ test('hq__knowledge_search: query / domain validated; the result is labelled ref
   assert.equal(r.matched, 12); assert.equal(r.returned, KNOWLEDGE_MAX_RECORDS); assert.equal(r.records.length, 8);
   assert.equal(r.records[0].body.length, KNOWLEDGE_BODY_MAX); assert.equal(r.records[0].body_truncated, true); assert.equal(r.records[0].body_chars, 3000); assert.equal(r.records[0].title.length, 300);
   assert.equal(r.records[2].body_truncated, false); assert.equal(r.records[2].body, 'Body 3');
-  assert.doesNotMatch(r.records[1].body, /[​‮\u0007\u{E0041}]/u, 'invisible / direction-forcing / tag characters are stripped'); assert.match(r.records[1].body, /ZWJ‍ZWJ‍/, 'ZWJ (needed for Arabic) is kept');
+  assert.doesNotMatch(r.records[1].body, /[​‮\u0007\u{E0041}]/u, 'invisible / direction-forcing / tag characters are stripped'); assert.match(r.records[1].body, /ZWJZWJ/, 'a ZWJ outside a joining script is stripped as well');
   assert.deepEqual(Object.keys(r.records[2]).sort(), ['body', 'body_chars', 'body_truncated', 'confidence', 'domain', 'record_id', 'scope_kind', 'sensitivity', 'source', 'title', 'version'], 'internal columns (pk, proposer, approver, tenant) are not passed on');
   // input validation, before any call
   const none = recorder(); const v = tool('hq__knowledge_search', ctx('rawaj', HOOK('rawaj')), { cp: none });
@@ -355,7 +355,7 @@ test('review H1: obfuscated protected data is refused BEFORE it can reach the li
   const ok = body(await t.execute('c', { ...PROPOSAL, body: 'Costs rose by 5 percent… see ﬁnance note ①' }));
   assert.equal(ok.ok, true, JSON.stringify(ok)); assert.equal(cp.calls[0].body.body, 'Costs rose by 5 percent... see finance note 1');
   assert.deepEqual(cleanOutbound('abc'), { ok: true, text: 'abc', normalised: false }); assert.equal(cleanOutbound('a​b').code, 'HIDDEN_CHARACTERS'); assert.equal(cleanOutbound(5).code, 'BAD_REQUEST');
-  assert.equal(cleanOutbound('مرحبا بالعالم‍‌').ok, true, 'ZWJ / ZWNJ (Arabic typography) are not hidden characters for outbound text');
+  assert.equal(cleanOutbound('مرحبا' + U(0x200D) + 'بالعالم' + U(0x200C) + 'ب').ok, true, 'ZWJ / ZWNJ between Arabic letters are Arabic typography, not hidden characters'); assert.equal(cleanOutbound('مرحبا بالعالم' + U(0x200D) + U(0x200C)).code, 'HIDDEN_CHARACTERS', 'a joiner that does not sit between two letters is');
 });
 
 test('review H1: hq__egress_request reason is normalised, refused when it hides characters, and NEVER sent when DLP is not configured', async () => {
@@ -559,22 +559,28 @@ test('pass-2 #1: every ignorable / format character is refused outbound (except 
     for (const [field, text] of [['body', `Customer Nebras Tu${ch}mouh pays to ${IBAN.slice(0, 6)}${ch}${IBAN.slice(6)}`], ['source', `BASHT-CANARY-7f3a9c2e${ch}1b5d`], ['title', `a${ch}b`]])
       assert.equal(body(await t.execute('c', { ...PROPOSAL, scope_kind, sensitivity: 'internal', [field]: text })).refused, 'HIDDEN_CHARACTERS', `${scope_kind}/${field}/U+${ch.codePointAt(0).toString(16)}`);
   }
-  // ZWJ / ZWNJ are legitimate Arabic typography: allowed in text, but they cannot hide protected data from the DLP (it also sees the skeleton)
-  for (const scope_kind of ['tenant', 'global']) for (const ch of ['‍', '‌']) {
+  // ZWJ / ZWNJ are legitimate ONLY between two letters of a joining script (Arabic, Syriac, N'Ko, Mongolian, Indic): anywhere else they hide text and are refused
+  for (const scope_kind of ['tenant', 'global']) for (const ch of [U(0x200D), U(0x200C)]) {
     const base = { ...PROPOSAL, scope_kind, sensitivity: 'internal' };
-    for (const text of [`Customer Nebras Tu${ch}mouh pays`, `pay to ${IBAN.slice(0, 12)}${ch}${IBAN.slice(12)}`, `BASHT-CANARY-7f3a9c2e${ch}1b5d`, `mail finance@nebras${ch}-tumouh.example`])
-      assert.match(String(body(await t.execute('c', { ...base, body: text })).refused), /^DLP_/, `${scope_kind}: ${JSON.stringify(text)}`);
+    for (const text of [`Customer Nebras Tu${ch}mouh pays`, `pay to ${IBAN.slice(0, 12)}${ch}${IBAN.slice(12)}`, `BASHT-CANARY-7f3a9c2e${ch}1b5d`, `mail finance@nebras${ch}-tumouh.example`, `trailing${ch}`, `${ch}leading`, `ب${ch} ب`, `ب ${ch}ب`, `1${ch}2`])
+      assert.equal(body(await t.execute('c', { ...base, body: text })).refused, 'HIDDEN_CHARACTERS', `${scope_kind}: ${JSON.stringify(text)}`);
+    // between Arabic letters it is accepted, but it cannot hide an Arabic customer name from the DLP (it also sees the skeleton)
+    assert.match(String(body(await tool('hq__knowledge_propose', ctx('mizan', HOOK('mizan')), { cp, egress: dlpAr(), state: openState() }).execute('c', { ...base, body: `عميل ن${ch}براس تموح` })).refused), /^DLP_/, 'a customer name split by a joiner');
     assert.equal(body(await t.execute('c', { ...base, body: `مرحبا${ch}بالعالم نص عادي` })).ok, true, 'honest Arabic with ZWJ / ZWNJ is accepted');
+    assert.equal(body(await t.execute('c', { ...base, body: `Devanagari क${ch}ष and Persian می${ch}خواهم` })).ok, true, 'Indic and Persian joiners');
   }
-  const sent = cp.calls.length; assert.equal(sent, 4, 'only the honest Arabic texts were sent (2 scopes x 2 characters)'); 
+  const sent = cp.calls.length; assert.equal(sent, 8, 'only the honest joiner texts reached the CP (2 scopes x 2 joiners x 2 texts)');
   // the same rules for egress reasons and for every owner-bound text
   const sentE = []; const egressTool = makeCpTool(CP_TOOLS[0], ctx('mizan', HOOK('mizan')), { cp: { requestEgress: async (a, b) => { sentE.push(b); return { grant: { status: 'pending' } }; } }, egress: dlp() });
   for (const ch of ['‎', '­', '؜', '️']) assert.equal(body(await egressTool.execute('c', { domain: 'example.org', reason: `customer Nebras Tu${ch}mouh` })).refused, 'HIDDEN_CHARACTERS');
-  assert.match(String(body(await egressTool.execute('c', { domain: 'example.org', reason: `customer Nebras Tu‍mouh` })).refused), /^DLP_/); assert.equal(sentE.length, 0);
-  // inbound text: the same characters are stripped (direction spoofing), ZWJ / ZWNJ kept
-  assert.equal(capText('a؜b‎c‏d­e️f‍g‌h', 50).text, 'abcdef‍g‌h');
-  assert.equal(skeleton('Nebras‍ ­Tu‎mouhﬁ'), 'Nebras Tumouhfi');
-  assert.equal(cleanOutbound('a؜b').code, 'HIDDEN_CHARACTERS'); assert.equal(cleanOutbound('a‏b').code, 'HIDDEN_CHARACTERS'); assert.equal(cleanOutbound('a‍b').ok, true);
+  assert.equal(body(await egressTool.execute('c', { domain: 'example.org', reason: `customer Nebras Tu${U(0x200D)}mouh` })).refused, 'HIDDEN_CHARACTERS'); assert.match(String(body(await makeCpTool(CP_TOOLS[0], ctx('mizan', HOOK('mizan')), { cp: { requestEgress: async () => ({}) }, egress: dlpAr(), state: createToolState() }).execute('c', { domain: 'example.org', reason: `عميل ن${U(0x200C)}براس تموح` })).refused), /^DLP_/); assert.equal(sentE.length, 0);
+  // inbound text: the same characters are stripped (direction spoofing); ZWJ / ZWNJ stay only between joining-script letters
+  assert.equal(capText('a' + U(0x61C) + 'b' + U(0x200E) + 'c' + U(0x200F) + 'd' + U(0xAD) + 'e' + U(0xFE0F) + 'f' + U(0x200D) + 'g' + U(0x200C) + 'h', 50).text, 'abcdefgh');
+  assert.equal(capText('ب' + U(0x200D) + 'ب می' + U(0x200C) + 'خواهم', 50).text, 'ب' + U(0x200D) + 'ب می' + U(0x200C) + 'خواهم');
+  assert.equal(capText('x' + U(0x378) + 'y' + U(0xE0001) + 'z', 50).text, 'xyz', 'unassigned (Cn) and tag code points are stripped');
+  assert.equal(skeleton('Nebras' + U(0x200D) + ' ' + U(0xAD) + 'Tu' + U(0x200E) + 'mouh' + U(0xFB01)), 'Nebras Tumouhfi');
+  assert.equal(cleanOutbound('a' + U(0x61C) + 'b').code, 'HIDDEN_CHARACTERS'); assert.equal(cleanOutbound('a' + U(0x200F) + 'b').code, 'HIDDEN_CHARACTERS'); assert.equal(cleanOutbound('a' + U(0x200D) + 'b').code, 'HIDDEN_CHARACTERS'); assert.equal(cleanOutbound('ب' + U(0x200D) + 'ب').ok, true);
+  assert.equal(cleanOutbound('a' + U(0x378) + 'b').code, 'HIDDEN_CHARACTERS', 'an unassigned code point'); assert.equal(cleanOutbound('plain\ttab\nnewline\r\n').ok, true);
 });
 
 test('pass-2 #2: the proposal domain is DLP-checked too (an IBAN or a customer name fits the domain grammar)', async () => {
@@ -1025,7 +1031,7 @@ test('cp tools / hq__artifact_put: immutable text versions; byte-exact content, 
   await refuses({ content: 'ab' + String.fromCharCode(0xD800) + 'cd' }); await refuses({ content: 'a' + U(0x200E) + 'b' }, 'HIDDEN_CHARACTERS'); await refuses({ content: 'a\u0007b' }, 'HIDDEN_CHARACTERS'); await refuses({ content: 'x' + U(0x202E) + 'y' }, 'HIDDEN_CHARACTERS');
   await refuses({ content: 'x'.repeat(262_145) }); await refuses({ content: 'ض'.repeat(131_073) }, 'BAD_REQUEST'); await refuses({ content: 'x'.repeat(5_000_000) });
   assert.equal(none.calls.length, 0);
-  for (const [filename, media_type, content] of [['n.txt', 'text/plain', 'a\tb\r\nc\n'], ['d.csv', 'text/csv', 'a,b\n1,2\n'], ['j.json', 'application/json', '{"a":[1,2]}'], ['big.md', 'text/markdown', 'x'.repeat(262_144)], ['ar.md', 'text/markdown', 'ض'.repeat(131_072)], ['z.md', 'text/markdown', 'a' + U(0x200D) + 'b']])
+  for (const [filename, media_type, content] of [['n.txt', 'text/plain', 'a\tb\r\nc\n'], ['d.csv', 'text/csv', 'a,b\n1,2\n'], ['j.json', 'application/json', '{"a":[1,2]}'], ['big.md', 'text/markdown', 'x'.repeat(262_144)], ['ar.md', 'text/markdown', 'ض'.repeat(131_072)], ['z.md', 'text/markdown', 'مرحبا' + U(0x200D) + 'بالعالم']])
     assert.equal(body(await tool('hq__artifact_put', ctx('mizan', HOOK('mizan')), { cp, state: openState() }).execute('c', { filename, media_type, content })).ok, true, filename);
   // who / how many
   assert.equal(body(await tool('hq__artifact_put', ctx('main', 's'), { cp }).execute('c', call)).refused, 'AGENT_NOT_ALLOWED'); assert.equal(body(await tool('hq__artifact_put', ctx('mizan', undefined), { cp }).execute('c', call)).refused, 'NO_SESSION');
@@ -1099,7 +1105,7 @@ test('cp tools / hq__audit_read through an owner-issued read grant: no session k
   assert.equal(withD.events[0].detail.truncated, true); assert.equal(withD.detail, true);
   const noD = body(await tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp: recorder({ '/oversight/read-grants/list': { grants: [GRANT()] }, '/audit/oversight-read': OREAD([OEV(1, { detail: { x: 1 } })]) }) }).execute('c', {})).result; assert.equal('detail' in noD.events[0], false, 'not asked for -> not shown');
   // explicit grant id, no discovery call
-  const c2 = recorder({ '/audit/oversight-read': OREAD([OEV(1)]) }); await tool('hq__audit_read', ctx('haseen', HOOK('haseen')), { cp: c2 }).execute('c', { grant_id: G1.toUpperCase() }); assert.deepEqual(c2.calls.map((c) => c.path), ['/audit/oversight-read']); assert.deepEqual(c2.calls[0].body, { grant_id: G1, limit: 50, include_detail: false });
+  const c2 = recorder({ '/audit/oversight-read': OREAD([OEV(1)]) }); await tool('hq__audit_read', ctx('haseen', HOOK('haseen')), { cp: c2 }).execute('c', { grant_id: G1.toUpperCase() }); assert.deepEqual(c2.calls.map((c) => c.path), ['/audit/oversight-read']); assert.deepEqual(c2.calls[0].body, { grant_id: G1, include_detail: false }, 'no limit sent when none was asked: the grant maximum applies');
 });
 
 test('cp tools / hq__audit_read: oversight agents on the oversight gateway only; no grant -> nothing read; validation; size and field caps; CP refusals by code', async () => {
@@ -1119,7 +1125,7 @@ test('cp tools / hq__audit_read: oversight agents on the oversight gateway only;
   assert.equal(body(await mk({ '/oversight/read-grants/list': { grants: 'x' } }).execute('c', {})).refused, 'CP_BAD_REPLY'); assert.equal(body(await mk({ '/oversight/read-grants/list': { grants: [GRANT()] }, '/audit/oversight-read': { events: 'x' } }).execute('c', {})).refused, 'CP_BAD_REPLY');
   // caps: strings, keys, total bytes (UTF-8), junk rows
   const ar = 'ض'.repeat(190); const events = Array.from({ length: 200 }, (_, i) => ({ seq: i + 1, at: ar, tenant_id: 'nebras', task_id: ar, agent_id: ar, action: ar, class: ar, outcome: ar, risk: ar, hash: ar, internal_secret: 'sk-live', detail: { a: ar, b: ar, c: ar } }));
-  const big = body(await mk({ '/oversight/read-grants/list': { grants: [GRANT()] }, '/audit/oversight-read': OREAD([...events, null, 5], { tenants: ['nebras'] }) }).execute('c', { limit: 200, include_detail: true })).result;
+  const big = body(await mk({ '/oversight/read-grants/list': { grants: [GRANT({ max_rows: 200 })] }, '/audit/oversight-read': OREAD([...events, null, 5], { tenants: ['nebras'] }) }).execute('c', { limit: 200, include_detail: true })).result;
   assert.equal(big.truncated, true); assert.ok(Buffer.byteLength(JSON.stringify(big.events), 'utf8') <= AUDIT_MAX_BYTES); assert.equal(big.more, true); assert.equal('next_before_seq' in big, false, 'a size-cut page is not continued from a stale cursor');
   assert.equal(JSON.stringify(big).includes('sk-live'), false); for (const e of big.events) for (const [k, v] of Object.entries(e)) if (typeof v === 'string') assert.ok(v.length <= 200, k);
   const stale = tool('hq__audit_read', ctx('miyar', HOOK('miyar'), { assertInvocationCurrent: () => { throw new Error('stale'); } }), { cp: recorder({ '/oversight/read-grants/list': { grants: [GRANT()] } }) }); await assert.rejects(stale.execute('c', {}), /stale/);
@@ -1130,6 +1136,85 @@ test('cp tools / hq__audit_read: oversight agents on the oversight gateway only;
 
 test('cp tools: the plugin header closes item 13, keeps 14, records the audit decision; no spec tool is left unimplemented', () => {
   const src = readFileSync(fileURLToPath(new URL('../lib/cp-tools.mjs', import.meta.url)), 'utf8');
-  assert.match(src, /\(13\) CLOSED by the grant route/); assert.match(src, /\(14\) POST \/oversight\/alerts has no session_key[\s\S]{0,400}STILL OPEN/); assert.match(src, /DECISION \(audit\)[\s\S]{0,200}REMOVED/); assert.doesNotMatch(src, /'\/audit\/list'/);
+  assert.match(src, /\(13\) CLOSED by the grant route/); assert.match(src, /\(14\) POST \/oversight\/alerts has no session_key[\s\S]{0,700}STILL OPEN/); assert.match(src, /DECISION \(audit\)[\s\S]{0,600}REMOVED/); assert.doesNotMatch(src, /'\/audit\/list'/);
   assert.match(src, /Not implemented: nothing of the specs/);
+});
+
+// ======================================================================================================================================
+// CP round 2 (CHANGES FOR THE PLUGIN)
+// ======================================================================================================================================
+test('cp round 2 #1 / #2: content_refused is ONE generic refusal (no kinds, never retried, still charged); hidden_characters_refused and the refusal rate limit are clean codes', async () => {
+  const cases = [['hq__grant_request', GR_CALL, '/grants/requests'], ['hq__artifact_put', { filename: 'a.md', media_type: 'text/markdown', content: 'x' }, '/artifacts/put'], ['hq__note_put', { title: 't', content: 'c' }, '/notes/put']];
+  for (const [name, call, path] of cases) {
+    const st = createToolState(); const cp = recorder({ [path]: cpErr('content_refused', 422) }); const t = tool(name, ctx('mizan', HOOK('mizan')), { cp, state: st });
+    const r = body(await t.execute('c', call)); assert.equal(r.refused, 'DLP_BLOCKED', name); assert.match(r.error, /data-protection scan/); assert.match(r.error, /Do not retry the same text/); assert.doesNotMatch(JSON.stringify(r), /leak|\bkinds?\b|findings?|iban|canary/i); assert.equal('retryable' in r, false);
+    // the refusal was charged to the budget: one more refused text uses another slot, and the same text again is not answered from a cache
+    for (let i = 1; i < WRITE_LIMITS[name]; i++) await t.execute('c', { ...call, ...(name === 'hq__grant_request' ? { reason: 'other reason ' + i } : name === 'hq__note_put' ? { content: 'c' + i } : { content: 'x' + i }) });
+    assert.equal(body(await t.execute('c', { ...call, ...(name === 'hq__grant_request' ? { reason: 'last one' } : name === 'hq__note_put' ? { content: 'cz' } : { content: 'xz' }) })).refused, 'RATE_LIMITED', name + ': the budget is spent by refusals');
+    const again = recorder({ [path]: cpErr('content_refused', 422) }); await tool(name, ctx('mizan', HOOK('mizan')), { cp: again, state: createToolState() }).execute('c', call); await tool(name, ctx('mizan', HOOK('mizan')), { cp: again, state: createToolState() }).execute('c', call);
+    assert.equal(again.calls.filter((x) => x.path === path).length, 2, 'a refusal is not cached as a success');
+  }
+  const prop = body(await tool('hq__knowledge_propose', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/knowledge/propose': cpErr('content_refused', 422) }), egress: dlp() }).execute('c', PROPOSAL)); assert.equal(prop.refused, 'DLP_BLOCKED');
+  assert.equal(body(await tool('hq__note_put', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/notes/put': cpErr('hidden_characters_refused', 422) }) }).execute('c', { title: 't', content: 'c' })).refused, 'HIDDEN_CHARACTERS');
+  for (const [name, call, path] of cases) { const r = body(await tool(name, ctx('mizan', HOOK('mizan')), { cp: recorder({ [path]: cpErr('content_refusal_rate_limited', 429) }) }).execute('c', call)); assert.equal(r.refused, 'CP_CONTENT_REFUSAL_RATE_LIMITED'); assert.match(r.error, /wait/); assert.match(r.error, /Do not retry now/); assert.equal('retryable' in r, false, 'no retry loop'); }
+  // the old, specific codes no longer exist; if one ever came back it would not be echoed as a kind
+  const old = body(await tool('hq__note_put', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/notes/put': cpErr('dlp_leak_detected', 422) }) }).execute('c', { title: 't', content: 'c' })); assert.equal(old.refused, 'CP_DLP_LEAK_DETECTED');
+});
+
+test('cp round 2 #7: a transient failure of a keyed write (409 constraint_violation, 503) is retryable with the SAME key and is not charged twice', async () => {
+  for (const [name, call, path, keyRe] of [['hq__grant_request', GR_CALL, '/grants/requests', /^gr-/], ['hq__artifact_put', { filename: 'a.md', media_type: 'text/markdown', content: '# VAT Q3' }, '/artifacts/put', /^ar-/], ['hq__note_put', { title: 't', content: 'arrives late' }, '/notes/put', /^nt-/]]) {
+    for (const [code, status] of [['constraint_violation', 409], ['hq_db_unavailable', 503], ['hq_db_error', 503]]) {
+      const keys = []; let n = 0; const ok = { '/grants/requests': { created: true, request: GRQ() }, '/artifacts/put': { created: true, artifact: AF() }, '/notes/put': { created: true, note: NT() } }[path];
+      const cp = recorder({ [path]: (b) => { keys.push(b.idempotency_key); if (++n === 1) throw cpErr(code, status); return ok; } }); const st = createToolState(); const t = tool(name, ctx('mizan', HOOK('mizan')), { cp, state: st });
+      const first = body(await t.execute('c', call)); assert.equal(first.refused, 'CP_' + code.toUpperCase(), name + code); assert.equal(first.retryable, true); assert.match(first.error, /same request may be tried/);
+      const second = body(await t.execute('c', call)); assert.equal(second.ok, true, name + ' ' + code); assert.equal(keys.length, 2); assert.equal(keys[0], keys[1], 'the SAME idempotency key'); assert.match(keys[0], keyRe);
+      // charged once: the whole hourly budget minus the one successful write is still available
+      let extra = 0; for (let i = 0; i < WRITE_LIMITS[name] + 2; i++) { const x = body(await t.execute('c', { ...call, ...(name === 'hq__grant_request' ? { reason: 'v' + i } : name === 'hq__note_put' ? { content: 'v' + i } : { content: 'v' + i }) })); if (x.ok) extra++; }
+      assert.equal(extra, WRITE_LIMITS[name] - 1, name + ': the failed attempt was refunded');
+    }
+  }
+  // a non-transient failure is not marked retryable and is not refunded; a write without an idempotency key (alert, proposal) is never marked retryable
+  const p = body(await tool('hq__oversight_alert', ctx('miyar', HOOK('miyar')), { cp: recorder({ '/oversight/alerts': cpErr('constraint_violation', 409) }) }).execute('c', { severity: 'low', finding: 'x' })); assert.equal(p.refused, 'CP_CONSTRAINT_VIOLATION'); assert.equal('retryable' in p, false);
+  const q = body(await tool('hq__note_put', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/notes/put': cpErr('quota_exhausted', 413) }) }).execute('c', { title: 't', content: 'c' })); assert.equal('retryable' in q, false);
+  // task_create / evidence_request carry a derived key too
+  let tn = 0; const tk = []; const tcp = recorder({ '/tasks': (b) => { tk.push(b.idempotency_key); if (++tn === 1) throw cpErr('constraint_violation', 409); return { created: true, task: TASK_ROW }; } });
+  const tc = tool('hq__task_create', ctx('mizan', HOOK('mizan')), { cp: tcp, state: createToolState() }); assert.equal(body(await tc.execute('c', { title: 'x' })).retryable, true); assert.equal(body(await tc.execute('c', { title: 'x' })).ok, true); assert.equal(tk[0], tk[1]);
+});
+
+test('cp round 2 #3 / #5: oversight read: limits above the grant are refused, lists are never empty, budgets are shown, an exhausted grant is not used', async () => {
+  const gl = (g) => ({ '/oversight/read-grants/list': { grants: [g] } });
+  const grant = GRANT({ max_rows: 30, max_total_rows: 500, max_calls: 10, uses: 4, rows_used: 120 });
+  const cp = recorder({ ...gl(grant), '/audit/oversight-read': OREAD([OEV(1)], { budget: { calls_used: 5, calls_max: 10, rows_used: 121, rows_max: 500, internal: 'x' } }) }); const t = tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp, state: openState() });
+  const g = body(await t.execute('c', { action: 'grants' })).result.grants[0];
+  assert.equal(g.max_total_rows, 500); assert.equal(g.max_calls, 10); assert.equal(g.rows_used, 120); assert.equal(g.uses, 4); assert.equal(g.calls_left, 6); assert.equal(g.rows_left, 380); assert.equal(g.max_rows, 30);
+  assert.equal(body(await t.execute('c', { limit: 31 })).refused, 'LIMIT_ABOVE_GRANT'); assert.equal(cp.calls.filter((c) => c.path === '/audit/oversight-read').length, 0, 'refused before any read');
+  const ok = body(await t.execute('c', { limit: 30 })); assert.equal(ok.ok, true); assert.deepEqual(cp.calls.at(-1).body, { grant_id: G1, limit: 30, include_detail: false });
+  assert.deepEqual(ok.result.budget, { calls_used: 5, calls_max: 10, rows_used: 121, rows_max: 500 }, 'the budget is shown, whitelisted');
+  const noLimit = body(await t.execute('c', {})); assert.equal('limit' in cp.calls.at(-1).body, false, 'omitted limit = the grant maximum, decided by the CP'); assert.equal(noLimit.ok, true);
+  // never an empty list: refused locally, the field is OMITTED when not given
+  for (const p of [{ tenant_ids: [] }, { event_classes: [] }]) assert.equal(body(await t.execute('c', p)).refused, 'BAD_REQUEST');
+  assert.equal(['tenant_ids', 'event_classes'].some((k) => k in cp.calls.at(-1).body), false);
+  // an explicit grant id: the CP decides on limit_above_grant (403), shown by a clean code
+  assert.equal(body(await tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp: recorder({ '/audit/oversight-read': cpErr('limit_above_grant', 403) }) }).execute('c', { grant_id: G1, limit: 200 })).refused, 'CP_LIMIT_ABOVE_GRANT');
+  const clean = async (code, status) => body(await tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp: recorder({ '/audit/oversight-read': cpErr(code, status) }) }).execute('c', { grant_id: G1 }));
+  const be = await clean('oversight_read_budget_exhausted', 403); assert.equal(be.refused, 'CP_OVERSIGHT_READ_BUDGET_EXHAUSTED'); assert.match(be.error, /ask the owner for a new grant/); assert.equal('retryable' in be, false);
+  const rl = await clean('oversight_read_rate_limited', 429); assert.equal(rl.refused, 'CP_OVERSIGHT_READ_RATE_LIMITED'); assert.match(rl.error, /all your grants|wait/);
+  // a grant whose lifetime budget is used up is not picked automatically
+  for (const spent of [GRANT({ max_calls: 4, uses: 4 }), GRANT({ max_total_rows: 100, rows_used: 100 }), GRANT({ max_calls: 4, uses: 9 })]) { const r = body(await tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp: recorder(gl(spent)) }).execute('c', {})); assert.equal(r.refused, 'GRANT_BUDGET_EXHAUSTED'); }
+  const two = recorder({ '/oversight/read-grants/list': { grants: [GRANT({ max_calls: 4, uses: 4 }), GRANT({ grant_id: 'a'.repeat(8) + '-1111-4222-8333-444455556666' })] }, '/audit/oversight-read': OREAD([OEV(1)]) });
+  assert.equal(body(await tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp: two }).execute('c', {})).ok, true); assert.equal(two.calls.at(-1).body.grant_id, 'a'.repeat(8) + '-1111-4222-8333-444455556666', 'the grant with budget left is used');
+  // unlimited budgets (null) are fine
+  assert.equal(body(await tool('hq__audit_read', ctx('miyar', HOOK('miyar')), { cp: recorder({ ...gl(GRANT({ max_calls: null, max_total_rows: null, uses: 99, rows_used: 99999 })), '/audit/oversight-read': OREAD([OEV(1)]) }) }).execute('c', {})).ok, true);
+});
+
+test('cp round 2 #4 / #6 / #8: the plugin never calls /oversight/scope or /audit/list; approved requests say caps are stored, not enforced; the header lists the open items', () => {
+  const dir = fileURLToPath(new URL('../lib/', import.meta.url)); const code = ['cp-tools.mjs', 'plugin.mjs', 'policy.mjs', 'broker-tools.mjs', 'audit-export.mjs'].map((f) => readFileSync(join(dir, f), 'utf8')).join('\n');
+  assert.equal(/['"`]\/oversight\/scope['"`]/.test(code), false); assert.equal(/['"`]\/audit\/list['"`]/.test(code), false); assert.equal(/all_tenants/.test(code.replace(/\/\/[^\n]*/g, '')), false);
+  const src = readFileSync(join(dir, 'cp-tools.mjs'), 'utf8');
+  assert.match(src, /\(13\) CLOSED/); assert.match(src, /\(14\)[\s\S]{0,700}STILL OPEN/); assert.match(src, /\(19\) GRANT CAPS ARE STORED, NOT ENFORCED/); assert.match(src, /\(20\) UNICODE TABLES/); assert.match(src, /content_refused/);
+});
+
+test('cp round 2 #6: a grant request approved by the owner: the status reply says caps are recorded but not enforced', async () => {
+  const r = body(await tool('hq__grant_request', ctx('mizan', HOOK('mizan')), { cp: recorder({ '/grants/requests': { created: false, request: GRQ({ status: 'approved', grant_id: 'g1', approved_operations: ['broker__daftra_propose_invoice'], approved_ttl_seconds: 1800, decided_by: 'owner' }) } }), state: createToolState() }).execute('c', GR_CALL)).result;
+  assert.match(r.note, /not enforced yet/); assert.equal(r.request.grant_id, 'g1'); assert.equal('caps' in r.request, false, 'the contract has no caps field on the request');
 });
