@@ -41,8 +41,16 @@ def col_letter(i):
     return s
 
 
+NUMERIC_TYPES = ("money", "number", "int", "percent")
+
+
 def dec(v):
     return Decimal(str(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else Decimal(0)
+
+
+def numeric_cell(col_type, v):
+    """True when build() writes `v` as a NUMBER cell (what SUM adds): a numeric column type and a JSON number. Anything else is text."""
+    return col_type in NUMERIC_TYPES and isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
 def build(spec, path):
@@ -90,7 +98,7 @@ def build(spec, path):
                 t = cols[c].get("type", "text") if c < len(cols) else "text"
                 if v is None or v == "":
                     ws.write_blank(r, c, None, fmt.get(t, fmt["text"]))
-                elif t in ("money", "number", "int", "percent") and isinstance(v, (int, float)) and not isinstance(v, bool):
+                elif numeric_cell(t, v):
                     ws.write_number(r, c, v, fmt[t])
                 elif t == "date" and isinstance(v, str):
                     try:
@@ -107,7 +115,10 @@ def build(spec, path):
             ws.write_string(tr, label_col, str(tot.get("label", "الإجمالي")), fmt["total_label"])
             for c in tot.get("sum", []):
                 c = int(c)
-                value = sum((dec(row[c]) for row in rows if c < len(row)), Decimal(0))
+                # SUM adds only NUMBER cells: a total over a text column would cache a figure Excel recalculates to 0 (Codex P2)
+                if c >= len(cols) or cols[c].get("type", "text") not in NUMERIC_TYPES:
+                    raise SystemExit("totals.sum column %d must have type money, number, int or percent" % c)
+                value = sum((dec(row[c]) for row in rows if c < len(row) and numeric_cell(cols[c].get("type", "text"), row[c])), Decimal(0))
                 value = float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
                 cell = "%s%d" % (col_letter(c), tr + 1)
                 ws.write_formula(tr, c, "=SUM(%s%d:%s%d)" % (col_letter(c), r0 + 2, col_letter(c), last + 1),

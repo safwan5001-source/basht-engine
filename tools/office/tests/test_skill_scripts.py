@@ -76,6 +76,22 @@ class SkillScripts(unittest.TestCase):
         r = self.validate(out["path"], sp)
         self.assertTrue(r["ok"], [c for c in r["checks"] if not c["ok"]])
 
+    def test_total_is_cached_from_the_numeric_cells_actually_written(self):
+        """Codex P2 (PR #3): numbers in a column of type text are written as text, which SUM ignores (Excel recalculates 0). The total over such a column is refused,
+        and in a numeric column a stray string adds nothing to the cache (it is a text cell) while the validator agrees."""
+        bad = {"id": "text-total", "sheets": [{"name": "S", "columns": [{"header": "a"}, {"header": "b"}],
+               "rows": [["x", 100], ["y", 200]], "totals": {"label": "T", "label_column": 0, "sum": [1]}}]}
+        with self.assertRaisesRegex(AssertionError, "must have type money, number, int or percent"):
+            self.make("make_xlsx", bad)
+        mixed = {"id": "mixed-total", "sheets": [{"name": "S", "columns": [{"header": "a"}, {"header": "b", "type": "money"}],
+                 "rows": [["x", 100], ["y", "200"], ["z", 50.5]], "totals": {"label": "T", "label_column": 0, "sum": [1]}}]}
+        out, sp = self.make("make_xlsx", mixed)
+        self.assertEqual(list(out["totals"].values()), [150.5], "the string '200' is a text cell: not in the total")
+        from openpyxl import load_workbook
+        self.assertEqual(load_workbook(out["path"]).active["B2"].data_type, "n")
+        r = self.validate(out["path"], sp)
+        self.assertTrue(r["ok"], [c for c in r["checks"] if not c["ok"]])
+
     def test_xlsx_totals_cached_and_text_stays_text(self):
         out, _ = self.make("make_xlsx", XLSX)
         self.assertEqual(out["totals"], {"ميزان المراجعة!C6": 1250.81, "ميزان المراجعة!D6": 300.2})

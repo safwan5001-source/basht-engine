@@ -398,6 +398,31 @@ class ReviewRegressions(unittest.TestCase):
             r3 = self.run_x(self._save(wb, "fat-comments-2.xlsx"), "xlsx", "--cursor", c2)
             self.assertTrue(r3["ok"], r3)
 
+    def test_ocr_coverage_counts_only_pages_that_fit_the_chunk(self):
+        """Codex P2 (PR #3): two scanned pages of ~33,000 OCR characters each: only page 1 fits the chunk. ocrPages (meta and coverage text) says 1, not 2.
+        OCR is replaced by a stub in the parent (the page text is the only thing that matters here)."""
+        from PIL import Image
+        pdf = os.path.join(self.tmp, "two-scans.pdf")
+        pages = [Image.new("L", (600, 800), 255) for _ in range(2)]
+        pages[0].save(pdf, "PDF", save_all=True, append_images=pages[1:], resolution=100)
+        out = tempfile.mkdtemp(prefix="o-", dir=self.tmp)
+        driver = (
+            "import sys, json; sys.path.insert(0, %r); import safe_extract as se\n"
+            "se.tessdata_langs = lambda: ('/usr/bin/tesseract', ['ara', 'eng'])\n"
+            "se.ocr_page = lambda exe, img, tmp, timeout: ('word ' * 6600)\n"
+            "sys.exit(se.main(sys.argv[1:]))\n" % OFFICE)
+        p = subprocess.run([PY, "-I", "-S", "-c", driver, pdf, "--kind", "pdf", "--out", out, "--python", PY], capture_output=True, timeout=180,
+                           env={"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "BASHT_OFFICE_NO_KERNEL_SANDBOX": "1", "OFFICE_REQUIRE_SANDBOX": "audit-hook-only"})
+        self.assertEqual(p.returncode, 0, p.stderr.decode()[-1500:])
+        r = json.loads(p.stdout)
+        self.assertTrue(r["ok"], r)
+        m = r["meta"]
+        self.assertEqual((m["pagesRead"], m.get("nextCursor")), (1, "p2"), m)
+        self.assertEqual(m["ocrPages"], 1, "the page that did not fit is not counted")
+        md, _ = self.body(r)
+        self.assertIn("OCR pages: 1,", md)
+        self.assertNotIn("OCR pages: 2", md)
+
     def _save(self, wb, name):
         path = os.path.join(self.tmp, name)
         wb.save(path)

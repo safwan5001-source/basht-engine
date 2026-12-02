@@ -88,7 +88,8 @@ Write the content as a JSON spec (see the docstring at the top of each script), 
 - Money: give numbers as numbers (not strings) with `"type": "money"`; account codes as text (`"0101"`) so leading
   zeros survive. Text is always written as text (a cell starting with `=` stays text).
 - Excel totals: use `"totals": {"sum": [column indexes]}`: the formula AND its value are stored, so previews on the
-  phone show the number.
+  phone show the number. A summed column must have `"type": "money"|"number"|"int"|"percent"` and hold JSON numbers
+  (a text column or a quoted number is a text cell that SUM ignores, so the script refuses the spec).
 
 ## 5. Mandatory check, then delivery
 

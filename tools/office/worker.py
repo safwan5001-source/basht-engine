@@ -1173,6 +1173,7 @@ def do_pdf():
     for pno in range(first, last + 1):
         t = texts[pno]
         head = "\n## Page %d of %d" % (pno, n)
+        ocr_page = False
         if pno in no_text:
             tp = ocr_done.get(str(pno))
             otext = ""
@@ -1180,8 +1181,7 @@ def do_pdf():
                 with open(tp, encoding="utf-8") as fh:
                     otext = clean(fh.read()).strip()
             if otext and len(re.sub(r"\s", "", otext)) >= 5:
-                ocr_pages += 1
-                WARN.add("ocr_used")
+                ocr_page = True        # counted below, only once the page fits the chunk (Codex P2)
                 t = OCR_NUM.sub(lambda m: "⟦%s⟧" % m.group(0), otext)
                 head += ("  (OCR: machine-read from a scanned image — every number in ⟦ ⟧ must be checked against the "
                          "original before use)")
@@ -1194,6 +1194,9 @@ def do_pdf():
         if not out.add(head + "\n" + t, "p%d" % pno):
             break
         read.append(pno)
+        if ocr_page:
+            ocr_pages += 1
+            WARN.add("ocr_used")
     next_cursor = None
     if out.full:
         next_cursor = out.next
