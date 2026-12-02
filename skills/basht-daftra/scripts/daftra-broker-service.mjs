@@ -638,14 +638,30 @@ export function createBrokerService(options = {}) {
   }
 
   const busy = new Set();
-  // HQ only (R4 H4): the other proposals that were sent but whose outcome is not recorded / not known (SUBMITTING, AMBIGUOUS)
-  async function unresolvedSiblings() {
-    const out = [];
-    for (const [id, e] of index) {
-      if (e.status !== 'SUBMITTING' && e.status !== 'AMBIGUOUS') continue;
-      try { const q = await loadProposal(id, brokerEnv); out.push({ id, type: q.type, status: q.status }); } catch { out.push({ id, type: null, status: e.status }); }
-    }
-    return out;
+  // HQ only (R4 H4): the other proposals that were sent but whose outcome is not recorded / not known (SUBMITTING, AMBIGUOUS).
+  // Codex P1 (PR #4): the in-memory index is ADVISORY and lags: executeProposal() writes SUBMITTING to disk while the index keeps
+  // READY_FOR_APPROVAL until that approval's request ends (indexRefresh in decide()'s finally). So (1) every non-terminal entry is
+  // re-read from disk, and (2) the check is serialised with ADMISSION: under one in-process lock the caller is recorded in `executing`
+  // before the lock is released, and every later check reports it as SUBMITTING until its decide() has finished and the index carries
+  // its durable state. Two different proposals of one kind can therefore never both pass (single broker process: the volume is
+  // mounted on this service only).
+  const executing = new Map();                                      // proposal id -> type, admitted past the sibling check
+  const SIBLING_LIVE = new Set(['READY_FOR_APPROVAL', 'SUBMITTING', 'AMBIGUOUS']);
+  let siblingLock = Promise.resolve();
+  function admitSiblings(self) {
+    const run = siblingLock.then(async () => {
+      const out = [];
+      for (const [id, type] of executing) if (id !== self.id) out.push({ id, type, status: 'SUBMITTING' });
+      for (const [id, e] of [...index]) {
+        if (id === self.id || executing.has(id) || !SIBLING_LIVE.has(e.status)) continue;
+        try { const q = await loadProposal(id, brokerEnv); if (q.status === 'SUBMITTING' || q.status === 'AMBIGUOUS') out.push({ id, type: q.type, status: q.status }); }
+        catch { if (e.status !== 'READY_FOR_APPROVAL') out.push({ id, type: null, status: e.status }); }
+      }
+      executing.set(self.id, self.type);                            // admitted: later checks see it until its decide() ends
+      return out;
+    });
+    siblingLock = run.catch(() => {});
+    return run;
   }
   let enrollShown = false;
   const ledgerOk = async () => { await readLedger(brokerEnv); };
@@ -688,7 +704,7 @@ export function createBrokerService(options = {}) {
       if (action === 'approve') {
         let result;
         const run = () => executeProposal({ id, phrase: approvalPhrase(brokerEnv, p), actor }, { env: brokerEnv, fetcher, now: now() });
-        try { result = hq ? await hq.guardExecution({ proposal: p, execute: run, siblings: unresolvedSiblings }) : await run(); }   // HQ: effects guard (flag-gated)
+        try { result = hq ? await hq.guardExecution({ proposal: p, execute: run, siblings: () => admitSiblings(p) }) : await run(); }   // HQ: effects guard (flag-gated)
         catch (e) {
           if (e instanceof HqRefused) { await audit('approve_refused_hq', { id, code: e.code }).catch(() => {}); return htmlA(res, e.status, 'Refused', '<div class="bad">Refused (' + esc(e.code) + '): ' + esc(e.message) + '</div><a href="' + proposalLink(id) + '">← Back</a>'); }
           await audit('approve_refused', { id, code: e.code ?? 'error' }).catch(() => {});
@@ -713,7 +729,7 @@ export function createBrokerService(options = {}) {
         await resolveProposal({ id, created, recordId: recordId || undefined, code: resolveCode(brokerEnv, id, created), actor }, { env: brokerEnv });
       } catch (e) { return htmlA(res, 409, 'Refused', '<div class="bad">Refused (' + esc(e.code ?? 'error') + '): ' + esc(scrub(e.message)) + '</div>'); }
       return htmlA(res, 200, 'Recorded', '<div class="ok">Recorded. / تم التسجيل</div><a href="/console">← Back</a>');
-    } finally { busy.delete(id); await indexRefresh(id).catch(() => {}); }
+    } finally { busy.delete(id); await indexRefresh(id).catch(() => {}); executing.delete(id); }   // the index now carries the durable state
   }
 
   async function handleConsole(req, res) {
