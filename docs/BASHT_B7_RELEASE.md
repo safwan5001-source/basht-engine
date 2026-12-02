@@ -151,6 +151,18 @@ Record: engine commit, image digest, times of the DB snapshot and volume backup,
    filter is already active (`Seccomp: 2`, 3 filters, `NoNewPrivs: 0`); `/sys/kernel/security/lsm` is not readable there, so landlock cannot be read from the
    LSM list and MUST be proven by the probe itself. Step before enabling: ship the image with BASHT_FILES off, run `safe_extract.py --probe` (or read
    `sandboxLevel()`) in production, and enable only if it reports `kernel`.
+   **Exact scope of the requirement (independent review, 2026-12-02 — stated, not widened):**
+   - *Covered, fail-closed (the worker refuses before it opens a document; `engine_unavailable`, reason `sandbox_required`):* every parse by the Python extractor —
+     DOCX, XLSX, XLS, PPTX, scanned-PDF OCR and the page text of a PDF read through `basht-extract` (the re-read path), upload and re-read alike.
+   - *Not covered by it (different mechanisms, unchanged):* (a) a PDF with a text layer is checked at upload by the PDF library (PDFium compiled to WASM, in a
+     Node worker thread of the engine with a timeout, the reader OpenClaw already uses) and sent natively; (b) txt / md / csv / json are only decoded and size-checked in
+     process (no parser); (c) before the worker refuses, the Python parent reads the zip's directory and scans its XML parts under fixed limits (entries, sizes, ratio,
+     no DTD) with the standard library — bounded, and the same code that runs on a confined host.
+   - **Open owner decision:** extend the requirement to (a) too (PDF upload would then be OFF wherever `kernel` is not proven; the text kinds would stay available)? Default
+     as built: no — PDF stays on its existing path.
+   - The requirement is read from the process environment of whoever starts the extractor (the gateway for uploads; the agent's exec for `basht-extract`; the skill helpers).
+     A tainted conversation cannot change it (the extractor command has no env prefix and `env` is not an accepted parameter). After an owner-approved downgrade, set
+     `OFFICE_REQUIRE_SANDBOX` in BOTH the gateway and the exec environment, or the re-read path stays on `kernel` and refuses (fail-closed, the safe direction).
 3. **LibreOffice stays out;** Office + OCR as measured (XLSX/DOCX/PPTX/XLS read/create, tesseract ara+eng, text PDF, scanned PDF by OCR).
 4. **Staged-copy sweeper:** `BASHT_STAGED_SWEEP=dry-run` (the default with BASHT_FILES=on) for one full week after the first real uploads; counts-only
    logs; no deletion. After the week the owner reviews the counts and decides on `on`.

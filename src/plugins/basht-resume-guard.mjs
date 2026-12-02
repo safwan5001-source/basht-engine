@@ -997,7 +997,14 @@ export function taintGated(toolName, params, ctx) {
     if (Object.prototype.hasOwnProperty.call(TAINT_FREE_NO_URL, n)) return !noUrlArgs(params, TAINT_FREE_NO_URL[n]);
     if (n === "memory_search" || n === "memory_get") return false; // built-in names when no owning plugin is reported
     // session_status is a read, except with a `model` argument (it overrides the session's model: a configuration write — Codex P2, PR #3)
-    if (n === "session_status") return !(isPlain(params) && ownDataKeys(params) && (params.model === undefined || params.model === null || params.model === ""));
+    // (a closed key set, like pdf / view_image: `sessionKey` and `model` are the only arguments OpenClaw's session_status takes; anything else is gated.
+    //  No arguments at all is a plain status read.)
+    if (n === "session_status") {
+      if (params === undefined || params === null) return false;
+      if (!isPlain(params) || !ownDataKeys(params)) return true;
+      if (Object.keys(params).some((k) => k !== "sessionKey" && k !== "model")) return true;
+      return !(params.model === undefined || params.model === null || params.model === "");
+    }
     return !TAINT_FREE.has(n);
   } catch { return true; }
 }

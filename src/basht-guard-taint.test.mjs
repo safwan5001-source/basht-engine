@@ -500,3 +500,12 @@ test("review P2: a plugin-registered tool (ctx.toolOwnerPluginId) never rides th
   assert.ok(free(call(g, r, "search", { query: "x" })), "the built-in search (no owner) stays free");
   assert.ok(!TAINT_FREE.has("web_search") && !TAINT_FREE.has("x_search") && !TAINT_FREE.has("progress_card") && !TAINT_FREE.has("pdf"));
 });
+
+// Independent review (PR #3): session_status is free only as a plain status read — a closed key set, `model` empty or absent
+test("taintGated session_status: no arguments / sessionKey / an empty model are free; any model value or any other key is gated", () => {
+  for (const p of [undefined, null, {}, { sessionKey: "current" }, { model: "" }, { model: null }, { sessionKey: "current", model: undefined }]) assert.equal(gated("session_status", p), false, JSON.stringify(p));
+  const withProto = Object.create({ model: "x/y" });
+  for (const p of [{ model: "x/y" }, { sessionKey: "current", model: "x/y" }, { model: ["x/y"] }, { model: { id: "x" } }, { model: 5 }, { model: false },
+    { Model: "x/y" }, { modelOverride: "x/y" }, { sessionKey: "current", thinking: "high" }, { reasoning: "on" }, "model=x/y", 7, [], withProto]) assert.equal(gated("session_status", p), true, JSON.stringify(p));
+  assert.equal(gated("mcp__openclaw__session_status", { model: "x/y" }), true);
+});

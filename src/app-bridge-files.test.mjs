@@ -730,3 +730,30 @@ test("a scanned PDF read by OCR keeps the derivative's pagesRead / charsRead and
     assert.equal(r.json.extract.nextCursor, "p2");
   } finally { await b.close(); }
 });
+
+// Codex P2 (PR #3): two uploads admitted together near the staged-bytes cap — the commit (serialized) enforces the cap, the second answers quota
+test("concurrent uploads near the staged-storage cap: the cap holds at commit — the first is stored, the second is 507 quota and leaves nothing behind", async () => {
+  const { createFilesStore } = await import("./files-store.js");
+  const docA = docx({ "word/extra.bin": "A".repeat(400) }), docB = docx({ "word/extra.bin": "B".repeat(400) });
+  const deriv = Buffer.byteLength(`> UNTRUSTED DATA (extracted from an attached docx file)\n\n# text of docx\n`);
+  const one = docA.length + deriv;                                   // what ONE stored document adds (original + derivative)
+  const cap = Math.floor(one * 1.5);                                  // one fits; each is admitted alone (usage 0), both together are not
+  assert.equal(docA.length, docB.length);
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "basht-files-cap-"));
+  const store = createFilesStore({ stateDir, maxStagedBytes: cap, minFreeBytes: 0, statfs: () => ({ bavail: 1e9, bsize: 4096 }) });
+  let open; const x = fakeExtractor({ gate: new Promise((r) => { open = r; }) });
+  const b = await bridge({ stateDir, extractor: x, extractWaitMs: 5_000, extraDeps: { store } });
+  try {
+    const first = b.upload(docA);
+    await sleep(40);
+    const second = b.upload(docB);       // admitted while the first is still extracting: usage is still 0
+    await sleep(40); open();
+    const [r1, r2] = [await first, await second];
+    assert.equal(r1.status, 201, JSON.stringify(r1.json));
+    assert.deepEqual([r2.status, r2.json.error], [507, "quota"], "the second is refused at commit");
+    const usage = (await b.call("GET", "/status")).json.files.usage;
+    assert.equal(usage.count, 1, "only the first is stored");
+    assert.ok(usage.bytes <= cap, `usage ${usage.bytes} within the cap ${cap}`);
+    assert.deepEqual(fs.readdirSync(path.join(stateDir, "app-staging")).filter((f) => f.endsWith(".part")), [], "no part file left");
+  } finally { await b.close(); }
+});

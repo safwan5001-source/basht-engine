@@ -88,7 +88,8 @@ DDE_XML = re.compile(rb"<f[ >][^<]{0,400}?(?:\w+\|'|\bDDE\w*\s*\()|<ddeLink\b|\b
 # conservative on purpose, because "no formulas" makes the worker skip the formula pass (an uncached formula would then vanish silently)
 FORMULA_TAG = re.compile(rb"<(?:[A-Za-z_][\w.\-]*:)?f[\s>/]")
 HIDDEN_XML = re.compile(rb'<(?:row|col)\b[^>]*\shidden\s*=\s*"(?:1|true)"|<p:sld\b[^>]*\sshow\s*=\s*"(?:0|false)"', re.I)
-HIDDEN_PARTS = ("xl/worksheets/", "ppt/slides/")       # docx hidden text / tracked deletions are detected by the worker
+HIDDEN_PARTS = ("xl/", "ppt/slides/")                  # docx hidden text / tracked deletions are detected by the worker; "xl/": ANY part (a workbook may
+                                                       # keep its sheets anywhere under xl/ — the relationships say where — and zip names are case-sensitive)
 
 # internal reason -> closed error code
 CODE = {
@@ -296,9 +297,10 @@ def scan_part(zf, info, budget, found):
                     raise Reject("xml_dtd")
                 if DDE_XML.search(w):
                     found["dde"] = True
-                if not found.get("formulas") and info.filename.startswith("xl/worksheets/") and FORMULA_TAG.search(w):
-                    found["formulas"] = True
-                if info.filename.startswith(HIDDEN_PARTS) and HIDDEN_XML.search(w):
+                lname = info.filename.lower()
+                if not found.get("formulas") and lname.startswith("xl/") and FORMULA_TAG.search(w):
+                    found["formulas"] = True          # any XML part under xl/: over-detecting only loads the formula pass, never loses a formula
+                if lname.startswith(HIDDEN_PARTS) and HIDDEN_XML.search(w):
                     found["hidden"] = True
                 tail = chunk[-512:]
     if n != info.file_size:

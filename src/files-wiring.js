@@ -39,7 +39,7 @@ const SANDBOX_RANK = { "audit-hook-only": 0, seccomp: 1, kernel: 2 };
  *  "seccomp" or "audit-hook-only" are explicit, documented downgrades). Anything unknown or lower than required: the extractor is OFF. */
 export function requiredSandbox(env = process.env) {
   const v = String(env?.OFFICE_REQUIRE_SANDBOX ?? "kernel").trim();
-  return v in SANDBOX_RANK ? v : "kernel";
+  return Object.hasOwn(SANDBOX_RANK, v) ? v : "kernel";   // own names only: "toString" / "__proto__" are not levels
 }
 
 export function createFilesDeps({ env = process.env, stateDir, workspaceDir, extractor, officeFactory = createOfficeExtractor, log } = {}) {

@@ -222,3 +222,53 @@ test("an interrupted promotion: after a restart markSent() returns the recovered
   assert.equal(again.get(rec.id).state, "sent");
   assert.equal(fs.existsSync(path.join(s.stagingDir, `${rec.id}.ready.json`)), false);
 });
+
+// Independent review (PR #3): the sweeper must FINISH an interrupted promotion, not delete the staged record it needs; and every crash window
+// after the original moved (derivative / sheets / metadata still to do) is recovered, with the usage counters right.
+test("interrupted promotion + an old staged record + a derivative: a restart's sweep() does not delete it; get() completes it (derivative moved, usage counted)", async () => {
+  const fs = await import("node:fs"); const os = await import("node:os"); const path = await import("node:path");
+  const { createFilesStore } = await import("./files-store.js");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "promo3-"));
+  let t = 1_000_000;
+  const s = createFilesStore({ stateDir: d, now: () => t }).init();
+  const w = s.beginUpload(); await w.append(Buffer.from("PK-fake-docx-bytes")); const fin = w.finish();
+  const deriv = path.join(d, "derived.md"); fs.writeFileSync(deriv, "# derived text\n");
+  const rec = s.commitStaged({ id: fin.id, kind: "docx", size: fin.size, sha256: fin.sha256, extract: { kind: "docx", truncated: false, warnings: [] }, derivativePath: deriv });
+  assert.ok(rec.derived);
+  // the crash: the ORIGINAL was renamed into app-files; the derivative, the metadata and the staged record are still where staging keeps them
+  fs.renameSync(path.join(s.stagingDir, `${rec.id}.ready`), path.join(s.filesDir, `${rec.id}.docx`));
+  for (const f of [`${rec.id}.ready.json`, `${rec.id}.ready.md`]) fs.utimesSync(path.join(s.stagingDir, f), new Date(t - 2 * 3600_000), new Date(t - 2 * 3600_000)); // older than PART_TTL_MS
+  t += 3 * 3600_000;
+  const again = createFilesStore({ stateDir: d, now: () => t }).init();   // the restart ...
+  const swept = again.sweep();                                            // ... whose first act is the sweep (startSweeper runs it at once)
+  assert.equal(swept.orphans, 0, "the pieces of an interrupted promotion are not orphans");
+  const got = again.get(rec.id);
+  assert.ok(got && got.where === "files" && got.state === "sent", "completed, not lost");
+  assert.equal(fs.readFileSync(again.originalPath(got), "utf8"), "PK-fake-docx-bytes");
+  assert.equal(fs.readFileSync(again.derivedPath(got), "utf8"), "# derived text\n", "the derivative came along");
+  assert.deepEqual(fs.readdirSync(path.join(d, "app-staging")).filter((f) => f.startsWith(rec.id)), [], "nothing of it is left in staging");
+  assert.equal(again.usage().count, 1, "it counts again");
+  assert.equal(again.usage().staged.count, 0);
+});
+
+test("markSent moves the ORIGINAL first: a failure after it (here the derivative's rename) leaves a state get() recovers", async () => {
+  const fsm = await import("node:fs"); const fs = fsm.default; const os = await import("node:os"); const path = await import("node:path");
+  const { createFilesStore } = await import("./files-store.js");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "promo4-"));
+  const s = createFilesStore({ stateDir: d, now: () => 5_000 }).init();
+  const w = s.beginUpload(); await w.append(Buffer.from("PK-bytes")); const fin = w.finish();
+  const deriv = path.join(d, "dv.md"); fs.writeFileSync(deriv, "# dv\n");
+  const rec = s.commitStaged({ id: fin.id, kind: "docx", size: fin.size, sha256: fin.sha256, extract: { kind: "docx", truncated: false, warnings: [] }, derivativePath: deriv });
+  const K = "11111111-1111-4111-8111-111111111111";
+  const orig = fs.renameSync;
+  let failed = false;
+  fs.renameSync = (a, b) => { if (!failed && String(a).endsWith(".ready.md")) { failed = true; throw Object.assign(new Error("EIO"), { code: "EIO" }); } return orig(a, b); };
+  try { assert.throws(() => s.markSent(rec.id, K)); } finally { fs.renameSync = orig; }
+  assert.ok(failed, "the derivative's rename was the step that failed");
+  assert.ok(fs.existsSync(path.join(s.filesDir, `${rec.id}.docx`)), "the original had moved FIRST");
+  const got = s.get(rec.id);                       // get() finishes the job (derivative, metadata, usage)
+  assert.ok(got && got.where === "files" && got.state === "sent", "recovered");
+  assert.equal(fs.readFileSync(s.derivedPath(got), "utf8"), "# dv\n");
+  assert.equal(s.markSent(rec.id, K).where, "files", "and markSent is idempotent after it");
+  assert.equal(s.usage().staged.count, 0);
+});

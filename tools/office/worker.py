@@ -366,21 +366,25 @@ def _sheet_targets(zf):
     return res
 
 
+COMMENT_SHOWN, COMMENT_CHARS, COMMENT_SCAN = 200, 500, 2000
+
+
 def _comments(zf, part):
+    """-> (comments, more): up to COMMENT_SCAN of them; `more` is True when at least one further comment exists past that bound."""
     from defusedxml.ElementTree import fromstring
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     out = []
     try:
         root = fromstring(zf.read(part))
     except Exception:
-        return out
+        return out, False
     for c in root.iter(ns + "comment"):
         txt = "".join(t.text or "" for t in c.iter(ns + "t")).strip()
         if txt:
+            if len(out) >= COMMENT_SCAN:
+                return out, True
             out.append((c.get("ref", "?"), txt))
-        if len(out) >= 2000:
-            break
-    return out
+    return out, False
 
 
 ONLY = None          # --sheet NAME: index of the only sheet whose rows are shown
@@ -537,10 +541,23 @@ def do_xlsx():
         if first_pass:
             summary += profile_lines(title, profs)
         if cpart and in_chunk:
-            cm = _comments(zf, cpart)
+            cm, more = _comments(zf, cpart)
             if cm:
-                out.add("\nCell comments (sheet %d):\n" % (si + 1) + "\n".join(
-                    "- %s: %s" % (md_cell(ref), md_cell(t)[:500]) for ref, t in cm[:200]), "x%d:%d" % (si + 1, 1))
+                lines, cut = [], 0
+                for ref, t in cm[:COMMENT_SHOWN]:
+                    tt = md_cell(t)
+                    if len(tt) > COMMENT_CHARS:
+                        cut += 1
+                        tt = tt[:COMMENT_CHARS] + " ⟨… this comment was cut here⟩"
+                    lines.append("- %s: %s" % (md_cell(ref), tt))
+                hidden = max(0, len(cm) - COMMENT_SHOWN)
+                if hidden or more:     # a fixed limit is never a silent one: the text says it, the warning is raised, the notes carry it
+                    lines.append("⟨… %s further comments of this sheet were NOT read⟩" % (("%d+" % (len(cm) - COMMENT_SHOWN)) if more else str(hidden)))
+                if hidden or more or cut:
+                    WARN.add("text_truncated")
+                    NOTES.append("sheet %d: some cell comments were not read in full (%d cut at %d characters; %s not shown)" % (
+                        si + 1, cut, COMMENT_CHARS, ("more than %d" % COMMENT_SHOWN) if (hidden or more) else "none"))
+                out.add("\nCell comments (sheet %d):\n" % (si + 1) + "\n".join(lines), "x%d:%d" % (si + 1, 1))
         if stop_all:
             break
     names = zf.namelist()

@@ -346,6 +346,55 @@ class ReviewRegressions(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         self.assertIn("formulas_uncached", r["meta"]["warnings"], "a formula with no cached value must be said, whatever the XML prefix")
 
+    def test_xlsx_comment_limits_are_never_silent(self):
+        """Codex P2 (PR #3): more than 200 comments, or one longer than 500 characters, used to be dropped with no warning."""
+        import openpyxl
+        from openpyxl.comments import Comment
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws["A1"] = "x"
+        for i in range(250):
+            ws.cell(row=2 + i, column=1, value=i).comment = Comment("note %d" % i, "a")
+        ws["B1"] = "long"
+        ws["B1"].comment = Comment("L" * 800, "a")
+        r = self.run_x(self._save(wb, "many-comments.xlsx"), "xlsx")
+        self.assertTrue(r["ok"], r)
+        _, body = self.body(r)
+        self.assertIn("NOT read", body, "the omitted comments are said in the text")
+        self.assertIn("this comment was cut here", body, "the 500-character cut is said too")
+        self.assertIn("text_truncated", r["meta"]["warnings"])
+        # a small workbook with short comments raises nothing
+        wb2 = openpyxl.Workbook()
+        wb2.active["A1"] = 1
+        wb2.active["A1"].comment = Comment("short", "a")
+        r2 = self.run_x(self._save(wb2, "few-comments.xlsx"), "xlsx")
+        self.assertNotIn("text_truncated", r2["meta"]["warnings"])
+
+    def _save(self, wb, name):
+        path = os.path.join(self.tmp, name)
+        wb.save(path)
+        return path
+
+    def test_formula_in_a_relocated_sheet_part_is_reported(self):
+        """Independent review (PR #3): the formula/hidden scan covered only xl/worksheets/; a workbook may keep a sheet elsewhere under xl/."""
+        import openpyxl
+        wb = openpyxl.Workbook()
+        wb.active["A1"] = 5
+        wb.active["A2"] = "=A1*2"                  # no cached value
+        raw = self._save(wb, "plain-moved.xlsx")
+        moved = os.path.join(self.tmp, "moved-sheet.xlsx")
+        with zipfile.ZipFile(raw) as zi, zipfile.ZipFile(moved, "w", zipfile.ZIP_DEFLATED) as zo:
+            for n in zi.namelist():
+                d = zi.read(n)
+                if n == "xl/worksheets/sheet1.xml":
+                    n = "xl/sheetsX/sheet1.xml"
+                elif n in ("[Content_Types].xml", "xl/_rels/workbook.xml.rels"):
+                    d = d.replace(b"worksheets/sheet1.xml", b"sheetsX/sheet1.xml")
+                zo.writestr(n, d)
+        r = self.run_x(moved, "xlsx")
+        self.assertTrue(r["ok"], r)
+        self.assertIn("formulas_uncached", r["meta"]["warnings"], "a formula in a relocated sheet is not dropped silently")
+
     def test_emoji_docx_blocks_fit(self):
         body = "".join(para(("\U0001F600" * 300) + " %d" % i) for i in range(200))
         r = self.run_x(self.write("emoji.docx", docx_bytes(doc(body))), "docx")

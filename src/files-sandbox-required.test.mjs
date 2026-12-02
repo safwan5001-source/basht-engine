@@ -18,6 +18,7 @@ const settle = () => new Promise((r) => setTimeout(r, 20));
 test("required level defaults to kernel; unknown values fall back to kernel", () => {
   assert.equal(requiredSandbox({}), "kernel"); assert.equal(requiredSandbox({ OFFICE_REQUIRE_SANDBOX: "nonsense" }), "kernel");
   assert.equal(requiredSandbox({ OFFICE_REQUIRE_SANDBOX: "seccomp" }), "seccomp");
+  for (const proto of ["toString", "constructor", "__proto__", "hasOwnProperty"]) assert.equal(requiredSandbox({ OFFICE_REQUIRE_SANDBOX: proto }), "kernel", proto);   // not levels
 });
 
 test("kernel isolation reported: the extractor is on and runs", async () => {

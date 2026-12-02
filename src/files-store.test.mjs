@@ -195,3 +195,26 @@ test("verify-files is read-only: reports missing, size and hash mismatches, miss
   assert.equal(verifyFilesIndex(d, { hash: false }).items.find((i) => i.id === bad.id).ok, true, "without hashing only size/presence");
   assert.deepEqual(Object.keys(KINDS).sort(), ["csv", "docx", "json", "md", "pdf", "pptx", "txt", "xls", "xlsx"]);
 });
+
+// Codex P2 (PR #3): the staged-byte cap is enforced at COMMIT (serialized), not only at admission, and counts derivatives
+test("commitStaged enforces the staged-byte cap itself: two uploads that both passed roomFor cannot together exceed it; a derivative counts; nothing is left behind", async () => {
+  const d = tmp();
+  const s = createFilesStore({ stateDir: d, maxStagedBytes: 100, minFreeBytes: 0, statfs: () => ({ bavail: 1e9, bsize: 4096 }) }).init();
+  const mk = async (n) => { const w = s.beginUpload(); await w.append(Buffer.alloc(n, 0x61)); return w.finish(); };
+  const a = await mk(60), b = await mk(60);                  // both admitted while usage was 0 (60 <= 100)
+  assert.equal(s.roomFor(60), null);
+  s.commitStaged({ id: a.id, kind: "txt", size: a.size, sha256: a.sha256, extract: { kind: "txt", truncated: false, warnings: [] } });
+  assert.throws(() => s.commitStaged({ id: b.id, kind: "txt", size: b.size, sha256: b.sha256, extract: { kind: "txt", truncated: false, warnings: [] } }),
+    (e) => e.code === "quota");
+  assert.equal(s.usage().staged.bytes, 60, "the refused one added nothing");
+  assert.equal(s.get(b.id), null);
+  const left = fs.readdirSync(path.join(d, "app-staging")).filter((f) => f.startsWith(b.id));
+  assert.deepEqual(left, [], "no .part / .ready / .md of the refused upload remains");
+  // a derivative (an Office / OCR text) counts toward the same budget
+  const c = await mk(10);
+  const deriv = path.join(d, "derived.md"); fs.writeFileSync(deriv, Buffer.alloc(45, 0x62));   // 10 + 45 = 55 > the 40 left
+  assert.throws(() => s.commitStaged({ id: c.id, kind: "txt", size: c.size, sha256: c.sha256, extract: { kind: "txt", truncated: false, warnings: [] }, derivativePath: deriv }),
+    (e) => e.code === "quota");
+  assert.deepEqual(fs.readdirSync(path.join(d, "app-staging")).filter((f) => f.startsWith(c.id)), []);
+  assert.equal(s.usage().staged.bytes, 60);
+});

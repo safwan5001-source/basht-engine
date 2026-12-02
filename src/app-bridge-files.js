@@ -450,7 +450,7 @@ export function registerFileRoutes(router, ctx) {
         meta = st.commitStaged({ id: fin.id, kind: inspected.kind, size: fin.size, sha256: fin.sha256, extract: inspected.extract, idem, sendBytes: inspected.sendBytes,
           derivativePath: inspected.derivativePath, csvPaths: inspected.csvPaths });
       } catch (e) {
-        w = null; return refuse(res, e?.code === "corrupt" ? "corrupt" : "storage");
+        w = null; return refuse(res, e?.code === "corrupt" ? "corrupt" : e?.code === "quota" ? "quota" : "storage");
       }
       w = null;
       log?.info?.("app-files", `staged ${meta.kind} ${meta.size} B, warnings ${meta.extract?.warnings?.length ?? 0}`);

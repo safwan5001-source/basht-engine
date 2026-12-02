@@ -203,6 +203,7 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
           const sent = { ...staged, state: "sent", expiresAt: null, sentAt: now(), sentKey: null };
           writeAtomic(p.meta(id), JSON.stringify(sent));
           unlinkQuiet(p.readyMeta(id));
+          rescan(); // the recovered file now counts where it lives (a restart never counted it; a failed markSent left it counted as staged)
           return { ...sent, where: "files" };
         } catch { return null; }
       }
@@ -312,6 +313,10 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
         derived = { size: buf.length, sha256: crypto.createHash("sha256").update(buf).digest("hex") };
       }
       sheets = copySheets(id, csvPaths);
+      // The admission check (roomFor) saw usage BEFORE the uploads still in flight; this commit runs one at a time, so the real stored-byte budget is
+      // enforced HERE, counting what this file really adds (original + derivative + sheet CSVs). Over it: nothing is kept (the catch removes it all).
+      const adds = size + (derived?.size ?? 0) + (sheets?.bytes ?? 0);
+      if (usage.staged.bytes + adds > maxStagedBytes) throw fail("quota", { why: "staged_bytes" });
       fs.renameSync(p.part(id), p.ready(id));
       const t = now();
       const meta = { v: 1, id, kind, ext: KINDS[kind].ext, mime: KINDS[kind].mime, size, sha256: sha, createdAt: t, expiresAt: t + STAGED_TTL_MS,
@@ -321,7 +326,7 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
       // native bytes to be sent (UTF-8 copy when transcoded), else the original size; an Office file without a derivative: 0
       meta.sendBytes = derived ? derived.size : KINDS[kind].native ? (Number.isSafeInteger(sendBytes) && sendBytes >= 0 ? sendBytes : size) : 0;
       writeAtomic(p.readyMeta(id), JSON.stringify(meta));
-      const b = size + (derived?.size ?? 0) + (sheets?.bytes ?? 0);
+      const b = adds;
       usage.count += 1; usage.bytes += b; usage.staged.count += 1; usage.staged.bytes += b;
       if (meta.idemSha) idemIndex.set(meta.idemSha, id);
       return meta;
@@ -385,9 +390,11 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
     if (rec.where === "files") return rec;
     const { where, ...meta } = rec;
     const ext = KINDS[meta.kind].ext;
+    // The ORIGINAL moves first: from that rename on, an interruption at any later step is finished by get() (it sees the original in app-files
+    // and the staged record, and completes the derivative, the sheets and the metadata). Before it nothing has moved, so staging is intact.
+    fs.renameSync(p.ready(id), p.file(id, ext));
     if (meta.derived) fs.renameSync(p.readyMd(id), p.derived(id));
     if (meta.sheets) { try { fs.renameSync(p.readySheets(id), p.sheets(id)); } catch { /* an aid only: the send goes on */ } }
-    fs.renameSync(p.ready(id), p.file(id, ext));
     const sent = { ...meta, state: "sent", expiresAt: null, sentAt: now(), sentKey: key };
     writeAtomic(p.meta(id), JSON.stringify(sent));
     unlinkQuiet(p.readyMeta(id));
@@ -437,6 +444,11 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
       const m = STAGING_NAME_RE.exec(name);
       if (!m || inFlight.has(m[1]) || sending.has(m[1])) continue;
       const full = path.join(stagingDir, name);
+      // an interrupted promotion (no .ready, its original already in app-files, the staged record still here): FINISH it, never sweep its pieces
+      if (m[2] !== "ready" && m[2] !== "part" && !have.has(`${m[1]}.ready`)) {
+        const sm = readJson(p.readyMeta(m[1]));
+        if (sm && sm.id === m[1] && Object.hasOwn(KINDS, sm.kind) && regular(p.file(m[1], KINDS[sm.kind].ext))) { get(m[1]); continue; }
+      }
       if (m[2] === "ready.sheets") {
         // an orphan sheets dir (no .ready: a commit that died half way) older than PART_TTL_MS; a live set goes with its .ready
         let ds; try { ds = fs.lstatSync(full); } catch { continue; }
