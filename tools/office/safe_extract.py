@@ -410,14 +410,45 @@ def preflight_pdf(path, size):
     return {"warnings": [], "notes": []}
 
 
-def text_derivative(src, kind, cursor, out, max_chars, nonce):
-    data = open(src, "rb").read()
+def decode_text(data):
+    """The same policy as the upload's decodeText (src/files-precheck.js), so a re-read gives exactly the text the first chunk showed:
+    UTF-16 with a BOM, valid UTF-8, or Windows-1256 Arabic. -> (text, transcoded) or None (not a supported text encoding)."""
+    for bom, enc in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
+        if data.startswith(bom):
+            body = data[2:]
+            if len(body) % 2:
+                return None
+            try:
+                t = body.decode(enc)
+            except UnicodeDecodeError:
+                return None
+            return None if "\x00" in t else (t, True)
     if b"\x00" in data:
         raise Reject("text_has_nul")
-    warnings = set()
     try:
-        text = data.decode("utf-8-sig")
+        return data.decode("utf-8-sig"), False
     except UnicodeDecodeError:
+        pass
+    try:
+        t = data.decode("cp1256")
+    except UnicodeDecodeError:
+        return None
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x80-\x9f]", t):
+        return None
+    non_ascii = [c for c in t if ord(c) > 0x7F]
+    arabic = [c for c in non_ascii if "\u0600" <= c <= "\u06ff"]
+    if not arabic or len(arabic) / len(non_ascii) < 0.6:
+        return None
+    return t, True
+
+
+def text_derivative(src, kind, cursor, out, max_chars, nonce):
+    data = open(src, "rb").read()
+    warnings = set()
+    got = decode_text(data)
+    if got is not None:
+        text = got[0]      # a transcoded text is not a loss: the upload already said so (`transcoded`); the re-read just shows the text
+    else:
         text = data.decode("utf-8", "replace")
         warnings.add("not_utf8_text")
     text = text.replace("\r\n", "\n")

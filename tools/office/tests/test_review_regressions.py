@@ -269,6 +269,21 @@ class ReviewRegressions(unittest.TestCase):
         self.assertIn("rows_truncated", r["meta"]["warnings"])
         self.assertTrue(r["meta"]["truncated"])
 
+    def test_reread_decodes_utf16_and_windows1256_like_the_upload(self):
+        """Codex P2 (PR #3): the stored original of a transcoded text must read back as the same text the first chunk showed."""
+        arabic = "مرحبا بالعالم\nالمبلغ: 1500\n"
+        for name, data in (("u16le.txt", b"\xff\xfe" + arabic.encode("utf-16-le")), ("u16be.txt", b"\xfe\xff" + arabic.encode("utf-16-be")),
+                           ("w1256.csv", arabic.encode("cp1256"))):
+            r = self.run_x(self.write(name, data), "csv" if name.endswith("csv") else "txt")
+            self.assertTrue(r["ok"], (name, r))
+            _, body = self.body(r)
+            self.assertIn("مرحبا بالعالم", body, name)
+            self.assertIn("المبلغ: 1500", body, name)
+            self.assertNotIn("\ufffd", body, name)
+        # a binary file (NUL bytes, no BOM) is still refused
+        r = self.run_x(self.write("bin.txt", b"ab\x00cd"), "txt")
+        self.assertEqual((r["ok"], r["reason"]), (False, "text_has_nul"))
+
     def test_emoji_docx_blocks_fit(self):
         body = "".join(para(("\U0001F600" * 300) + " %d" % i) for i in range(200))
         r = self.run_x(self.write("emoji.docx", docx_bytes(doc(body))), "docx")
