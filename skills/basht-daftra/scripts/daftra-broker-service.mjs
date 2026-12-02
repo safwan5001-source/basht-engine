@@ -138,7 +138,7 @@ export function createBrokerService(options = {}) {
   if (stateIssue) issues.push(stateIssue);
   const configured = issues.length === 0;
   const secrets = [cfg.writeKey, cfg.secret, env.BROKER_AGENT_TOKEN, env.BROKER_AGENT_TOKEN_PREVIOUS, env.OPERATOR_PASSWORD, env.OPERATOR_TOTP_SEED,
-    env.DAFTRA_API_KEY, env.DAFTRA_WRITE_API_KEY].filter((s) => typeof s === 'string' && s.length >= 6);
+    env.DAFTRA_API_KEY, env.DAFTRA_WRITE_API_KEY, env.BASHT_AUDIT_LEDGER_SECRET, env.BASHT_AUDIT_LEDGER_SECRET_PREVIOUS].filter((s) => typeof s === 'string' && s.length >= 6);
   const scrub = (text) => { let out = String(text); for (const s of secrets) if (out.includes(s)) out = out.split(s).join('[redacted]'); return out; };
   const containsSecret = (text) => secrets.some((s) => String(text).includes(s));
   const rawLog = options.log ?? ((line) => console.log(line));
@@ -214,6 +214,9 @@ export function createBrokerService(options = {}) {
   }
   // ---- BASHT HQ extension (OFF unless BROKER_HQ_ENABLED=1: with the flag unset `hq` is null and nothing below changes) -----
   const hqModule = env.BROKER_HQ_ENABLED === '1' ? options.hqModule ?? null : null;
+  // Audit correlation (BROKER_HQ_AUDIT_CORRELATION, default `activity`): options.hqAuditLedger is a test injection. In production the
+  // HQ module builds the ledger client itself from BROKER_HQ_LEDGER_URL + BASHT_AUDIT_LEDGER_SECRET (the OpenClaw wrapper's signed private
+  // audit-ledger endpoint) over THIS raw fetcher; without them HQ stays NOT ready (HQ_NOT_READY), it never runs uncorrelated.
   const hq = hqModule
     ? hqModule.createHqRouter({ env, fetcher, now, log: (o) => log(o), audit: (event, fields) => audit(event, fields), auditLedger: options.hqAuditLedger, controlPlane: options.hqControlPlane, sleep: options.hqSleep,
       stateDir: stateIssue ? undefined : cfg.stateDir, stateKey: cfg.secret ? createHash('sha256').update('hq-state-key\n' + cfg.secret).digest() : undefined })
