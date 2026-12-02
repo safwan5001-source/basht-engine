@@ -921,10 +921,18 @@ def do_pptx():
             title = ch.chart_title.text_frame.text if ch.has_title and ch.chart_title.has_text_frame else ""
         except Exception:
             pass
-        cats = list(ch.plots[0].categories)
-        ser = "; ".join("%s: %s" % (s_.name, ", ".join("%s=%s" % (c, v) for c, v in zip(cats, s_.values)))
-                        for s_ in ch.plots[0].series)
-        return "[chart%s] %s" % (": " + clean(title) if title else "", clean(ser))
+        # EVERY plot of the chart (a combination chart: revenue columns + a profit line are two plots, each with its own categories); a plot that
+        # cannot be read is said so and flagged, never dropped silently (Codex P2)
+        parts = []
+        for pi, plot in enumerate(ch.plots):
+            try:
+                cats = list(plot.categories)
+                parts.append("; ".join("%s: %s" % (s_.name, ", ".join("%s=%s" % (c, v) for c, v in zip(cats, s_.values)))
+                                       for s_ in plot.series))
+            except Exception:
+                parts.append("⟨plot %d of this chart could not be read⟩" % (pi + 1))
+                WARN.add("text_truncated")
+        return "[chart%s] %s" % (": " + clean(title) if title else "", clean(" | ".join(x for x in parts if x)))
 
     def shapes_text(slide, acc):
         """Every shape of the slide's tree, read from the XML (iterative: no nesting limit, nothing dropped).

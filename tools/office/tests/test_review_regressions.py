@@ -194,6 +194,44 @@ class ReviewRegressions(unittest.TestCase):
             data = out.getvalue()
         return self.write("deep%d%s.pptx" % (depth, "b" if broken_chart else ""), data)
 
+    def test_pptx_combination_chart_reads_every_plot(self):
+        """Codex P2 (PR #3): revenue columns + a profit line are two plots; the second one used to be dropped without a word."""
+        import copy
+        from pptx import Presentation
+        from pptx.chart.data import CategoryChartData
+        from pptx.enum.chart import XL_CHART_TYPE
+        from pptx.util import Inches
+        prs = Presentation()
+        sl = prs.slides.add_slide(prs.slide_layouts[6])
+        cd = CategoryChartData()
+        cd.categories = ["Q1", "Q2"]
+        cd.add_series("REVENUE-COLUMNS", (100, 200))
+        cd.add_series("PROFIT-LINE", (7, 9))
+        ch = sl.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1), Inches(6), Inches(4), cd).chart
+        ns = {"c": "http://schemas.openxmlformats.org/drawingml/2006/chart"}
+        bar = ch._chartSpace.find(".//c:barChart", ns)
+        sers = bar.findall("c:ser", ns)
+        line = copy.deepcopy(bar)                       # a second plot: the same axes, a line chart holding the second series
+        line.tag = "{%s}lineChart" % ns["c"]
+        for tag in ("barDir", "gapWidth", "overlap"):
+            for e in line.findall("c:" + tag, ns):
+                line.remove(e)
+        for ser in line.findall("c:ser", ns):
+            line.remove(ser)
+        for e in line.findall("c:varyColors", ns):
+            line.remove(e)
+        line.insert(1, copy.deepcopy(sers[1]))          # after c:grouping
+        bar.remove(sers[1])
+        bar.addnext(line)
+        b = io.BytesIO()
+        prs.save(b)
+        r = self.run_x(self.write("combo.pptx", b.getvalue()), "pptx")
+        self.assertTrue(r["ok"], r)
+        _, body = self.body(r)
+        self.assertIn("REVENUE-COLUMNS", body)
+        self.assertIn("PROFIT-LINE", body, "the line plot is read too")
+        self.assertIn("7", body)
+
     def test_pptx_deep_groups_and_hidden_shapes(self):
         for depth in (22, 60):
             r = self.run_x(self.pptx_deep(depth), "pptx")
