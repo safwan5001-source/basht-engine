@@ -84,7 +84,9 @@ EMBED_OK_EXT = (".png", ".jpeg", ".jpg", ".gif", ".emf", ".wmf", ".tif", ".tiff"
 EXTERNAL_REL = re.compile(rb'<Relationship\b[^>]*?TargetMode\s*=\s*"External"[^>]*>', re.I)
 REL_TYPE = re.compile(rb'Type\s*=\s*"[^"]*/([A-Za-z]+)"')
 DDE_XML = re.compile(rb"<f[ >][^<]{0,400}?(?:\w+\|'|\bDDE\w*\s*\()|<ddeLink\b|\bDDEAUTO\b|<w:instrText[^>]*>\s*DDE", re.I)
-FORMULA_TAG = re.compile(rb"<f[ >/]")
+# a formula element, with or without a namespace prefix (<f>, <f t=..>, <s:f>) and with any white space (a newline, a tab) before its attributes:
+# conservative on purpose, because "no formulas" makes the worker skip the formula pass (an uncached formula would then vanish silently)
+FORMULA_TAG = re.compile(rb"<(?:[A-Za-z_][\w.\-]*:)?f[\s>/]")
 HIDDEN_XML = re.compile(rb'<(?:row|col)\b[^>]*\shidden\s*=\s*"(?:1|true)"|<p:sld\b[^>]*\sshow\s*=\s*"(?:0|false)"', re.I)
 HIDDEN_PARTS = ("xl/worksheets/", "ppt/slides/")       # docx hidden text / tracked deletions are detected by the worker
 

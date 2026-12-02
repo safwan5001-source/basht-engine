@@ -125,6 +125,17 @@ class Contract(unittest.TestCase):
     def case(self, name):
         return next(c for c in CASES if c.name == name)
 
+    def test_formula_tag_detection_is_conservative(self):
+        """Codex P2 (PR #3): <s:f> (a namespace prefix) and <f\\n...> (white space after the name) are formulas too."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("safe_extract_under_test", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "safe_extract.py"))
+        se = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(se)
+        for yes in (b"<f>", b"<f t=\"shared\">", b"<s:f>", b"<x:f t=\"array\">", b"<f\n t=\"shared\">", b"<f\t>", b"<f/>", b"<a.b-c:f >"):
+            self.assertTrue(se.FORMULA_TAG.search(b"<c r=\"A1\">" + yes), yes)
+        for no in (b"<font>", b"<sheetFormatPr/>", b"<fill>", b"<s:fills>", b"<format>"):
+            self.assertFalse(se.FORMULA_TAG.search(no), no)
+
     def test_warnings_are_the_closed_set(self):
         codes = {"text_truncated", "pages_truncated", "rows_truncated", "sheets_truncated", "scanned_unreadable",
                  "scanned_images_only", "ocr_used", "not_utf8_text", "formulas_uncached", "hidden_content",
