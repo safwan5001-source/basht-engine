@@ -1,7 +1,7 @@
 {
   "id": "basht-hq",
   "name": "BASHT HQ governance",
-  "description": "before_tool_call governance (risk table, session binding, tasks, grants, kill switch, oversight holds, budget, egress/DLP), attested broker__* tools, after_tool_call audit export to the control plane; P2: broker__web_search + hq__egress_request, before_agent_run (hook-only sessions for new agents, budget precheck), llm_output usage meter, per-run ceiling for new agents, memory guard for new agents' workspaces; P3: quota guard, org tools (hq__task_delegate / hq__org_status for BASHT, hq__task_update / hq__task_report for assignees). Enforces by default; observe-only only when chosen explicitly; P4: broker__visual_check (deterministic visual gate against the owner-approved brand registry) and broker__attachment_stage (sealed outbound attachments).",
+  "description": "before_tool_call governance (risk table, session binding, tasks, grants, kill switch, oversight holds, budget, egress/DLP), attested broker__* tools, after_tool_call audit export to the control plane; P2: broker__web_search + hq__egress_request, before_agent_run (hook-only sessions for new agents, budget precheck), llm_output usage meter, per-run ceiling for new agents, memory guard for new agents' workspaces; P3: quota guard, org tools (hq__task_delegate / hq__org_status for BASHT, hq__task_update / hq__task_report for assignees); P5: working tools (hq__compute exact decimal arithmetic, hq__knowledge_search / hq__knowledge_propose, hq__task_read, and for the oversight agents hq__audit_read / hq__oversight_alert). Enforces by default; observe-only only when chosen explicitly; P4: broker__visual_check (deterministic visual gate against the owner-approved brand registry) and broker__attachment_stage (sealed outbound attachments).",
   "categories": [
     "other"
   ],
@@ -19,7 +19,13 @@
       "hq__task_update",
       "hq__task_report",
       "hq__task_delegate",
-      "hq__org_status"
+      "hq__org_status",
+      "hq__compute",
+      "hq__knowledge_search",
+      "hq__knowledge_propose",
+      "hq__task_read",
+      "hq__audit_read",
+      "hq__oversight_alert"
     ]
   },
   "toolMetadata": {
@@ -60,6 +66,24 @@
       "optional": true
     },
     "hq__org_status": {
+      "optional": true
+    },
+    "hq__compute": {
+      "optional": true
+    },
+    "hq__knowledge_search": {
+      "optional": true
+    },
+    "hq__knowledge_propose": {
+      "optional": true
+    },
+    "hq__task_read": {
+      "optional": true
+    },
+    "hq__audit_read": {
+      "optional": true
+    },
+    "hq__oversight_alert": {
       "optional": true
     }
   },
