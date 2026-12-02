@@ -308,7 +308,7 @@ test('tool-events exporter: bounded queue, retry with backoff on CP failure, dro
   ex.stop(); ev(99); assert.equal(ex.queued(), 0, 'stopped: nothing queued');
 });
 
-test('real OpenClaw loads the plugin: 7 typed hooks, 11 optional tools, no diagnostics; config schema enforced', { timeout: 600_000 }, async (t) => {
+test('real OpenClaw loads the plugin: 7 typed hooks, every optional tool (PLUGIN_TOOL_NAMES), no diagnostics; config schema enforced', { timeout: 600_000 }, async (t) => {
   const root = process.env.OPENCLAW_PACKAGE_ROOT;
   if (!root || !existsSync(join(root, 'openclaw.mjs'))) return t.skip('OPENCLAW_PACKAGE_ROOT not set');
   const tmp = await mkdtemp(join(tmpdir(), 'basht-hq-oc-'));
