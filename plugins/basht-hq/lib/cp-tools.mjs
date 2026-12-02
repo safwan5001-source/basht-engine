@@ -89,8 +89,14 @@ export function makeOrgTool(def, toolContext, { cp, mainAgentId = 'main' } = {})
 //   hq__task_read         POST /tasks/get          the bound task (main: a named tenant + task)
 //   hq__audit_read        POST /audit/list         miyar / haseen only (the CP serves it to the oversight principal, TD-B, only)
 //   hq__oversight_alert   POST /oversight/alerts   miyar / haseen only (same); the tenant is the one bound to the session
-// Not yet implemented here (allow-listed in the specs, classified in risk.mjs, but the CP routes need a bound-session or main-only
-// shape that is not safe to guess): hq__task_create, hq__grant_request, hq__artifact_put, hq__note_put, hq__escalate, hq__evidence_request.
+// Not implemented here (allow-listed in the specs and classified in risk.mjs, so the policy hook still governs them; the host reports an
+// unknown tool until they exist):
+//   hq__task_create, hq__evidence_request  the CP has POST /tasks (TaskIn: idempotency key, kinds work / evidence_request), so these CAN be built
+//                                          without a CP change; left out of this change (not requested in the brief): follow-up
+//   hq__escalate                           no CP route; closest are POST /tasks/transition to `escalated` (= hq__task_update) and, for the
+//                                          overseers, POST /oversight/alerts (= hq__oversight_alert): needs a decision / CP route
+//   hq__grant_request                      no gateway route (POST /grants is owner-only; /approvals/request is for one effect): needs a CP change
+//   hq__artifact_put, hq__note_put         no CP route and no CP storage for them: need a CP change
 const DEC = { type: 'string', pattern: NUMBER_PATTERN, maxLength: MAX_INT_DIGITS + MAX_DECIMALS + 2 };
 const DP = { type: 'integer', minimum: 0, maximum: MAX_DECIMALS };
 const HOST_TASK = { type: 'string', pattern: UUID, description: 'supplied by the host from the session binding; ignored if you set it' };

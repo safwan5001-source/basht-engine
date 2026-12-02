@@ -334,7 +334,7 @@ test('every hq__ tool the shipped agent specs allow-list is either implemented h
     for (const n of spec.entry?.tools?.alsoAllow ?? []) if (/^hq__/.test(n)) wanted.add(n);
   }
   assert.ok(wanted.size >= 10, 'found the spec tools');
-  const NOT_YET = ['hq__task_create', 'hq__grant_request', 'hq__artifact_put', 'hq__note_put', 'hq__escalate', 'hq__evidence_request'];   // see the cp-tools.mjs header: no safe plugin shape without a CP change
+  const NOT_YET = ['hq__task_create', 'hq__grant_request', 'hq__artifact_put', 'hq__note_put', 'hq__escalate', 'hq__evidence_request'];   // reasons per tool are in the comment above AGENT_TOOLS in cp-tools.mjs
   const missing = [...wanted].filter((n) => !CP_TOOL_NAMES.includes(n)).sort();
   assert.deepEqual(missing, [...NOT_YET].sort());
   for (const n of NOT_YET) assert.ok(classify(n), n + ' stays classified (deny-by-default would otherwise hide it)');
