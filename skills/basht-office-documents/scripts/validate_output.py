@@ -19,7 +19,7 @@ import zipfile
 from decimal import ROUND_HALF_UP, Decimal
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from office_common import EXTRACTOR, OFFICE_PYTHON, has_arabic, is_outbox_path  # noqa: E402
+from office_common import EXTRACTOR, OFFICE_PYTHON, extractor_env, has_arabic, is_outbox_path  # noqa: E402
 
 CHECKS = []
 
@@ -136,7 +136,7 @@ def extractor_check(path, ext, spec):
         try:
             p = subprocess.run([OFFICE_PYTHON, "-I", "-S", EXTRACTOR, path, "--kind", ext, "--out", os.path.join(td, "o"),
                                 "--python", OFFICE_PYTHON, "--wait-lock", "60"], capture_output=True, timeout=200,
-                               env={"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"})
+                               env=extractor_env())
             r = json.loads(p.stdout)
         except Exception as e:
             return check("extractor_reads_it", False, type(e).__name__)

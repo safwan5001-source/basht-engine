@@ -130,6 +130,25 @@ class SkillScripts(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertEqual(r["coverage_ar"], "قرأت 4 من 4 شريحة (مع ملاحظات المتحدث)")
 
+    def test_extractor_env_forwards_the_required_isolation(self):
+        """Codex P2 (PR #3): the helpers' extractor parent gets the owner's OFFICE_REQUIRE_SANDBOX (validated), nothing else from the environment."""
+        import importlib
+        import sys
+        sys.path.insert(0, SCRIPTS)
+        oc = importlib.import_module("office_common")
+        keep = os.environ.get("OFFICE_REQUIRE_SANDBOX")
+        try:
+            for val, want in (("seccomp", "seccomp"), ("audit-hook-only", "audit-hook-only"), ("kernel", "kernel"), ("bogus", None), ("", None)):
+                os.environ["OFFICE_REQUIRE_SANDBOX"] = val
+                env = oc.extractor_env()
+                self.assertEqual(env.get("OFFICE_REQUIRE_SANDBOX"), want, val)
+                self.assertEqual(set(env) - {"OFFICE_REQUIRE_SANDBOX"}, {"LANG", "PATH"})
+        finally:
+            if keep is None:
+                os.environ.pop("OFFICE_REQUIRE_SANDBOX", None)
+            else:
+                os.environ["OFFICE_REQUIRE_SANDBOX"] = keep
+
 
 if __name__ == "__main__":
     unittest.main()

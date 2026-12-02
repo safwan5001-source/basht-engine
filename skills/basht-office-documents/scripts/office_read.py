@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from office_common import EXTRACTOR, OFFICE_PYTHON  # noqa: E402
+from office_common import EXTRACTOR, OFFICE_PYTHON, extractor_env  # noqa: E402
 
 KIND_BY_EXT = {".pdf": "pdf", ".docx": "docx", ".xlsx": "xlsx", ".pptx": "pptx", ".xls": "xls", ".txt": "txt",
                ".md": "md", ".csv": "csv", ".json": "json"}
@@ -98,7 +98,7 @@ def main(argv):
         cmd += ["--render", a.render]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=200, stdin=subprocess.DEVNULL,
-                           env={"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"})
+                           env=extractor_env())
         r = json.loads(p.stdout)
     except Exception:
         r = {"ok": False, "error": "engine_unavailable"}

@@ -87,3 +87,13 @@ def report(path, relpath, extra=None):
     out = {"ok": True, "path": path, "relpath": relpath, "marker": marker(relpath)}
     out.update(extra or {})
     print(json.dumps(out, ensure_ascii=False))
+
+
+def extractor_env():
+    """The environment of the extractor's PARENT process (otherwise empty). The isolation level the owner required (OFFICE_REQUIRE_SANDBOX) is passed
+    on, validated, so an owner-approved downgrade is honoured by the same extractor the upload path uses; the parsing worker keeps an empty environment."""
+    env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"}
+    v = os.environ.get("OFFICE_REQUIRE_SANDBOX", "").strip()
+    if v in ("kernel", "seccomp", "audit-hook-only"):
+        env["OFFICE_REQUIRE_SANDBOX"] = v
+    return env
