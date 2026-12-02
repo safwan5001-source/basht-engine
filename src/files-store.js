@@ -191,7 +191,22 @@ export function createFilesStore({ stateDir, now = Date.now, log, maxStagedBytes
       return regular(p.file(id, KINDS[sent.kind].ext)) ? { ...sent, where: "files" } : null;
     }
     const staged = readJson(p.readyMeta(id));
-    if (staged && staged.id === id && Object.hasOwn(KINDS, staged.kind) && regular(p.ready(id))) return { ...staged, where: "staging" };
+    if (staged && staged.id === id && Object.hasOwn(KINDS, staged.kind)) {
+      if (regular(p.ready(id))) return { ...staged, where: "staging" };
+      // Codex P2 (B7 PR): a promotion interrupted AFTER the original was renamed into app-files but BEFORE the final metadata was published.
+      // The bytes are safe; finish the promotion from the staged record instead of leaving the file unreachable (the client message key of
+      // that send is unknown, so `sentKey` is null: a resend of it cannot reuse the file, the owner re-attaches).
+      if (regular(p.file(id, KINDS[staged.kind].ext))) {
+        try {
+          if (staged.derived && regular(p.readyMd(id)) && !regular(p.derived(id))) fs.renameSync(p.readyMd(id), p.derived(id));
+          try { if (staged.sheets) fs.renameSync(p.readySheets(id), p.sheets(id)); } catch { /* an aid only */ }
+          const sent = { ...staged, state: "sent", expiresAt: null, sentAt: now(), sentKey: null };
+          writeAtomic(p.meta(id), JSON.stringify(sent));
+          unlinkQuiet(p.readyMeta(id));
+          return { ...sent, where: "files" };
+        } catch { return null; }
+      }
+    }
     return null;
   }
 

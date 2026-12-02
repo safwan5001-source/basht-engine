@@ -185,3 +185,20 @@ test("fix 9: the PDF pre-check runs in a worker: a stalling PDF is ended at the 
     await w.abort();
   }
 });
+
+// Codex P2 (PR #3): a promotion interrupted after the original was renamed into app-files but before the final metadata was written
+test("an interrupted promotion (original renamed, final metadata missing) is completed by get(): the file stays reachable and the bytes are intact", async () => {
+  const fs = await import("node:fs"); const os = await import("node:os"); const path = await import("node:path");
+  const { createFilesStore } = await import("./files-store.js");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "promo-"));
+  const s = createFilesStore({ stateDir: d, now: () => 5_000 }).init();
+  const w = s.beginUpload(); await w.append(Buffer.from("a,b\n1,2\n")); const fin = w.finish();
+  const rec = s.commitStaged({ id: fin.id, kind: "csv", size: fin.size, sha256: fin.sha256, extract: { kind: "csv", truncated: false, warnings: [] } });
+  fs.renameSync(path.join(s.stagingDir, `${rec.id}.ready`), path.join(s.filesDir, `${rec.id}.csv`)); // the crash: renamed, no final metadata
+  assert.equal(fs.existsSync(path.join(s.filesDir, `${rec.id}.meta.json`)), false);
+  const again = createFilesStore({ stateDir: d, now: () => 6_000 }).init(); // a restart
+  const got = again.get(rec.id);
+  assert.ok(got, "reachable after the restart"); assert.equal(got.where, "files"); assert.equal(got.state, "sent");
+  assert.equal(fs.readFileSync(again.originalPath(got), "utf8"), "a,b\n1,2\n");
+  assert.equal(fs.existsSync(path.join(s.stagingDir, `${rec.id}.ready.json`)), false, "the staged record is gone: nothing left to sweep wrongly");
+});

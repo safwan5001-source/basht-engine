@@ -694,3 +694,23 @@ test("alignment: the message total counts sendBytes — transcoded texts whose U
     assert.equal((await send(b, K2, { files: ids.slice(0, 1) })).status, 202, "one alone fits");
   } finally { await b.close(); }
 });
+
+// Codex P2 (PR #3): the idempotency check is repeated once the extraction slot is held
+test("concurrent uploads with one ?idem=: the second (queued behind the first) answers the first file, not a duplicate; other bytes -> 409", async () => {
+  let open; const x = fakeExtractor({ gate: new Promise((r) => { open = r; }) });
+  const b = await bridge({ extractor: x, extractWaitMs: 5_000 });
+  try {
+    const first = b.upload(docx(), `?idem=${IDEM}`);
+    await sleep(40);
+    const same = b.upload(docx(), `?idem=${IDEM}`); // queued behind the first, which has not committed yet
+    const other = b.upload(Buffer.from("other bytes"), `?idem=${IDEM}`);
+    await sleep(40);
+    open();
+    const [r1, r2, r3] = [await first, await same, await other];
+    assert.equal(r1.status, 201);
+    assert.deepEqual([r2.status, r2.json.file.id, r2.json.repeated], [201, r1.json.file.id, true]);
+    assert.deepEqual([r3.status, r3.json.reason], [409, "idem_reused"]);
+    assert.equal(x.calls.length, 1, "only one extraction ran");
+    assert.equal((await b.call("GET", "/status")).json.files.usage.count, 1, "one file stored, no duplicate");
+  } finally { await b.close(); }
+});

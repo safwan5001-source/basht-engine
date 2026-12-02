@@ -427,13 +427,19 @@ export function registerFileRoutes(router, ctx) {
       const fin = w.finish();
       if (!ctx.hashMatchesSignature(res, fin.sha256)) { await w.abort(); w = null; return ctx.signatureRejected(res, "body"); }
       if (declared256 !== undefined && declared256 !== fin.sha256) { await w.abort(); w = null; return res.status(400).json({ ok: false, error: "bad_request", reason: "digest_mismatch" }); }
-      if (idem) {
+      // The same key twice: the second answer is the first file (same bytes) or a conflict (other bytes). Checked before waiting for the slot AND again
+      // once it is held: two concurrent uploads with one key both miss the first check, and the second must not stage a duplicate (Codex P2, PR #3).
+      const idemAnswer = async () => {
+        if (!idem) return null;
         const hit = st.byIdem(idem, fin.sha256);
         if (hit?.conflict) { await w.abort(); w = null; return res.status(409).json({ ok: false, error: "conflict", reason: "idem_reused" }); }
         if (hit?.rec) { await w.abort(); w = null; return res.status(201).json({ ok: true, file: fileView(hit.rec), extract: hit.rec.extract ?? null, repeated: true }); }
-      }
+        return null;
+      };
+      let early = await idemAnswer(); if (early) return early;
       release = await service.slot.acquire(service.extractWaitMs);
       if (!release) { await w.abort(); w = null; return refuse(res, "busy", busyExtra()); }
+      early = await idemAnswer(); if (early) return early;
       try { inspected = await service.inspect(w.partPath, hint ?? null, { soft: softHint !== undefined }); } catch { inspected = { error: "corrupt" }; }
       if (inspected.error) { await w.abort(); w = null; return refuse(res, inspected.error, inspected.error === "busy" ? busyExtra() : {}); }
       let meta;
