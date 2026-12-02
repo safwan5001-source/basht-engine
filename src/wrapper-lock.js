@@ -9,9 +9,10 @@
 //
 // Guarantees (each is tested in src/wrapper-lock.test.mjs):
 //   * the lock file appears atomically WITH its content (tmp file + link()), so a reader never sees an empty or partial lock;
-//   * a lock is stale if it is unreadable/malformed, its timestamp is in the future or older than 10 minutes, it names this very pid but a nonce this
+//   * a lock is stale if it is unreadable/malformed, its timestamp is in the future, it names this very pid but a nonce this
 //     process does not hold (a leftover of an earlier incarnation), the boot id differs, the holder process is gone, or the holder pid now belongs to a
-//     process with another start time (PID reuse after a container restart: PIDs are deterministic there);
+//     process with another start time (PID reuse after a container restart: PIDs are deterministic there). A holder whose identity is PROVEN (same pid, same /proc start time, same boot)
+//     is never stale by age, however slow it is; age (10 min) only counts where /proc is unavailable;
 //   * a stale lock is taken over by rename() to a unique name followed by a re-check of what was moved (never unlink-then-create); if the moved file
 //     turns out to be live it is linked back;
 //   * release only removes a lock that still carries this run's nonce; `held()` lets a holder re-verify before each write.
@@ -63,13 +64,13 @@ export async function judge(raw, now, sys) {
   if (!j || !Number.isInteger(j.pid) || j.pid <= 0 || typeof j.ts !== "number" || !Number.isFinite(j.ts) || typeof j.nonce !== "string" || !j.nonce) return { stale: true, why: "empty or malformed" };
   if (j.pid === process.pid) return HELD.has(j.nonce) ? { stale: false } : { stale: true, why: "names this pid but not a lock this process holds (leftover of an earlier incarnation)" };
   if (j.ts > now + FUTURE_SKEW_MS) return { stale: true, why: "timestamp in the future" };
-  if (now - j.ts > LOCK_MAX_AGE_MS) return { stale: true, why: "older than 10 minutes" };
   const boot = await sys.bootId();
   if (boot && j.boot !== boot) return { stale: true, why: "another boot" };
   const st = await sys.startOf(j.pid);
   if (st === "gone") return { stale: true, why: "holder process is gone" };
-  if (st) { if (!j.start || j.start !== st) return { stale: true, why: "pid reused by another process" }; return { stale: false }; }
-  return sys.alive(j.pid) ? { stale: false } : { stale: true, why: "holder process is gone" };    // no /proc: the weaker check
+  if (st) return !j.start || j.start !== st ? { stale: true, why: "pid reused by another process" } : { stale: false };       // identity proven: a running holder is NEVER stale by age (a slow run is not a dead one)
+  if (!sys.alive(j.pid)) return { stale: true, why: "holder process is gone" };
+  return now - j.ts > LOCK_MAX_AGE_MS ? { stale: true, why: "older than 10 minutes and its identity cannot be proven (no /proc)" } : { stale: false };   // the weak check: only here does age count
 }
 
 async function createLinked(dir, lock, content) {         // atomic create-with-content: the lock never exists empty or partial

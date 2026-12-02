@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdtemp, readFile, writeFile, mkdir, symlink, lstat, readdir, chmod } from "node:fs/promises";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLock, ensureWrapperDir, judge, realSys, withWrapperLock, WRAPPER_DIR, LOCK_NAME } from "./wrapper-lock.js";
@@ -23,7 +24,7 @@ test("acquire creates the lock WITH content, a second acquire in the same proces
 
 test("race: many concurrent acquires, exactly ONE holds the lock (also when the lock they all find is stale)", async () => {
   for (const preStale of [false, true]) {
-    const d = await tmp(); const dir = await ensureWrapperDir(d); if (preStale) await writeFile(lockPath(d), lockText({ pid: 4242, ts: Date.now() - 3_600_000 }));
+    const d = await tmp(); const dir = await ensureWrapperDir(d); if (preStale) await writeFile(lockPath(d), lockText({ pid: 4242, start: "999" }));   // PID reused: stale
     const rs = await Promise.all(Array.from({ length: 12 }, () => acquireLock(dir, { sys: fakeSys() })));
     assert.equal(rs.filter((r) => r.handle).length, 1, `preStale=${preStale}`); assert.equal(rs.filter((r) => r.locked).length, 11);
     const winner = rs.find((r) => r.handle); assert.equal(await winner.handle.held(), true); await winner.handle.release();
@@ -33,12 +34,16 @@ test("race: many concurrent acquires, exactly ONE holds the lock (also when the 
 test("staleness: empty, partial, malformed, future ts, too old, other boot, holder gone, PID reused (other start time), same pid with a nonce this process does not hold", async () => {
   const sys = fakeSys(); const now = Date.now();
   const cases = {
-    empty: "", partial: '{"v":1,"pid":42', array: "[]", noNonce: JSON.stringify({ pid: 4242, ts: now }), future: lockText({ ts: now + 3_600_000 }), old: lockText({ ts: now - 11 * 60_000 }),
+    empty: "", partial: '{"v":1,"pid":42', array: "[]", noNonce: JSON.stringify({ pid: 4242, ts: now }), future: lockText({ ts: now + 3_600_000 }),
     boot: lockText({ boot: "boot-0" }), gone: lockText({ pid: 31337 }), reused: lockText({ start: "999" }), noStart: lockText({ start: null }), ours_leftover: lockText({ pid: process.pid, nonce: "from-a-previous-incarnation" }),
   };
   for (const [name, raw] of Object.entries(cases)) assert.equal((await judge(raw, now, sys)).stale, true, name);
   assert.equal((await judge(lockText({}), now, sys)).stale, false, "a fresh lock of a live holder with the same start time is live");
   assert.equal((await judge(lockText({ ts: now + 30_000 }), now, sys)).stale, false, "small clock skew is tolerated");
+  assert.equal((await judge(lockText({ ts: now - 3 * 3_600_000 }), now, sys)).stale, false, "a holder whose identity is proven is NEVER stale by age: a slow run is not a dead one");
+  const weak = fakeSys({ startOf: async () => null, alive: () => true });
+  assert.equal((await judge(lockText({ ts: now - 3_600_000 }), now, weak)).stale, true, "no /proc: only here does age count"); assert.equal((await judge(lockText({ ts: now - 60_000 }), now, weak)).stale, false);
+  assert.equal((await judge(lockText({ ts: now - 60_000 }), now, fakeSys({ startOf: async () => null, alive: () => false }))).stale, true, "no /proc and not alive");
 });
 
 test("real /proc: a lock naming our parent process with a WRONG start time is stale (PID reuse); with its real start time it is live", async (t) => {
@@ -93,4 +98,17 @@ test("a long wait (more polls than the conflict budget) still gets the lock; and
   for (let i = 0; i < 40; i++) {
     const rs = await Promise.all(Array.from({ length: 8 }, () => acquireLock(dir))); assert.equal(rs.filter((r) => r.handle).length, 1, `round ${i}`); await rs.find((r) => r.handle).handle.release();
   }
+});
+
+test("cross-process: a REAL child process holds the lock (with a timestamp hours old): this process is locked out, the child's death frees it at once (SIGKILL, no cleanup)", async (t) => {
+  const start = await realSys.startOf(process.pid); if (!start || start === "gone") return t.skip("no /proc");
+  const d = await tmp(); const script = join(d, "holder.mjs"); const lib = new URL("./wrapper-lock.js", import.meta.url).href;
+  await writeFile(script, `import { acquireLock, ensureWrapperDir } from ${JSON.stringify(lib)};\nconst a = await acquireLock(await ensureWrapperDir(process.argv[2]), { now: () => Date.now() - 3 * 3600_000 });\nconsole.log(a.handle ? "held" : "locked");\nsetInterval(() => {}, 1000);\n`);
+  const child = spawn(process.execPath, [script, d], { stdio: ["ignore", "pipe", "inherit"] });
+  try {
+    await new Promise((res, rej) => { child.stdout.once("data", (b) => (String(b).includes("held") ? res() : rej(new Error("child did not get the lock")))); child.once("error", rej); });
+    const dir = join(d, WRAPPER_DIR); const a = await acquireLock(dir); assert.equal(a.locked, true, "a live holder in another process, even with an old timestamp");
+    const exited = new Promise((r) => child.once("exit", r)); child.kill("SIGKILL"); await exited;
+    const b = await acquireLock(dir); assert.ok(b.handle, "the dead holder's lock is taken over"); await b.handle.release();
+  } finally { child.kill("SIGKILL"); }
 });
