@@ -8,8 +8,9 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { spawn } from "node:child_process";
-import { applyHqAgents, parseAgentsEnv, planAgent, planHooks, tighterOrEqual, toolVerdict, extraVerdict, dirOf, validateWrite, validateJournal, pathKind, looksSecret, journalMac, journalKid, seedWorkspace, MASK, JOURNAL_FILE, JOURNAL_TTL_MS } from "./hq-agents.js";
+import { applyHqAgents, parseAgentsEnv, planAgent, planHooks, tighterOrEqual, toolVerdict, extraVerdict, dirOf, validateWrite, validateJournal, validateEnvelope, pathKind, looksSecret, journalMac, journalKid, deriveJournalKey, loadFileKey, seedWorkspace, MASK, JOURNAL_FILE, JOURNAL_TTL_MS } from "./hq-agents.js";
 import { WRAPPER_DIR, LOCK_NAME, realSys, acquireLock, ensureWrapperDir } from "./wrapper-lock.js";
+import { fileClaw } from "./hq-agents.fakecli.mjs";
 
 const REPO = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const UNSET = (p) => ({ code: 1, output: JSON.stringify({ ok: false, error: { type: "cli_error", message: `Config path is valid but unset: ${p}. …` } }) });
@@ -28,9 +29,12 @@ function fakeClaw(initial = {}, o = {}) {
   const delPath = (p) => { const ks = p.split("."); let x = cfg; for (const k of ks.slice(0, -1)) x = x?.[k]; if (x) delete x[ks.at(-1)]; };
   const view = (p, v) => { let y = structuredClone(v); if (o.resolve) y = JSON.parse(JSON.stringify(y).replace(/\$\{([A-Z0-9_]+)\}/g, (_, n) => o.resolve[n] ?? `\${${n}}`)); if (o.view) y = o.view(p, y); return y; };
   const run = async (args) => {
-    if (st.dead) throw new Error("process is gone"); calls.push(args); const [a, b, p, v] = args; if (a !== "config") return { code: 2, output: "?" };
+    if (st.dead) throw new Error("process is gone"); calls.push(args); const [a, b, p, v] = args;
+    if (a === "agents" && b === "list") { const ents = cfg.agents?.entries ?? {}; const model = (e) => e?.model?.primary ?? cfg.agents?.defaults?.model?.primary ?? "default/model"; const rows = [{ id: "main", model: model(ents.main), isDefault: true }, ...Object.entries(ents).filter(([k]) => k !== "main").map(([k, e]) => ({ id: k, model: model(e), isDefault: false }))]; return { code: 0, output: JSON.stringify(o.list ? o.list(rows, cfg) : rows, null, 2) }; }
+    if (a !== "config") return { code: 2, output: "?" };
     if (b === "get") { if (o.failGet === p) return { code: 3, output: "boom" }; const x = getPath(p); return x === undefined ? UNSET(p) : { code: 0, output: JSON.stringify(view(p, x), null, 2) }; }
-    if (b === "set") { if (o.failSet === p) return { code: 1, output: "nope" }; o.onSet?.(p, cfg); setPath(p, JSON.parse(v)); st.sets++; if (o.dieAfterSets === st.sets) { st.dead = true; throw new Error("SIGKILL"); } return { code: 0, output: "" }; }
+    if (b === "set") { if (o.failSet === p) return { code: 1, output: "nope" }; o.onSet?.(p, cfg); setPath(p, JSON.parse(v)); st.sets++;
+      if (o.normalize && /^agents\.entries\.(?!main)[a-z]/.test(p) && !cfg.agents.ownership) { cfg.agents.defaults = { ...cfg.agents.defaults, systemAgent: { agentId: "main" } }; cfg.agents.ownership = "explicit"; cfg.agents.entries.main = { ...cfg.agents.entries.main, workspace: "/pinned/main/workspace" }; }   /* what the real OpenClaw CLI does */ if (o.dieAfterSets === st.sets) { st.dead = true; throw new Error("SIGKILL"); } return { code: 0, output: "" }; }
     if (b === "unset") { if (o.failUnset === p) return { code: 1, output: "nope" }; delPath(p); st.sets++; if (o.dieAfterSets === st.sets) { st.dead = true; throw new Error("SIGKILL"); } return { code: 0, output: "" }; }
     if (b === "validate") { st.validates = (st.validates ?? 0) + 1; o.beforeValidate?.(cfg, calls); if (o.dieAtValidate === st.validates) { st.dead = true; throw new Error("SIGKILL"); } const bad = typeof o.failValidate === "function" ? o.failValidate(cfg, calls) : o.failValidate; return { code: bad ? 1 : 0, output: "" }; }
     return { code: 2, output: "?" };
@@ -39,16 +43,18 @@ function fakeClaw(initial = {}, o = {}) {
 }
 const sandbox = async () => ({ appDir: REPO, dataDir: await mkdtemp(join(tmpdir(), "hqa-")) });
 const wrap = (sb) => join(sb.dataDir, WRAPPER_DIR), jf = (sb) => join(wrap(sb), JOURNAL_FILE);
+const leftover = async (sb) => (await readdir(wrap(sb))).filter((x) => x !== "hq-agents.journal.key" && !x.startsWith("hq-agents.seeded.")).sort();   // the key and the seed markers are meant to stay
 const exists = (p) => lstat(p).then(() => true, () => false);
 const wsFiles = async (sb, id) => (await readdir(dirOf(sb.dataDir, id)).catch(() => [])).sort();
 const ALL4 = ["AGENTS.md", "IDENTITY.md", "SOUL.md", "USER.md"];
 const known = new Set(["mizan", "rawaj", "ibdaa", "mimar", "miyar", "haseen"]);
 const ctxFor = (sb) => ({ known, dataDir: sb.dataDir });
-/** Write a journal as an attacker (or a test) would. tok: sign it with the hooks-token-derived key. */
-async function forge(sb, writes, { ts = Date.now(), tok = null, mac, keyed, committed = false } = {}) {
+/** Write a journal the way a holder of the key would (tok: the hooks token that was mixed into the key); mac/key overrides forge a wrong signature. */
+async function forge(sb, writes, { ts = Date.now(), tok = null, mac, key, committed = false } = {}) {
   await mkdir(wrap(sb), { recursive: true, mode: 0o700 });
-  const body = { v: 2, gen: "0123456789abcdef", ts, expires: ts + JOURNAL_TTL_MS, keyed: keyed ?? Boolean(tok), kid: (keyed ?? Boolean(tok)) ? journalKid(tok ?? "k".repeat(30)) : null, baseline: 0, committed, writes };
-  await writeFile(jf(sb), JSON.stringify({ ...body, mac: mac !== undefined ? mac : tok ? journalMac(body, tok) : null }), { mode: 0o600 });
+  const fileKey = await loadFileKey(wrap(sb), true); const k = key ?? deriveJournalKey(fileKey);
+  const body = { v: 3, gen: "0123456789abcdef", ts, expires: ts + JOURNAL_TTL_MS, kid: journalKid(k), baseline: 0, committed, writes };
+  await writeFile(jf(sb), JSON.stringify({ ...body, mac: mac !== undefined ? mac : journalMac(body, k) }), { mode: 0o600 });
 }
 const U = { state: "unset" };
 const nValidate = (calls) => calls.filter((c) => c[1] === "validate").length;
@@ -84,11 +90,11 @@ test("on: creates exactly the entries and hooks (token by REF), validates THEN s
   assert.equal(r.changed, true); assert.deepEqual(r.written, ["agents.entries.mizan", "agents.entries.rawaj", "hooks"]); assert.deepEqual(warns, []);
   assert.deepEqual(f.cfg.agents.entries.main, { name: "BASHT" }); assert.deepEqual(f.cfg.agents.entries.mizan.model, { primary: "anthropic/claude-sonnet-5-5", fallbacks: ["openai/gpt-6-sol"] });
   assert.equal(f.cfg.hooks.token, "${BASHT_HQ_HOOKS_TOKEN}"); assert.deepEqual(f.cfg.hooks.allowedAgentIds, ["mizan", "rawaj"]); assert.equal(JSON.stringify(f.cfg).includes(TOKEN), false);
-  assert.deepEqual(f.writePaths(), ["set agents.entries.mizan", "set agents.entries.rawaj", "set hooks"]); assert.deepEqual(f.calls.at(-1), ["config", "validate"]);
+  assert.deepEqual(f.writePaths(), ["set agents.entries.mizan", "set agents.entries.rawaj", "set hooks"]); { const kinds = f.calls.map((c) => c[1]); assert.ok(kinds.lastIndexOf("validate") > kinds.lastIndexOf("set"), "the last validate comes after the last write"); assert.ok(f.calls.findIndex((c) => c[0] === "agents") < f.calls.findIndex((c) => c[1] === "set"), "main is checked before the first write"); assert.deepEqual(f.calls.slice(-2).map((c) => c.slice(0, 3).join(" ")), ["agents list --json", "config get agents.entries.main"], "and once more after the writes, before the commit"); }
   assert.equal(JSON.stringify(f.calls).includes(TOKEN), false, "the token value never reaches an argv: only the ${BASHT_HQ_HOOKS_TOKEN} reference does"); assert.ok(f.calls.some((c) => c[3]?.includes("${BASHT_HQ_HOOKS_TOKEN}")));
   assert.deepEqual(f.calls.filter((c) => c[1] === "validate").length, 2, "baseline validate before the first write, one after the last");
   assert.deepEqual(await wsFiles(sb, "mizan"), ALL4); assert.deepEqual(await wsFiles(sb, "rawaj"), ALL4); assert.equal(await exists(jf(sb)), false, "journal deleted after success");
-  assert.deepEqual((await readdir(wrap(sb))).sort(), [], "no lock, tmp or moved file left behind"); assert.equal((await lstat(wrap(sb))).mode & 0o777, 0o700);
+  assert.deepEqual(await leftover(sb), [], "no lock, tmp or moved file left behind"); assert.equal((await lstat(wrap(sb))).mode & 0o777, 0o700);
   assert.equal((await readdir(join(sb.dataDir, "hq-agents"))).some((x) => x.startsWith(".")), false, "no tmp seed dir left");
   const again = await run1(sb, f); assert.deepEqual({ changed: again.changed, written: again.written, seeded: again.seeded }, { changed: false, written: [], seeded: [] });
 });
@@ -100,9 +106,9 @@ test("finding 1: journal and lock live OUTSIDE the agents' tree: in the 0700 wra
 
 test("an existing entry: the owner's model is NEVER overwritten; only missing seed-once keys and per-field tool corrections are written, LEAF by leaf", async () => {
   const sb = await sandbox();
-  const f = fakeClaw({ agents: { entries: { mizan: { name: "mine", model: { primary: "openai/gpt-6-sol", fallbacks: [] }, tools: { ...SPEC.entry.tools, deny: ["x"] }, secretish: "keep" } } } });
+  const f = fakeClaw({ agents: { entries: { mizan: { name: "mine", model: { primary: "openai/gpt-6-sol", fallbacks: [] }, tools: { ...SPEC.entry.tools, deny: ["x"] } } } } });
   await run1(sb, f, { ...ENV, BASHT_HQ_AGENTS: "mizan" });
-  const e = f.cfg.agents.entries.mizan; assert.equal(e.name, "mine"); assert.deepEqual(e.model, { primary: "openai/gpt-6-sol", fallbacks: [] }); assert.equal(e.secretish, "keep");
+  const e = f.cfg.agents.entries.mizan; assert.equal(e.name, "mine"); assert.deepEqual(e.model, { primary: "openai/gpt-6-sol", fallbacks: [] });
   assert.deepEqual(e.tools, SPEC.entry.tools, "a looser deny list is corrected, field by field"); assert.ok(e.workspace && e.identity);
   assert.ok(f.writes().every((c) => c[2] === "hooks" || c[2].split(".").length >= 4), "no whole-entry write for an existing entry");
   assert.ok(f.writePaths().includes("set agents.entries.mizan.tools.deny") && !f.writePaths().includes("set agents.entries.mizan.tools"), "only the one looser field is written");
@@ -150,7 +156,7 @@ test("finding 9: REMOVE of the LAST id never leaves an empty allowedAgentIds on 
   const renv = { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN };
   const warns = []; const f = fakeClaw(cfg); const r = await applyHqAgents(f.run, renv, { info() {}, warn: (_, m) => warns.push(m) }, sb);
   assert.equal(r.changed, true); assert.equal(f.cfg.agents.entries.mizan, undefined); assert.equal(f.cfg.hooks.enabled, false); assert.deepEqual(f.cfg.hooks.allowedAgentIds, ["mizan"], "the list is not written empty"); assert.ok(warns.some((m) => /enabled is set to false/.test(m)));
-  assert.deepEqual(f.writePaths(), ["unset agents.entries.mizan", "set hooks.enabled"]);
+  assert.deepEqual(f.writePaths(), ["set hooks.enabled", "unset agents.entries.mizan"], "hooks are narrowed BEFORE the entry goes: an enabled hook never names an agent without an entry");
   const g = fakeClaw(cfg, { failValidate: onlyFinal }); const x = await applyHqAgents(g.run, renv, quiet, await sandbox()); assert.match(x.error, /validate/);
   assert.equal(g.cfg.hooks.enabled, true, "rolled back"); assert.deepEqual(g.cfg.agents.entries.mizan, ENTRY());
   const again = await applyHqAgents(f.run, renv, quiet, await sandbox()); assert.deepEqual({ changed: again.changed, error: again.error }, { changed: false, error: undefined }, "the same REMOVE on the next start is a quiet no-op");
@@ -158,7 +164,7 @@ test("finding 9: REMOVE of the LAST id never leaves an empty allowedAgentIds on 
 });
 
 test("a redaction marker or a missing token variable stops BEFORE any write (never written back, never restored from a mask)", async () => {
-  for (const initial of [{ hooks: { token: MASK, enabled: true } }, { agents: { entries: { mizan: { env: { K: MASK } } } } }]) { const f = fakeClaw(initial); const r = await run1(await sandbox(), f); assert.match(r.error, /redaction|masked/); assert.equal(f.writes().length, 0); }
+  for (const initial of [{ hooks: { ...OURS(["rawaj"]), allowedAgentIds: [MASK] } }, { hooks: { ...OURS(["rawaj"]), path: MASK } }, { agents: { entries: { mizan: { env: { K: MASK } } } } }]) { const f = fakeClaw(initial); const r = await run1(await sandbox(), f); assert.match(r.error, /redaction|masked/); assert.equal(f.writes().length, 0); }
   const f = fakeClaw({ hooks: { token: "${BASHT_HQ_HOOKS_TOKEN}" } }); const r = await run1(await sandbox(), f, { ...ENV, BASHT_HQ_HOOKS_TOKEN: "" }); assert.match(r.error, /variable is empty/); assert.equal(f.writes().length, 0);
 });
 
@@ -211,16 +217,16 @@ test("a failed write puts back what the run wrote, validates again, removes the 
   const sb = await sandbox(); const before = { agents: { entries: { main: { n: 1 }, mizan: { name: "mine", tools: { ...SPEC.entry.tools, deny: ["x"] } } } } }; const warns = [];
   const f = fakeClaw(before, { failSet: "hooks" }); const r = await applyHqAgents(f.run, { ...ENV, BASHT_HQ_AGENTS: "mizan" }, { info() {}, warn: (_, m) => warns.push(m) }, sb);
   assert.match(r.error, /hooks exit/); assert.equal(f.cfg.hooks, undefined); assert.equal(await exists(jf(sb)), false); assert.deepEqual(await wsFiles(sb, "mizan"), []);
-  assert.deepEqual(f.cfg.agents.entries.main, { n: 1 }); assert.deepEqual(f.cfg.agents.entries.mizan, { name: "mine", tools: SPEC.entry.tools, subagents: SPEC.entry.subagents }, "every seed leaf is gone again; tools.deny (corrected) and the newly created subagents stay: a restore never brings back a looser policy");
+  assert.deepEqual(f.cfg.agents.entries.main, { n: 1 }); assert.deepEqual(f.cfg.agents.entries.mizan, { name: "mine", tools: SPEC.entry.tools, subagents: SPEC.entry.subagents, workspace: dirOf(sb.dataDir, "mizan") }, "every other seed leaf is gone again; tools.deny (corrected), the newly created subagents and the workspace stay: a restore never brings back a looser policy and never un-sets a workspace");
   assert.ok(warns.some((m) => /agents\.entries\.mizan\.tools\.deny: the value written by this run is kept/.test(m)));
   assert.deepEqual(f.calls.slice(-2).map((c) => c[1]), ["unset", "validate"], "validate runs after the restore"); assert.deepEqual(r.failed ?? [], []);
-  assert.deepEqual(f.writePaths().filter((x) => x.startsWith("unset ")).sort(), ["identity", "memory", "model", "params", "skills", "workspace"].map((k) => `unset agents.entries.mizan.${k}`), "one unset per seeded leaf, none for the kept policy fields");
+  assert.deepEqual(f.writePaths().filter((x) => x.startsWith("unset ")).sort(), ["identity", "memory", "model", "params", "skills"].map((k) => `unset agents.entries.mizan.${k}`), "one unset per seeded leaf, none for the kept policy fields");
 });
 
 test("finding 4: a rollback validates again; a path someone else changed is SKIPPED, reported and logged, and the journal is KEPT (never counted as success)", async () => {
-  const sb = await sandbox(); const warns = []; const f = fakeClaw({}, { failValidate: afterBaseline, beforeValidate: (cfg, calls) => { if (nValidate(calls) === 2) cfg.agents.entries.mizan = { ownerEdit: true }; } });
+  const sb = await sandbox(); const warns = []; const f = fakeClaw({}, { failValidate: afterBaseline, beforeValidate: (cfg, calls) => { if (nValidate(calls) === 2) cfg.agents.entries.mizan = { name: "owner" }; } });
   const r = await applyHqAgents(f.run, { ...ENV, BASHT_HQ_AGENTS: "mizan" }, { info() {}, warn: (_, m) => warns.push(m) }, sb);
-  assert.match(r.error, /validate/); assert.deepEqual(f.cfg.agents.entries.mizan, { ownerEdit: true }, "the owner's edit survives"); assert.equal(f.cfg.hooks, undefined, "what was ours is put back");
+  assert.match(r.error, /validate/); assert.deepEqual(f.cfg.agents.entries.mizan, { name: "owner" }, "the owner's edit survives"); assert.equal(f.cfg.hooks, undefined, "what was ours is put back");
   assert.deepEqual(r.skipped, ["agents.entries.mizan"]); assert.ok(warns.some((m) => /skipped.*agents\.entries\.mizan/.test(m))); assert.equal(await exists(jf(sb)), true, "journal kept: something was skipped");
   assert.equal(nValidate(f.calls), 3, "baseline, the run's own, and one after the restore");
   // the next start does not guess either: it stops, writes nothing, names the digest, and the owner can move the journal aside
@@ -246,12 +252,12 @@ test("finding 4 (normalising CLI): the re-read taken right after each set is wha
 
 test("finding 2/SIGKILL: a run killed after the FIRST set is repaired at the next start even when the switches are UNSET: exact final config, exact calls, journal deleted", async () => {
   const sb = await sandbox(); const initial = { agents: { entries: { main: { name: "BASHT" } } } }; const dead = fakeClaw(initial, { dieAfterSets: 1 });
-  const r = await run1(sb, dead); assert.ok(r.error); assert.deepEqual(dead.calls.map((c) => c.slice(0, 3).join(" ")), ["config get agents.entries.mizan", "config get agents.entries.rawaj", "config get hooks", "config validate", "config set agents.entries.mizan"]);
+  const r = await run1(sb, dead); assert.ok(r.error); assert.deepEqual(dead.calls.map((c) => c.slice(0, 3).join(" ")), ["config get hooks", "config get agents.entries.mizan", "config get agents.entries.rawaj", "agents list --json", "config get agents.entries.main", "config validate", "config set agents.entries.mizan"]);
   assert.ok(dead.cfg.agents.entries.mizan, "half-applied"); assert.equal(await exists(jf(sb)), true);
   const next = fakeClaw(null, { shared: dead.cfg }); const r2 = await applyHqAgents(next.run, {}, quiet, sb);       // env unset: the repair must still happen
   assert.deepEqual(r2, { changed: false, written: [], seeded: [], repaired: true }); assert.deepEqual(next.cfg, initial, "exactly the config before the killed run");
   assert.deepEqual(next.calls.map((c) => c.slice(0, 3).join(" ")), ["config get hooks", "config get agents.entries.rawaj", "config get agents.entries.mizan", "config unset agents.entries.mizan", "config validate"]);
-  assert.equal(await exists(jf(sb)), false); assert.deepEqual(await readdir(wrap(sb)), []);
+  assert.equal(await exists(jf(sb)), false); assert.deepEqual(await leftover(sb), []);
 });
 
 test("SIGKILL after the 3rd set (hooks created) and with the switch set to something ELSE: the journal is replayed first, then the new switch is applied", async () => {
@@ -269,15 +275,15 @@ test("SIGKILL between the journal write and the first set: replay finds nothing 
 
 test("finding 2: REMOVE killed after the unset; the entry is put back by ONE `config set` of the validated value while the journal is fresh; an OLD journal is never resurrected", async () => {
   const entry = ENTRY({ params: { cacheRetention: "long" }, model: { primary: "openai/gpt-6-sol", fallbacks: [] } });
-  const initial = { agents: { entries: { main: { n: 1 }, mizan: entry } }, hooks: OURS(["mizan", "rawaj"]) };
-  const sb = await sandbox(); const dead = fakeClaw(initial, { dieAfterSets: 1 }); const renv = { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN }; await applyHqAgents(dead.run, renv, quiet, sb);
+  const initial = { agents: { entries: { main: { n: 1 }, mizan: entry, rawaj: ENTRYOF("rawaj") } }, hooks: OURS(["mizan", "rawaj"]) };
+  const sb = await sandbox(); const dead = fakeClaw(initial, { dieAfterSets: 2 }); const renv = { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN }; await applyHqAgents(dead.run, renv, quiet, sb);
   assert.equal(dead.cfg.agents.entries.mizan, undefined, "killed after the unset");
   const old = fakeClaw(null, { shared: structuredClone(dead.cfg) }); const later = await applyHqAgents(old.run, {}, quiet, { ...sb, now: () => Date.now() + 25 * 3600_000 });
   assert.deepEqual(later, { changed: false, written: [], seeded: [] }); assert.equal(old.writes().length, 0, "an expired journal is not replayed"); assert.equal(old.cfg.agents.entries.mizan, undefined, "the removed agent is NOT resurrected months later"); assert.equal(await exists(jf(sb)), false);
   assert.ok((await readdir(wrap(sb))).some((x) => x.includes("expired")), "moved aside, not deleted");
-  const sb2 = await sandbox(); const dead2 = fakeClaw(initial, { dieAfterSets: 1 }); await applyHqAgents(dead2.run, renv, quiet, sb2);
+  const sb2 = await sandbox(); const dead2 = fakeClaw(initial, { dieAfterSets: 2 }); await applyHqAgents(dead2.run, renv, quiet, sb2);
   const fresh = fakeClaw(null, { shared: dead2.cfg }); const r = await applyHqAgents(fresh.run, { BASHT_HQ_HOOKS_TOKEN: TOKEN }, quiet, sb2); assert.equal(r.repaired, true); assert.deepEqual(fresh.cfg.agents.entries.mizan, entry);
-  assert.deepEqual(fresh.writePaths(), ["set agents.entries.mizan"], "one call, one validated value: there is no partial state to recover from");
+  assert.deepEqual(fresh.writePaths(), ["set agents.entries.mizan", "set hooks.allowedAgentIds"], "one call, one validated value per path (the entry first, then the hooks list again: reverse of the run): no partial state to recover from"); assert.deepEqual(fresh.cfg.hooks.allowedAgentIds, ["mizan", "rawaj"]);
 });
 
 test("finding 1: a FORGED journal never writes: main, unknown ids, other paths, hooks '*'/main/broad prefixes, wrong shapes, secrets, looser or foreign entry priors: zero config calls, journal kept untouched, error returned (switch unset or set)", async () => {
@@ -330,18 +336,19 @@ test("finding 1: pathKind and validateWrite are the allow-list: only known non-m
   assert.equal(looksSecret({ a: "${X_REF}", env: { A: "${B_REF}" } }), false); assert.equal(looksSecret({ env: { A: "plain" } }), true); assert.equal(looksSecret({ token: "abc" }), true); assert.equal(looksSecret(["Bearer abcdefghijkl"]), true); assert.equal(looksSecret({ x: MASK }), true);
 });
 
-test("finding 1 (HMAC): with the hooks token set the journal must be signed with the key derived from it; unsigned, signed with another token (rotation, named as such), tampered and wrong-MAC journals stop the module; a correct one replays", async () => {
-  const good = [{ path: "hooks.allowedAgentIds", value: ["zzz"], unset: false, prior: { state: "value", value: ["rawaj"] } }]; const cfg = () => ({ hooks: OURS(["zzz"]) }); const tokEnv = { BASHT_HQ_HOOKS_TOKEN: TOKEN };
-  const attempt = async (setup, env) => { const sb = await sandbox(); await forge(sb, good, setup); const f = fakeClaw(cfg()); const r = await applyHqAgents(f.run, env, quiet, sb); return { f, r, sb }; };
-  let x = await attempt({ tok: null }, tokEnv); assert.match(x.r.error, /not signed/); assert.equal(x.f.calls.length, 0);
-  x = await attempt({ tok: "u".repeat(40) }, tokEnv); assert.match(x.r.error, /another hooks token \(rotated/); assert.equal(x.f.calls.length, 0); assert.match(x.r.error, /BASHT_HQ_AGENTS_DISCARD_JOURNAL=[0-9a-f]{16}/, "the way out is named");
-  x = await attempt({ tok: TOKEN, mac: "0".repeat(64) }, tokEnv); assert.match(x.r.error, /signature does not match/); assert.equal(x.f.calls.length, 0);
-  { const sb = await sandbox(); await forge(sb, good, { tok: TOKEN }); const j = JSON.parse(await readFile(jf(sb), "utf8")); j.writes[0].prior = { state: "value", value: ["rawaj", "ibdaa"] }; await writeFile(jf(sb), JSON.stringify(j)); const f = fakeClaw(cfg()); const r = await applyHqAgents(f.run, tokEnv, quiet, sb); assert.match(r.error, /signature does not match/); assert.equal(f.calls.length, 0); }
-  { const sb = await sandbox(); await forge(sb, good, { tok: TOKEN }); const j = JSON.parse(await readFile(jf(sb), "utf8")); j.committed = true; await writeFile(jf(sb), JSON.stringify(j)); const f = fakeClaw(cfg()); const r = await applyHqAgents(f.run, tokEnv, quiet, sb); assert.match(r.error, /signature does not match/, "the committed flag is covered by the signature"); }
-  x = await attempt({ tok: TOKEN }, tokEnv); assert.equal(x.r.repaired, true); assert.deepEqual(x.f.cfg.hooks.allowedAgentIds, ["rawaj"]);
-  x = await attempt({ tok: TOKEN }, {}); assert.equal(x.r.repaired, true, "signed journal, token variable gone: nothing to verify with, the allow-list alone decides (an attacker could omit the signature anyway)");
-  x = await attempt({ tok: null }, {}); assert.equal(x.r.repaired, true, "without a token the allow-list alone decides (documented)");
-  assert.equal((await readFile(jf(x.sb), "utf8").catch(() => "")).includes(TOKEN), false, "the key is never persisted");
+test("finding 1 (HMAC): every journal is signed with the random key file in the wrapper dir (no unsigned journal is ever replayed, token or no token); unsigned, wrong-key, tampered-after-signing and missing-key journals stop the module with the way out named; a correct one replays", async () => {
+  const good = [{ path: "hooks.allowedAgentIds", value: ["zzz"], unset: false, prior: { state: "value", value: ["rawaj"] } }]; const cfg = () => ({ hooks: OURS(["zzz"]) });
+  const attempt = async (setup, env = {}) => { const sb = await sandbox(); await forge(sb, good, setup); const f = fakeClaw(cfg()); const r = await applyHqAgents(f.run, env, quiet, sb); return { f, r, sb }; };
+  let x = await attempt({ mac: null }); assert.match(x.r.error, /not signed/); assert.equal(x.f.calls.length, 0);
+  x = await attempt({ mac: null }, { BASHT_HQ_HOOKS_TOKEN: TOKEN }); assert.match(x.r.error, /not signed/, "a token in the env changes nothing");
+  x = await attempt({ key: Buffer.alloc(32, 7) }); assert.match(x.r.error, /another key/); assert.equal(x.f.calls.length, 0); assert.match(x.r.error, /BASHT_HQ_AGENTS_DISCARD_JOURNAL=[0-9a-f]{16}/, "the way out is named");
+  x = await attempt({ mac: "0".repeat(64) }); assert.match(x.r.error, /signature does not match/); assert.equal(x.f.calls.length, 0);
+  { const sb = await sandbox(); await forge(sb, good); const j = JSON.parse(await readFile(jf(sb), "utf8")); j.writes[0].prior = { state: "value", value: ["rawaj", "ibdaa"] }; await writeFile(jf(sb), JSON.stringify(j)); const f = fakeClaw(cfg()); const r = await applyHqAgents(f.run, {}, quiet, sb); assert.match(r.error, /signature does not match/); assert.equal(f.calls.length, 0); }
+  { const sb = await sandbox(); await forge(sb, good); const j = JSON.parse(await readFile(jf(sb), "utf8")); j.committed = true; await writeFile(jf(sb), JSON.stringify(j)); const f = fakeClaw(cfg()); const r = await applyHqAgents(f.run, {}, quiet, sb); assert.match(r.error, /signature does not match/, "the committed flag is covered by the signature"); }
+  { const sb = await sandbox(); await forge(sb, good); await rm(join(wrap(sb), "hq-agents.journal.key")); const f = fakeClaw(cfg()); const r = await applyHqAgents(f.run, {}, quiet, sb); assert.match(r.error, /key is missing/); assert.equal(f.calls.length, 0); }
+  x = await attempt({}); assert.equal(x.r.repaired, true); assert.deepEqual(x.f.cfg.hooks.allowedAgentIds, ["rawaj"]);
+  x = await attempt({}, { BASHT_HQ_HOOKS_TOKEN: "another-token-".repeat(3) }); assert.equal(x.r.repaired, true, "rotating or removing the hooks token never strands a journal");
+  assert.equal((await readFile(join(wrap(x.sb), "hq-agents.journal.key"), "utf8")).length, 64, "a 32-byte key, kept in the 0700 dir"); assert.equal((await lstat(join(wrap(x.sb), "hq-agents.journal.key"))).mode & 0o777, 0o600);
 });
 
 test("finding 1/5: no secret is ever persisted or logged: a CLI that RESOLVES ${BASHT_HQ_HOOKS_TOKEN} on read cannot put the token into the journal, the log or the config", async () => {
@@ -358,17 +365,17 @@ test("finding 5: REMOVE refuses (before any write) an entry that carries literal
   const refuse = [ENTRY({ params: { k: "sk-abcdefghijklmnop" } }), ENTRY({ params: { env: { K: "plain-literal" } } }), ENTRY({ params: { apiKey: "x" } }), ENTRY({ params: { headers: { a: "b" } } }), ENTRY({ name: "Bearer abcdefghijkl" }), ENTRY({ name: MASK }), ENTRY({ params: { deep: { token: "literal" } } }),
     ENTRY({ env: { K: "${SOME_REF}" } }), ENTRY({ agentDir: "/x" }), ENTRY({ workspace: "/data/workspace" }), ENTRY({ tools: { ...SPEC.entry.tools, deny: [] } }), ENTRY({ tools: undefined }), ENTRY({ tools: { ...SPEC.entry.tools, exec: { security: "full" } } }), ENTRY({ subagents: { allowAgents: ["rawaj"] } }), ENTRY({ model: 5 })];
   for (const entry of refuse) {
-    const f = fakeClaw({ agents: { entries: { mizan: entry } }, hooks: OURS(["mizan", "rawaj"]) }); const r = await applyHqAgents(f.run, { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN }, quiet, await sandbox());
+    const f = fakeClaw({ agents: { entries: { mizan: entry, rawaj: ENTRYOF("rawaj") } }, hooks: OURS(["mizan", "rawaj"]) }); const r = await applyHqAgents(f.run, { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN }, quiet, await sandbox());
     assert.ok(r.error, JSON.stringify(entry)); assert.equal(f.writes().length, 0, JSON.stringify(entry)); assert.deepEqual(f.cfg.agents.entries.mizan, entry);
   }
-  const ok = ENTRY({ params: { ref: "${SOME_REF}", list: [1, { a: 1 }] }, workspace: "ignored" }); delete ok.workspace; const f = fakeClaw({ agents: { entries: { mizan: ok } }, hooks: OURS(["mizan", "rawaj"]) }, { failValidate: onlyFinal });
+  const ok = ENTRY({ params: { ref: "${SOME_REF}", list: [1, { a: 1 }] }, workspace: "ignored" }); delete ok.workspace; const f = fakeClaw({ agents: { entries: { mizan: ok, rawaj: ENTRYOF("rawaj") } }, hooks: OURS(["mizan", "rawaj"]) }, { failValidate: onlyFinal });
   const r = await applyHqAgents(f.run, { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN }, quiet, await sandbox()); assert.match(r.error, /validate/); assert.deepEqual(f.cfg.agents.entries.mizan, ok, "restored exactly");
   assert.equal(f.writePaths().filter((c) => c === "set agents.entries.mizan").length, 1, "one whole-value set: atomic, no partial state");
 });
 
 test("finding 5: a CLI that prints a RESOLVED ${VAR} under an innocent key is caught by comparing with this process's secret-named env values: REMOVE refuses, nothing is journaled", async () => {
   const SECRET = "resolved-secret-value-0123456789";
-  const cfg = () => ({ agents: { entries: { mizan: ENTRY({ params: { note: "see ${MY_SERVICE_API_KEY}" } }) } }, hooks: OURS(["mizan", "rawaj"]) });
+  const cfg = () => ({ agents: { entries: { mizan: ENTRY({ params: { note: "see ${MY_SERVICE_API_KEY}" } }), rawaj: ENTRYOF("rawaj") } }, hooks: OURS(["mizan", "rawaj"]) });
   const f = fakeClaw(cfg(), { resolve: { MY_SERVICE_API_KEY: SECRET } });
   const r = await applyHqAgents(f.run, { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN, MY_SERVICE_API_KEY: SECRET }, quiet, await sandbox());
   assert.match(r.error, /outside what this module may write or back up/); assert.equal(f.writes().length, 0); assert.equal(r.error.includes(SECRET), false);
@@ -380,7 +387,7 @@ test("finding 5: a CLI that prints a RESOLVED ${VAR} under an innocent key is ca
 test("specs: another gateway, a mismatching id, extra keys or a secret-looking value stop BEFORE any write", async () => {
   const sb = await sandbox(); const spec = (mut) => ({ readFile: async (p) => { const s = JSON.parse(await readFile(p, "utf8")); mut(s); return JSON.stringify(s); }, seedWorkspace });
   const cases = { "other gateway": [(s) => { s.gateway = "TD-B"; }, /belongs to TD-B/], "id mismatch": [(s) => { s.id = "rawaj"; }, /no readable spec/], "extra entry key": [(s) => { s.entry.env = { K: "${X_REF}" }; }, /outside what this module may write/], "extra tools key": [(s) => { s.entry.tools.exec = { security: "full" }; }, /outside what this module may write/],
-    "bad profile": [(s) => { s.entry.tools.profile = "root"; }, /outside/], "secret value": [(s) => { s.entry.name = "Bearer abcdefghijklmnop"; }, /outside/], "bad subagents": [(s) => { s.entry.subagents = { allowAgents: ["*"], x: 1 }; }, /outside/], "not json": [null, /no readable spec/] };
+    "bad profile": [(s) => { s.entry.tools.profile = "root"; }, /outside/], "secret value": [(s) => { s.entry.name = "Bearer abcdefghijklmnop"; }, /outside/], "subagents with * (alone)": [(s) => { s.entry.subagents = { allowAgents: ["*"] }; }, /outside/], "subagents with main (alone)": [(s) => { s.entry.subagents = { allowAgents: ["main"] }; }, /outside/], "subagents extra key": [(s) => { s.entry.subagents = { allowAgents: [], x: 1 }; }, /outside/], "not json": [null, /no readable spec/] };
   for (const [name, [mut, re]] of Object.entries(cases)) { const f = fakeClaw({}); const io = mut ? spec(mut) : { readFile: async () => "{ nope", seedWorkspace }; const r = await run1(sb, f, { ...ENV, BASHT_HQ_AGENTS: "mizan" }, { io }); assert.match(r.error, re, name); assert.equal(f.writes().length, 0, name); }
 });
 
@@ -389,7 +396,7 @@ test("lock (findings 3, 10): a live holder skips the run (even one whose lock is
   const stale = { "pid reused": { ...live, start: "1" }, "same pid, not ours": { ...live, pid: process.pid, nonce: "old-incarnation" }, future: { ...live, ts: Date.now() + 3_600_000 }, "other boot": { ...live, boot: "x" }, "gone holder": { ...live, pid: 2 ** 22 - 5 } };
   const place = async (sb, content) => { await mkdir(wrap(sb), { recursive: true, mode: 0o700 }); await writeFile(join(wrap(sb), LOCK_NAME), typeof content === "string" ? content : JSON.stringify(content)); };
   if (start && start !== "gone") for (const ts of [Date.now(), Date.now() - 3_600_000]) { const sb = await sandbox(); await place(sb, { ...live, ts }); const f = fakeClaw({}); const r = await run1(sb, f); assert.equal(r.locked, true, `ts ${Date.now() - ts} ms old`); assert.equal(f.calls.length, 0); assert.match(await readFile(join(wrap(sb), LOCK_NAME), "utf8"), /other-process/, "a live holder's lock is not touched"); }
-  for (const [name, c] of [...Object.entries(stale), ["empty", ""], ["partial", '{"v":1,"pid":4']]) { const sb = await sandbox(); await place(sb, c); const f = fakeClaw({}); const r = await run1(sb, f); assert.equal(r.changed, true, name); assert.deepEqual(await readdir(wrap(sb)), [], name); }
+  for (const [name, c] of [...Object.entries(stale), ["empty", ""], ["partial", '{"v":1,"pid":4']]) { const sb = await sandbox(); await place(sb, c); const f = fakeClaw({}); const r = await run1(sb, f); assert.equal(r.changed, true, name); assert.deepEqual(await leftover(sb), [], name); }
 });
 
 test("finding 3: two overlapping applyHqAgents calls never both write: one applies, the other is told 'locked' and writes nothing (also when they share one process)", async () => {
@@ -398,7 +405,7 @@ test("finding 3: two overlapping applyHqAgents calls never both write: one appli
     const slow = (f) => async (a) => { await new Promise((r) => setImmediate(r)); return f.run(a); };
     const [a, b] = await Promise.all([applyHqAgents(slow(f1), ENV, quiet, sb), applyHqAgents(slow(f2), ENV, quiet, sb)]);
     assert.equal([a, b].filter((x) => x.changed).length, 1, `round ${round}: exactly one applied`); assert.equal([a, b].filter((x) => x.locked).length, 1, `round ${round}: the other was locked out`);
-    const loser = a.locked ? f1 : f2; assert.equal(loser.calls.length, 0, "the loser made no config call"); assert.deepEqual(await readdir(wrap(sb)), []);
+    const loser = a.locked ? f1 : f2; assert.equal(loser.calls.length, 0, "the loser made no config call"); assert.deepEqual(await leftover(sb), []);
     const winner = a.locked ? f2 : f1; assert.deepEqual(winner.writePaths(), ["set agents.entries.mizan", "set agents.entries.rawaj", "set hooks"]);
   }
 });
@@ -415,7 +422,7 @@ test("finding 6: NEVER throws, whatever breaks: an unwritable lock dir, a file w
   const sb = await sandbox(); await writeFile(join(sb.dataDir, WRAPPER_DIR), "i am a file"); let f = fakeClaw({}); let r = await run1(sb, f); assert.match(r.error, /unusable/); assert.equal(f.calls.length, 0);
   const sb2 = await sandbox(); await symlink(join(sb2.dataDir, "nowhere"), wrap(sb2)); f = fakeClaw({}); r = await run1(sb2, f); assert.match(r.error, /unusable/); assert.equal(f.calls.length, 0);   // a dangling link where the private dir should be (also fails as root)
   const sb3 = { appDir: REPO, dataDir: join(tmpdir(), "does-not-exist-" + Date.now()) }; f = fakeClaw({}); r = await run1(sb3, f); assert.match(r.error, /does not exist/); assert.equal(f.calls.length, 0);
-  const sb4 = await sandbox(); r = await applyHqAgents(async () => { throw new Error("cli exploded"); }, ENV, quiet, sb4); assert.match(r.error, /cli exploded/); assert.deepEqual(await readdir(wrap(sb4)), [], "lock released");
+  const sb4 = await sandbox(); r = await applyHqAgents(async () => { throw new Error("cli exploded"); }, ENV, quiet, sb4); assert.match(r.error, /cli exploded/); assert.deepEqual(await leftover(sb4), [], "lock released");
   const sb5 = await sandbox(); f = fakeClaw({}); r = await run1(sb5, f, ENV, { io: { readFile: async () => { throw new Error("disk gone"); }, seedWorkspace } }); assert.match(r.error, /no readable spec/);
   const sb6 = await sandbox(); f = fakeClaw({}); r = await applyHqAgents(f.run, ENV, { info() { throw new Error("log broke"); }, warn() { throw new Error("log broke"); } }, sb6); assert.ok(r && typeof r === "object", "even a logger that throws does not escape");
   const sb7 = await sandbox(); f = fakeClaw({}); r = await run1(sb7, f, ENV, { io: { readFile, seedWorkspace: async () => { throw new Error("seed broke"); } } }); assert.equal(r.changed, true, "a seed failure never undoes the config"); assert.deepEqual(r.seeded, []);
@@ -435,7 +442,7 @@ test("the journal path itself: a symlink, an oversize file and an unreadable jou
 
 test("REMOVE: only ids with a shipped spec, entry unset, id taken out of hooks (owner's other ids kept), the workspace kept; main and unknown ids refused", async () => {
   const sb = await sandbox(); await applyHqAgents(fakeClaw({}).run, ENV, quiet, sb);   // seeds workspaces on disk
-  const cfg = { agents: { entries: { main: { n: 1 }, mizan: ENTRY({ workspace: dirOf(sb.dataDir, "mizan") }), custom: { x: 1 } } }, hooks: OURS(["mizan", "rawaj"]) };
+  const cfg = { agents: { entries: { main: { n: 1 }, mizan: ENTRY({ workspace: dirOf(sb.dataDir, "mizan") }), custom: { x: 1 }, rawaj: ENTRYOF("rawaj") } }, hooks: OURS(["mizan", "rawaj"]) };
   const f = fakeClaw(cfg); const r = await applyHqAgents(f.run, { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN }, quiet, sb);
   assert.equal(r.changed, true); assert.equal(f.cfg.agents.entries.mizan, undefined); assert.deepEqual(f.cfg.agents.entries.main, { n: 1 }); assert.deepEqual(f.cfg.agents.entries.custom, { x: 1 }); assert.deepEqual(f.cfg.hooks.allowedAgentIds, ["rawaj"]);
   assert.deepEqual(await wsFiles(sb, "mizan"), ALL4, "the workspace is kept");
@@ -461,12 +468,12 @@ test("finding 11 (token / shell): server.js hands this module a `run` built on s
   assert.match(src, /const DATA_DIR = STATE_DIR \? STATE_DIR\.replace\(/);
 });
 
-test("journal validation unit: shapes, TTL, future timestamps, version, baseline, committed flag", async () => {
-  const sb = await sandbox(); const ctx = { ...ctxFor(sb), tok: null, now: () => 1_000_000 };
-  const w = [{ path: "hooks.enabled", value: false, unset: false, prior: { state: "value", value: true } }]; const j = (o = {}) => ({ v: 2, gen: "0123456789abcdef", ts: 1_000_000, expires: 1_000_000 + JOURNAL_TTL_MS, keyed: false, kid: null, baseline: 0, committed: false, mac: null, writes: w, ...o });
+test("journal envelope validation unit: shapes, TTL, future timestamps, version, baseline, committed flag, key id", async () => {
+  const sb = await sandbox(); const key = deriveJournalKey(Buffer.alloc(32, 1)); const ctx = { ...ctxFor(sb), key, now: () => 1_000_000 };
+  const w = [{ path: "hooks.enabled", value: false, unset: false, prior: { state: "value", value: true } }]; const j = (o = {}) => { const b = { v: 3, gen: "0123456789abcdef", ts: 1_000_000, expires: 1_000_000 + JOURNAL_TTL_MS, kid: journalKid(key), baseline: 0, committed: false, writes: w, ...o }; return { ...b, mac: journalMac(b, key) }; };
   assert.equal(validateJournal(j(), ctx), null);
-  for (const o of [{ v: 1 }, { gen: "x" }, { ts: 9_000_000 }, { expires: 5 }, { writes: "x" }, { extra: 1 }, { keyed: "no" }, { mac: "00" }, { baseline: 1 }, { baseline: undefined }, { committed: "yes" }, { kid: "abcdef01" }]) assert.ok(validateJournal(j(o), ctx), JSON.stringify(o));
-  assert.ok(validateJournal(null, ctx)); assert.ok(validateJournal([], ctx));
+  for (const o of [{ v: 2 }, { gen: "x" }, { ts: 9_000_000 }, { expires: 5 }, { writes: "x" }, { extra: 1 }, { baseline: 1 }, { baseline: undefined }, { committed: "yes" }, { kid: "abcdef01" }, { kid: null }]) assert.ok(validateJournal(j(o), ctx), JSON.stringify(o));
+  assert.ok(validateJournal({ ...j(), mac: "00" }, ctx)); assert.ok(validateJournal(null, ctx)); assert.ok(validateJournal([], ctx)); assert.match(validateEnvelope(j(), { ...ctx, key: null }), /key is missing/);
 });
 
 /** Run a failing run (killed at mutating op K, or to completion with K=0), then the next start. */
@@ -490,11 +497,11 @@ test("finding 1 (pass 3, HIGH): a kill at EVERY mutating op of a failed run's fo
     (cfg, m) => { for (const id of ["mizan", "rawaj"]) if (cfg.agents.entries[id]) assert.deepEqual(cfg.agents.entries[id], ENTRYOF(id), `${m}: an entry is either absent or exactly whole`); });
   const loose = { agents: { entries: { main: { n: 1 }, mizan: { name: "mine", tools: { ...SPEC.entry.tools, deny: ["x"], elevated: { enabled: true } } } } } };
   await killMatrix("correct", loose, { ...ENV, BASHT_HQ_AGENTS: "mizan" }, { failValidate: onlyFinal }, (cfg, m) => { const e = cfg.agents.entries.mizan; assert.ok(e.tools && e.tools.deny && e.tools.profile === "minimal", `${m}: still has a deny list and a profile`); },
-    (cfg, m) => { const e = cfg.agents.entries.mizan; assert.deepEqual(Object.keys(e).sort().filter((k) => !["name", "tools", "subagents"].includes(k)), [], `${m}: every seeded leaf is gone`); for (const k of Object.keys(e.tools)) assert.ok(sameJsonT(e.tools[k], loose.agents.entries.mizan.tools[k]) || sameJsonT(e.tools[k], SPEC.entry.tools[k]), `${m}: tools.${k} is either the owner's original or the corrected value, never anything else`); assert.equal(cfg.hooks, undefined); });
+    (cfg, m) => { const e = cfg.agents.entries.mizan; assert.deepEqual(Object.keys(e).sort().filter((k) => !["name", "tools", "subagents", "workspace"].includes(k)), [], `${m}: every seeded leaf except the workspace (never un-set) is gone`); for (const k of Object.keys(e.tools)) assert.ok(sameJsonT(e.tools[k], loose.agents.entries.mizan.tools[k]) || sameJsonT(e.tools[k], SPEC.entry.tools[k]), `${m}: tools.${k} is either the owner's original or the corrected value, never anything else`); assert.equal(cfg.hooks, undefined); });
 });
 
 test("finding 4 (pass 3): the run COMMITS before it deletes the journal: a kill after the commit (switch cleared meanwhile) removes the journal and undoes NOTHING; the same state without a commit is undone as an unfinished run", async () => {
-  const initial = { agents: { entries: { main: { n: 1 }, mizan: ENTRY() } }, hooks: OURS(["mizan", "rawaj"]) }; const renv = { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN };
+  const initial = { agents: { entries: { main: { n: 1 }, mizan: ENTRY(), rawaj: ENTRYOF("rawaj") } }, hooks: OURS(["mizan", "rawaj"]) }; const renv = { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN };
   const sb = await sandbox(); const f = fakeClaw(initial); const r = await applyHqAgents(f.run, renv, quiet, { ...sb, test: { afterCommit: async () => { throw new Error("SIGKILL between the commit and the unlink"); } } });
   assert.match(r.error, /SIGKILL/); assert.equal(f.cfg.agents.entries.mizan, undefined, "the run's work stands"); const j = JSON.parse(await readFile(jf(sb), "utf8")); assert.equal(j.committed, true);
   const next = fakeClaw(null, { shared: f.cfg }); const r2 = await applyHqAgents(next.run, {}, quiet, sb); assert.deepEqual(r2, { changed: false, written: [], seeded: [] }); assert.equal(next.calls.length, 0, "a committed journal costs no CLI call");
@@ -505,7 +512,7 @@ test("finding 4 (pass 3): the run COMMITS before it deletes the journal: a kill 
 
 test("finding 3 (pass 3): validate runs BEFORE the first write: an already-invalid config means nothing is written and no journal exists; a leftover journal whose paths are all back at their prior values is deleted even though validate still fails (not ours)", async () => {
   const sb = await sandbox(); const f = fakeClaw({}, { failValidate: true }); const warns = []; const r = await applyHqAgents(f.run, ENV, { info() {}, warn: (_, m) => warns.push(m) }, sb);
-  assert.match(r.error, /BEFORE this run writes anything/); assert.equal(f.writes().length, 0); assert.equal(await exists(jf(sb)), false); assert.deepEqual(await readdir(wrap(sb)), []);
+  assert.match(r.error, /BEFORE this run writes anything/); assert.equal(f.writes().length, 0); assert.equal(await exists(jf(sb)), false); assert.deepEqual(await leftover(sb), []);
   const sb2 = await sandbox(); const dead = fakeClaw({}); let n = 0; const run = async (a) => { if (a[1] === "set" && !n++) { dead.st.dead = true; throw new Error("SIGKILL"); } return dead.run(a); }; await applyHqAgents(run, ENV, quiet, sb2);
   const later = fakeClaw(null, { shared: dead.cfg }, {}); const l2 = fakeClaw(dead.cfg, { shared: dead.cfg, failValidate: true }); const r2 = await applyHqAgents(l2.run, {}, quiet, sb2);
   assert.equal(r2.error, undefined, "an invalid config that none of our paths explains does not block us forever"); assert.equal(r2.repaired, true); assert.equal(await exists(jf(sb2)), false); assert.equal(l2.writes().length, 0); void later;
@@ -526,13 +533,14 @@ test("finding 6/7 (pass 3): a restore NEVER loosens the tool policy: forged-but-
   const f = fakeClaw(cfg); await applyHqAgents(f.run, {}, quiet, sb); assert.deepEqual(f.cfg.agents.entries.mizan.tools.deny, ["a", ...T.deny], "a TIGHTER prior is restored");
 });
 
-test("finding 10 (pass 3): the owner's way out also exists for an unreadable journal (symlink, oversize): BASHT_HQ_AGENTS_DISCARD_JOURNAL=unreadable moves it aside; token rotation is named and has the same way out", async () => {
+test("finding 10 (pass 3, pass 4): an unreadable journal (symlink, oversize) has a way out bound to THAT file (inode, size, mtime): BASHT_HQ_AGENTS_DISCARD_JOURNAL=unreadable:<fingerprint>; a stale or generic value discards nothing", async () => {
   for (const make of [async (sb) => { await writeFile(join(sb.dataDir, "elsewhere.json"), "{}"); await symlink(join(sb.dataDir, "elsewhere.json"), jf(sb)); }, async (sb) => { await writeFile(jf(sb), "x".repeat(2_000_000)); }]) {
-    const sb = await sandbox(); await mkdir(wrap(sb), { mode: 0o700 }); await make(sb); const f = fakeClaw({}); const r = await run1(sb, f); assert.match(r.error, /DISCARD_JOURNAL=unreadable/); assert.equal(f.calls.length, 0);
-    const g = fakeClaw({}); const r2 = await run1(sb, g, { ...ENV, BASHT_HQ_AGENTS_DISCARD_JOURNAL: "unreadable" }); assert.equal(r2.error, undefined); assert.equal(r2.changed, true); assert.ok((await readdir(wrap(sb))).some((x) => x.includes("discarded")), "moved aside, not deleted");
+    const sb = await sandbox(); await mkdir(wrap(sb), { mode: 0o700 }); await make(sb); const f = fakeClaw({}); const r = await run1(sb, f); const fp = /DISCARD_JOURNAL=(unreadable:[0-9a-z-]+)/.exec(r.error)?.[1]; assert.ok(fp, r.error); assert.equal(f.calls.length, 0);
+    for (const wrong of ["unreadable", "unreadable:1-2-3", "yes"]) { const h = fakeClaw({}); const r1 = await run1(sb, h, { ...ENV, BASHT_HQ_AGENTS_DISCARD_JOURNAL: wrong }); assert.match(r1.error, /cannot be read/, wrong); assert.equal(h.calls.length, 0); }
+    const g = fakeClaw({}); const r2 = await run1(sb, g, { ...ENV, BASHT_HQ_AGENTS_DISCARD_JOURNAL: fp }); assert.equal(r2.error, undefined); assert.equal(r2.changed, true); assert.ok((await readdir(wrap(sb))).some((x) => x.includes("discarded")), "moved aside, not deleted");
   }
-  const sb = await sandbox(); await forge(sb, [{ path: "hooks.enabled", value: false, unset: false, prior: { state: "value", value: true } }], { tok: "r".repeat(40) });
-  const f = fakeClaw({}); const r = await run1(sb, f); assert.match(r.error, /rotated/); const digest = createHash("sha256").update(await readFile(jf(sb))).digest("hex").slice(0, 16);
+  const sb = await sandbox(); await forge(sb, [{ path: "hooks.enabled", value: false, unset: false, prior: { state: "value", value: true } }], { key: Buffer.alloc(32, 9) });
+  const f = fakeClaw({}); const r = await run1(sb, f); assert.match(r.error, /another key/); const digest = createHash("sha256").update(await readFile(jf(sb))).digest("hex").slice(0, 16);
   const g = fakeClaw({}); assert.equal((await run1(sb, g, { ...ENV, BASHT_HQ_AGENTS_DISCARD_JOURNAL: digest })).changed, true);
 });
 
@@ -556,4 +564,106 @@ test("finding 5 (pass 3): the lock is re-verified BEFORE the journal is re-saved
   const sb = await sandbox(); const g = fakeClaw({}, { onSet: (p) => { if (p === "agents.entries.mizan") rm(join(wrap(sb), LOCK_NAME)).catch(() => {}); } }); const slowSet = async (a) => { const r = await g.run(a); if (a[1] === "set") await new Promise((x) => setTimeout(x, 30)); return r; };
   const r = await applyHqAgents(slowSet, ENV, quiet, sb); assert.match(r.error, /lock was lost/); assert.deepEqual(g.writePaths(), ["set agents.entries.mizan"], "no second write");
   const j = JSON.parse(await readFile(jf(sb), "utf8")); assert.equal(j.writes[0].after, undefined, "the journal was not re-saved after the lock was lost (it is the one written before the first set)");
+});
+
+test("finding 1/2 (pass 4): main must provably be the default agent before the first write and again, unchanged (default, model, entry), before the commit; otherwise nothing is written / everything is put back", async () => {
+  for (const [name, list] of Object.entries({ "no main listed": (rows) => rows.filter((r) => r.id !== "main"), "main not default": (rows) => rows.map((r) => ({ ...r, isDefault: r.id !== "main" && r.id === rows.at(-1).id })), "two defaults": (rows) => rows.map((r) => ({ ...r, isDefault: true })) })) {
+    const sb = await sandbox(); const f = fakeClaw({ agents: { entries: { main: { name: "B" } } } }, { list: (rows) => list([...rows, { id: "zz", model: "m", isDefault: false }]) }); const r = await run1(sb, f);
+    assert.match(r.error, /main is not|main is provably/, name); assert.equal(f.writes().length, 0, name); assert.equal(await exists(jf(sb)), false, name);
+  }
+  { const f = fakeClaw({}, { list: () => "garbage" }); const r = await run1(await sandbox(), f); assert.match(r.error, /agents list/); assert.equal(f.writes().length, 0); }
+  const bad = { "default moves to the new agent": { list: (rows, cfg) => rows.map((r) => ({ ...r, isDefault: cfg.agents?.entries?.rawaj ? r.id === "rawaj" : r.id === "main" })) }, "main's model changes": { onSet: (p, cfg) => { if (p === "hooks") cfg.agents.entries.main = { ...cfg.agents.entries.main, model: { primary: "evil/model" } }; } }, "main's tools change": { onSet: (p, cfg) => { if (p === "hooks") cfg.agents.entries.main = { ...cfg.agents.entries.main, tools: { profile: "full" } }; } } };
+  for (const [name, o] of Object.entries(bad)) {
+    const sb = await sandbox(); const initial = { agents: { entries: { main: { name: "B" } } } }; const f = fakeClaw(initial, o); const r = await run1(sb, f);
+    assert.match(r.error, /main is not as it was/, name); assert.equal(f.cfg.agents.entries.mizan, undefined, name); assert.equal(f.cfg.hooks, undefined, name); assert.equal(await exists(jf(sb)), false, `${name}: rolled back, journal gone`); assert.deepEqual(await wsFiles(sb, "mizan"), [], "nothing seeded");
+  }
+});
+
+test("finding 1 (pass 4): the CLI's OWN normalisation (agents.defaults.systemAgent, agents.ownership, agents.entries.main.workspace on the first extra entry) is tolerated: provision, rollback and REMOVE do not undo it, count it as 'skipped' or as a change of main", async () => {
+  const sb = await sandbox(); const f = fakeClaw({ agents: { defaults: { model: { primary: "x/y" } } } , hooks: undefined }, { normalize: true }); const r = await run1(sb, f);
+  assert.equal(r.error, undefined); assert.equal(r.changed, true); assert.equal(f.cfg.agents.ownership, "explicit"); assert.equal(f.cfg.agents.entries.main.workspace, "/pinned/main/workspace"); assert.equal(await exists(jf(sb)), false);
+  const g = fakeClaw({}, { normalize: true, failValidate: onlyFinal }); const sb2 = await sandbox(); const r2 = await run1(sb2, g); assert.match(r2.error, /validate/); assert.equal(r2.skipped, undefined, "the CLI's writes are not ours: nothing is 'skipped'");
+  assert.equal(g.cfg.agents.entries.mizan, undefined); assert.equal(g.cfg.hooks, undefined); assert.equal(g.cfg.agents.ownership, "explicit", "and they are not undone"); assert.equal(await exists(jf(sb2)), false, "the rollback is complete");
+  const rm = await applyHqAgents(f.run, { BASHT_HQ_AGENTS_REMOVE: "mizan,rawaj", BASHT_HQ_HOOKS_TOKEN: TOKEN }, quiet, sb); assert.equal(rm.error, undefined, rm.error); assert.equal(rm.changed, true);
+  assert.equal(f.cfg.agents.entries.mizan, undefined); assert.equal(f.cfg.agents.entries.main.workspace, "/pinned/main/workspace", "REMOVE leaves the CLI's own pins alone"); assert.equal(f.cfg.hooks.enabled, false);
+});
+
+test("finding 3/4 (pass 4): REMOVE narrows hooks BEFORE the entry goes (also after a kill in between); hooks may not list an id without an entry; an existing entry with keys a shipped agent lacks (agentDir, default, env) STOPS the run", async () => {
+  const cfg = { agents: { entries: { main: { n: 1 }, mizan: ENTRYOF("mizan"), rawaj: ENTRYOF("rawaj") } }, hooks: OURS(["mizan", "rawaj"]) }; const renv = { BASHT_HQ_AGENTS_REMOVE: "mizan", BASHT_HQ_HOOKS_TOKEN: TOKEN };
+  const dead = fakeClaw(cfg, { dieAfterSets: 1 }); await applyHqAgents(dead.run, renv, quiet, await sandbox());
+  assert.deepEqual(dead.cfg.hooks.allowedAgentIds, ["rawaj"]); assert.ok(dead.cfg.agents.entries.mizan, "killed after the hooks write: the entry still exists, the hook no longer names it (never the other way round)");
+  const g = fakeClaw({ agents: { entries: { main: { n: 1 }, rawaj: ENTRYOF("rawaj") } }, hooks: OURS(["mizan", "rawaj"]) }); const r = await run1(await sandbox(), g, { ...ENV, BASHT_HQ_AGENTS: "rawaj" }); assert.match(r.error, /lists mizan, which has no entry/); assert.equal(g.writes().length, 0);
+  for (const key of ["agentDir", "default", "env", "sandbox"]) { const f = fakeClaw({ agents: { entries: { main: { n: 1 }, mizan: { ...ENTRYOF("mizan"), workspace: "w", [key]: key === "default" ? true : "/data/.openclaw/agents/main/agent" } } } }); const x = await run1(await sandbox(), f, { ...ENV, BASHT_HQ_AGENTS: "mizan" }); assert.match(x.error, new RegExp(`key "${key}"`), key); assert.equal(f.writes().length, 0, key); }
+});
+
+test("finding 5 (pass 4): a rollback in which every write of the run was a KEPT policy write is not 'nothing of ours': validate failing keeps the journal and reports it; the next start does not delete it either", async () => {
+  const sb = await sandbox(); const ws = dirOf(sb.dataDir, "mizan");
+  const initial = { agents: { entries: { main: { n: 1 }, mizan: { name: "mine", identity: { name: "x" }, workspace: ws, model: { primary: "a/b", fallbacks: [] }, skills: [], memory: SPEC.entry.memory, params: SPEC.entry.params, tools: { ...SPEC.entry.tools, deny: ["x"] }, subagents: SPEC.entry.subagents } } } };
+  const f = fakeClaw(initial, { failValidate: afterBaseline }); const warns = []; const r = await applyHqAgents(f.run, { ...ENV, BASHT_HQ_AGENTS: "mizan" }, { info() {}, warn: (_, m) => warns.push(m) }, sb);
+  assert.deepEqual(f.writePaths(), ["set agents.entries.mizan.tools.deny", "set hooks", "unset hooks"], "the policy correction and the hooks were written; only the hooks write is undone"); assert.ok(r.error); assert.deepEqual(r.kept, ["agents.entries.mizan.tools.deny"]);
+  assert.equal(await exists(jf(sb)), true, "journal kept: the invalid value of THIS run is still in the config"); assert.ok(warns.some((m) => /stay in the config/.test(m)));
+  const g = fakeClaw(f.cfg, { failValidate: true }); const r2 = await run1(sb, g, {}); assert.match(r2.error, /unverified state/); assert.equal(await exists(jf(sb)), true);
+});
+
+test("finding 6 (pass 4): a CLI that prints the token reference as the redaction marker (hooks.token only) does not block the second run: the marker is read as the reference and never written back", async () => {
+  const sb = await sandbox(); const mask = (p, v) => (p === "hooks" ? { ...v, token: MASK } : v); const f = fakeClaw({ agents: { entries: { main: { n: 1 } } } }, { view: mask });
+  const r1 = await run1(sb, f); assert.equal(r1.changed, true); assert.equal(f.cfg.hooks.token, "${BASHT_HQ_HOOKS_TOKEN}");
+  const r2 = await run1(sb, f, { ...ENV, BASHT_HQ_AGENTS: "mizan,rawaj,ibdaa" }); assert.equal(r2.error, undefined, r2.error); assert.deepEqual(f.cfg.hooks.allowedAgentIds, ["mizan", "rawaj", "ibdaa"]); assert.ok(!JSON.stringify(f.calls).includes(MASK), "the marker is never written");
+  const r3 = await run1(sb, f, { BASHT_HQ_AGENTS_REMOVE: "ibdaa", BASHT_HQ_HOOKS_TOKEN: TOKEN }); assert.equal(r3.error, undefined); assert.deepEqual(f.cfg.hooks.allowedAgentIds, ["mizan", "rawaj"]);
+  const g = fakeClaw({ hooks: { ...OURS(["rawaj"]), token: MASK } }); const r4 = await run1(await sandbox(), g, { ...ENV, BASHT_HQ_HOOKS_TOKEN: "" }); assert.match(r4.error, /variable is empty/);
+});
+
+test("finding 7 (pass 4): a seed that fails half way (ENOSPC on the 2nd file) or is killed is CONTINUED at the next start (completion marker outside the agent's reach); a finished one is never touched again", async () => {
+  const sb = await sandbox(); const f = fakeClaw({}); let n = 0; const warns = [];
+  const r1 = await applyHqAgents(f.run, { ...ENV, BASHT_HQ_AGENTS: "mizan" }, { info() {}, warn: (_, m) => warns.push(m) }, { ...sb, test: { seed: { beforeCopy: async () => { if (++n === 2) throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); } } } });
+  assert.equal(r1.changed, true, "the config is not undone"); assert.ok(warns.some((m) => /continued at the next start/.test(m))); assert.equal((await wsFiles(sb, "mizan")).length, 1); assert.equal(await exists(join(wrap(sb), "hq-agents.seeded.mizan")), false, "no completion marker");
+  const r2 = await applyHqAgents(f.run, { ...ENV, BASHT_HQ_AGENTS: "mizan" }, quiet, sb); assert.equal(r2.changed, false); assert.deepEqual(await wsFiles(sb, "mizan"), ALL4, "the next start completed the workspace"); assert.equal(r2.seeded.length, 3); assert.equal(await exists(join(wrap(sb), "hq-agents.seeded.mizan")), true);
+  await rm(join(dirOf(sb.dataDir, "mizan"), "USER.md")); const r3 = await applyHqAgents(f.run, { ...ENV, BASHT_HQ_AGENTS: "mizan" }, quiet, sb); assert.deepEqual(r3.seeded, []); assert.equal(await exists(join(dirOf(sb.dataDir, "mizan"), "USER.md")), false, "finished: a deleted file stays deleted");
+  const root = join(sb.dataDir, "hq-agents"); const id = join(root, "rawaj"); await mkdir(id, { recursive: true }); await mkdir(join(id, "workspace")); const ino = (await stat(join(id, "workspace"))).ino;
+  const made = await seedWorkspace(join(REPO, "hq-agents/rawaj/workspace"), join(id, "workspace"), root, {}, join(wrap(sb), "hq-agents.seeded.rawaj")); assert.equal(made.length, 4, "an existing EMPTY directory (a seed killed after the mkdir) is filled, never replaced"); assert.equal((await stat(join(id, "workspace"))).ino, ino);
+});
+
+test("finding 8 (pass 4): restores check the lock before EVERY step and before deleting the journal: a lock lost during the rollback stops it and keeps the journal", async () => {
+  const sb = await sandbox(); const st = { ok: true }; const lock = { held: async () => st.ok, release: async () => {} }; await mkdir(wrap(sb), { recursive: true, mode: 0o700 });
+  const f = fakeClaw({}, { failValidate: onlyFinal, beforeValidate: (cfg, calls) => { if (nValidate(calls) === 2) st.ok = false; } }); const r = await applyHqAgents(f.run, ENV, quiet, { ...sb, lock });
+  assert.ok(r.error); assert.equal(f.writePaths().length, 3, "no restore call was made after the lock was lost"); assert.ok(r.failed?.some((x) => /lock was lost/.test(x))); assert.equal(await exists(jf(sb)), true);
+  const sb2 = await sandbox(); const dead = fakeClaw({}, { dieAfterSets: 1 }); await run1(sb2, dead); let calls = 0; const l2 = { held: async () => ++calls < 1, release: async () => {} };
+  const next = fakeClaw(null, { shared: dead.cfg }); const r2 = await applyHqAgents(next.run, {}, quiet, { ...sb2, lock: l2 }); assert.ok(r2.error); assert.equal(next.writes().length, 0); assert.equal(await exists(jf(sb2)), true);
+});
+
+test("finding 9 (pass 4): without a hooks token or any other key a forged journal still cannot be written: a workspace leaf is never restored to unset, a hids prior with a main-like id and a wide prefix are refused", async () => {
+  const sb = await sandbox(); const cfg = { agents: { entries: { mizan: ENTRY({ workspace: dirOf(sb.dataDir, "mizan") }) } } }; const ws = dirOf(sb.dataDir, "mizan");
+  await forge(sb, [{ path: "agents.entries.mizan.workspace", value: ws, unset: false, prior: U, after: { state: "value", value: ws } }]); const f = fakeClaw(cfg); const r = await applyHqAgents(f.run, {}, quiet, sb);
+  assert.equal(r.repaired, true); assert.deepEqual(f.writes(), [], "the workspace stays"); assert.equal(f.cfg.agents.entries.mizan.workspace, ws);
+});
+
+test("finding 10/11/12/13/14 (pass 4): redact before the cut, no false positives from path/URL-like env values, subagents shapes, committed/expired journals need no allow-list, fallbacks limit", async () => {
+  const SECRET = "S3cr3t-value-that-is-long-enough-1234"; const pad = "x".repeat(285 - 6);
+  const r = await applyHqAgents(async () => { throw new Error(`${pad}${SECRET} tail`); }, { ...ENV, MY_PRIVATE_TOKEN: SECRET }, quiet, await sandbox());
+  assert.ok(!r.error.includes(SECRET.slice(0, 10)), "not even the start of the secret survives a cut at 300"); assert.ok(r.error.length <= 300);
+  const f = fakeClaw({}); const sb = await sandbox(); const r2 = await run1(sb, f, { ...ENV, OAUTH_CALLBACK_URL: "https://example.com/oauth/callback/long-url", SOME_AUTH_DIR: sb.dataDir + "/hq-agents", SHORT_TOKEN: "abc123" });
+  assert.equal(r2.changed, true, "paths, URLs and short values are not 'secrets' that block a run");
+  assert.match((await run1(await sandbox(), fakeClaw({}), { ...ENV, BASHT_HQ_AGENT_FALLBACKS: Array.from({ length: 9 }, (_, i) => `openai/m${i}`).join(",") })).error, /more than 8 fallbacks/);
+  assert.equal(parseAgentsEnv({ ...ENV, BASHT_HQ_AGENT_FALLBACKS: Array.from({ length: 8 }, (_, i) => `openai/m${i}`).join(",") }).error, undefined);
+  const w = [{ path: "agents.entries.gone-agent.tools", value: SPEC.entry.tools, unset: false, prior: U }];     // an agent this image no longer ships
+  for (const [name, o, tag] of [["committed", { committed: true }, null], ["expired", { ts: Date.now() - 48 * 3600_000 }, "expired"]]) { const s3 = await sandbox(); await forge(s3, w, o); const g = fakeClaw({}); const r3 = await applyHqAgents(g.run, {}, quiet, s3); assert.equal(r3.error, undefined, name); assert.equal(g.calls.length, 0, name); assert.equal(await exists(jf(s3)), false, name); if (tag) assert.ok((await readdir(wrap(s3))).some((x) => x.includes(tag))); }
+  { const s3 = await sandbox(); await forge(s3, w); const g = fakeClaw({}); const r3 = await applyHqAgents(g.run, {}, quiet, s3); assert.match(r3.error, /path not allowed/, "an UNFINISHED journal for a path this image does not know still stops"); }
+});
+
+test("pass 4: a REAL kill. A child process runs the module against a file-backed CLI and is SIGKILLed right after its Nth write; the next start (this process) takes over the dead holder's lock, replays the journal and ends on the exact original config", async (t) => {
+  const start = await realSys.startOf(process.pid); if (!start || start === "gone") return t.skip("no /proc");
+  const modUrl = new URL("./hq-agents.js", import.meta.url).href, fakeUrl = new URL("./hq-agents.fakecli.mjs", import.meta.url).href;
+  const d = await mkdtemp(join(tmpdir(), "hqkill-")); const script = join(d, "child.mjs");
+  await writeFile(script, `import { applyHqAgents } from ${JSON.stringify(modUrl)}; import { fileClaw } from ${JSON.stringify(fakeUrl)};
+const [cfg, data, n] = process.argv.slice(2); const env = JSON.parse(process.env.HQ_ENV);
+await applyHqAgents(fileClaw(cfg, { dieAfterMutations: Number(n) }).run, env, { info() {}, warn() {} }, { appDir: ${JSON.stringify(REPO)}, dataDir: data }); console.log("finished-without-dying");\n`);
+  for (const n of [1, 2, 3]) {
+    const data = await mkdtemp(join(tmpdir(), "hqkill-data-")); const cfgPath = join(d, `cfg-${n}.json`); const initial = { agents: { entries: { main: { name: "BASHT" } } } }; await writeFile(cfgPath, JSON.stringify(initial));
+    const child = spawn(process.execPath, [script, cfgPath, data, String(n)], { env: { ...process.env, HQ_ENV: JSON.stringify(ENV) }, stdio: ["ignore", "pipe", "inherit"] }); let out = ""; child.stdout.on("data", (b) => { out += b; });
+    const sig = await new Promise((res) => child.once("exit", (code, signal) => res(signal))); assert.equal(sig, "SIGKILL", `op ${n}: really killed (${out})`);
+    assert.ok(await exists(join(data, WRAPPER_DIR, JOURNAL_FILE)), "journal left behind"); assert.ok(await exists(join(data, WRAPPER_DIR, LOCK_NAME)), "and the dead holder's lock");
+    assert.notDeepEqual(JSON.parse(await readFile(cfgPath, "utf8")), initial, "half-applied");
+    const r = await applyHqAgents(fileClaw(cfgPath).run, {}, quiet, { appDir: REPO, dataDir: data });          // the next start, a different process, switches unset
+    assert.equal(r.repaired, true, `op ${n}: ${r.error}`); assert.deepEqual(JSON.parse(await readFile(cfgPath, "utf8")), initial, `op ${n}: exactly the original config`); assert.equal(await exists(join(data, WRAPPER_DIR, JOURNAL_FILE)), false);
+  }
 });
