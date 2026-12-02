@@ -24,7 +24,6 @@
   "tools": {
    "profile": "minimal",
    "alsoAllow": [
-    "web_fetch",
     "view_image",
     "pdf",
     "hq__task_read",
@@ -131,7 +130,9 @@
     "broker__ads_*",
     "read",
     "memory_search",
-    "memory_get"
+    "memory_get",
+    "group:web",
+    "web_fetch"
    ],
    "fs": {
     "workspaceOnly": true
