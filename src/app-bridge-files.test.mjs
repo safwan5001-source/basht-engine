@@ -731,6 +731,28 @@ test("a scanned PDF read by OCR keeps the derivative's pagesRead / charsRead and
   } finally { await b.close(); }
 });
 
+// Codex P2 (PR #3): a PDF with a text cover and a scanned page is read by OCR too (textLayer "partial"), and says so when OCR is not available
+test("a mixed text + scanned PDF goes through OCR when it is available and is flagged scanned_images_only when it is not", async () => {
+  const x = fakeExtractor({ ocr: true, result: ({ outDir }) => {
+    const d = path.join(outDir, "derived.md"); fs.writeFileSync(d, "> UNTRUSTED\n\ncover\n\nscanned page text\n");
+    return { ok: true, derivativePath: d, meta: { kind: "pdf", truncated: false, pages: 2, pagesRead: 2, charsRead: 30, warnings: ["ocr_used", "scanned_images_only"] } };
+  } });
+  const b = await bridge({ extractor: x });
+  try {
+    const r = await b.upload(makePdf(["cover text", ""]));
+    assert.equal(r.status, 201, JSON.stringify(r.json));
+    assert.equal(x.calls.length, 1, "the extractor (OCR) ran for the mixed document");
+    assert.ok(r.json.extract.warnings.includes("ocr_used"));
+    assert.equal(r.json.extract.textLayer, "partial");
+  } finally { await b.close(); }
+  const b2 = await bridge({ extractor: fakeExtractor({ ocr: false }) });
+  try {
+    const r = await b2.upload(makePdf(["cover text", ""]));
+    assert.equal(r.status, 201, JSON.stringify(r.json));
+    assert.deepEqual([r.json.extract.textLayer, r.json.extract.warnings], ["partial", ["scanned_images_only"]], "no OCR: the scanned page is reported unread");
+  } finally { await b2.close(); }
+});
+
 // Codex P2 (PR #3): two uploads admitted together near the staged-bytes cap — the commit (serialized) enforces the cap, the second answers quota
 test("concurrent uploads near the staged-storage cap: the cap holds at commit — the first is stored, the second is 507 quota and leaves nothing behind", async () => {
   const { createFilesStore } = await import("./files-store.js");

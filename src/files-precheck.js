@@ -223,7 +223,7 @@ export function precheckPdfIsolated(buf, libUrl, { timeoutMs = PDF_PRECHECK_TIME
 /**
  * The PDF pre-check (lab bin/precheck.mjs, ported): pages, the first ENGINE_PDF_MAX_PAGES pages' text, the text layer. Returns
  * {extract} or {error: encrypted | corrupt}. Warnings: pages_truncated (> 20 pages), text_truncated (>= 55,000 characters, clawpdf
- * counting), scanned_images_only (no text layer at all: a text-only model gets nothing, a vision model only page images).
+ * counting), scanned_images_only (no text layer on some or all pages: a text-only model gets nothing for them, a vision model only page images).
  */
 export async function precheckPdf(buf, lib) {
   let pdf;
@@ -244,7 +244,8 @@ export async function precheckPdf(buf, lib) {
     const warnings = [];
     if (pages > ENGINE_PDF_MAX_PAGES) warnings.push("pages_truncated");
     if (chars >= TEXT_WARN_CHARS) warnings.push("text_truncated");
-    if (textLayer === "none") warnings.push("scanned_images_only");
+    // some pages (or all) have no text: a text-only model gets nothing for them. A MIXED document (text cover + scanned pages) is flagged too, never "complete" (Codex P2)
+    if (textLayer !== "full") warnings.push("scanned_images_only");
     return { extract: cleanExtract({ warnings, pages, pagesRead, chars, charsRead: Math.min(chars, ENGINE_MAX_CHARS), textLayer }, "pdf") };
   } catch { return refuse("corrupt"); } finally {
     try { if (pdf?.[Symbol.asyncDispose]) await pdf[Symbol.asyncDispose](); else pdf?.destroy?.(); } catch { /* gone */ }

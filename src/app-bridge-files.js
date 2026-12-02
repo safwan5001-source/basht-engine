@@ -231,8 +231,9 @@ export function createFilesService({ stateDir, extractor, pdfLib, now = Date.now
         const r = lib.url ? await precheckPdfIsolated(buf, lib.url, { timeoutMs: pdfTimeoutMs }) : await precheckPdf(buf, lib.lib);
         if (r.timedOut) log?.warn?.("app-files", "PDF pre-check timed out: refused");
         if (r.error) return { error: r.error };
-        // a scanned PDF and an OCR-capable extractor: its OCR text is what the model gets (the original is kept)
-        if (r.extract.textLayer === "none" && ex && caps().ocr) {
+        // a scanned PDF (or one with scanned pages among text pages: textLayer "partial") and an OCR-capable extractor: the text layer where there is one and
+        // OCR text for the pages without it is what the model gets (the original is kept). Without OCR the pre-check's scanned_images_only stands.
+        if (r.extract.textLayer !== "full" && ex && caps().ocr) {
           const o = await this.runExtractor(partPath, "pdf");
           if (!o.error) {
             return { kind, extract: cleanExtract({ ...o.meta, ...r.extract,

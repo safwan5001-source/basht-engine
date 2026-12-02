@@ -85,7 +85,8 @@ test("PDF pre-check (fake clawpdf): pages_truncated over 20 pages, text_truncate
   assert.deepEqual([big.chars, big.charsRead, big.warnings], [60000, 60000, ["text_truncated"]]);
   const scan = (await precheckPdf(pdf, fakeLib(Array(25).fill("")))).extract;
   assert.deepEqual([scan.textLayer, scan.warnings], ["none", ["pages_truncated", "scanned_images_only"]]);
-  assert.equal((await precheckPdf(pdf, fakeLib(["a", "", "b"]))).extract.textLayer, "partial");
+  const mixed = (await precheckPdf(pdf, fakeLib(["a", "", "b"]))).extract;
+  assert.deepEqual([mixed.textLayer, mixed.warnings], ["partial", ["scanned_images_only"]], "text pages + a scanned page: flagged, never complete (Codex P2)");
   assert.deepEqual(await precheckPdf(pdf, fakeLib([], { fail: "password" })), { error: "encrypted" });
   assert.deepEqual(await precheckPdf(pdf, fakeLib([], { fail: "format" })), { error: "corrupt" });
   assert.deepEqual(await precheckPdf(pdf, fakeLib([])), { error: "corrupt" });
