@@ -137,3 +137,33 @@ Record: engine commit, image digest, times of the DB snapshot and volume backup,
 8. **Web/API deadline** (API open item A.7): the BFF needs ≥ 270 s for an upload route (API 120 s body + 140 s engine answer), or the
    engine must answer before extraction (a contract change). Open.
 9. **PDF footer always** (offers `basht-extract` even for short, complete PDFs) vs only with warnings: the integration follows ENG-2.
+
+## Owner decisions, 2026-12-02 (applied; supersede earlier wording above where they differ)
+
+1. **Order.** B6 first (basht-engine PR #1 = the #65 port, with its Codex fixes), then B7 as its OWN release (this branch carries the E0 files of #65 verbatim, so
+   it merges conflict-free on top of #1; a normal merge handles the E1/E2 hunks of `app-bridge*.js`). Never in the same window as the HQ foundation work
+   unless the owner says so; BASHT_FILES stays off in the first B7 window. The production engine is pinned (`1de8698`): advancing the pin is an
+   owner-approved step on the HQ session's side.
+2. **Isolation is required.** `OFFICE_REQUIRE_SANDBOX` (default `kernel`): `files.office.v1`/`files.ocr.v1` are advertised and any document is parsed ONLY when the
+   extractor itself reported a confinement at least that high (a real `--probe` in the running container; unknown or lower = OFF, `engine_unavailable`).
+   Lowering it (`seccomp`, `audit-hook-only`) is an explicit, documented downgrade the owner must approve.
+   **Railway facts read-only (2026-12-02):** kernel `6.18.15+deb13-cloud-amd64`; the gateway runs as uid 1001 (`openclaw`) in a podman container whose own seccomp
+   filter is already active (`Seccomp: 2`, 3 filters, `NoNewPrivs: 0`); `/sys/kernel/security/lsm` is not readable there, so landlock cannot be read from the
+   LSM list and MUST be proven by the probe itself. Step before enabling: ship the image with BASHT_FILES off, run `safe_extract.py --probe` (or read
+   `sandboxLevel()`) in production, and enable only if it reports `kernel`.
+3. **LibreOffice stays out;** Office + OCR as measured (XLSX/DOCX/PPTX/XLS read/create, tesseract ara+eng, text PDF, scanned PDF by OCR).
+4. **Staged-copy sweeper:** `BASHT_STAGED_SWEEP=dry-run` (the default with BASHT_FILES=on) for one full week after the first real uploads; counts-only
+   logs; no deletion. After the week the owner reviews the counts and decides on `on`.
+5. **Document context stays protected.** A conversation that ever received a document keeps acting tools (exec, write, send, automations, MCP writes, memory,
+   web egress) behind an owner card in the owner's own turns too — it does NOT lapse after 15 minutes. Free: reads, plain chat, the extractor
+   (`basht-extract <id>`, exact form only), Daftra reads. Non-live runs (memory flush, cron, heartbeat) are blocked. A NEW conversation is untouched
+   (documents never cross conversations). The app shows a calm one-line notice in such a conversation. Cost: the cards of an "analyze → create" task in that
+   conversation.
+6. **Canary (D9) approved** (benign document + injection document with a harmless canary word) after the engine release and before enabling the flag for
+   normal use; **the AGENTS.md attachments section is updated at release** (the repo copy seeds new workspaces only: production's file is edited by hand,
+   with the owner-approved text that uses `[[file: outbox/…]]`, not `MEDIA:`).
+7. **Read-only diagnosis of accumulating OpenClaw processes (production, 2026-12-02):** 12 processes, uptime 7.8 h; the gateway RSS 2.88 GB; four long-lived
+   `node` children (≈65 MB each, same age as the gateway); ONE `service-child-group-anchor` (the diagnostic's own command). No accumulation of anchors in
+   production (the lab's one-anchor-per-turn pattern did not reproduce). Keep watching the gateway RSS (2.88 GB at 7.8 h) at the canary.
+8. **Upload deadlines (verified across layers):** browser XHR 360 s > BFF 330 s > API (120 s body + 180 s engine answer = 300 s) > engine worst case
+   (15 s slot + 130 s extractor + 20 s PDF pre-check = 165 s). A layer timing out never loses data: the same `Idempotency-Key` returns the same file.
