@@ -98,7 +98,7 @@ test('P2 hq__egress_request: the HOST agent asks the owner for a bare public dom
     assert.deepEqual([mock.state.egressRequests.at(-1).ttl_seconds, mock.state.egressRequests.at(-1).include_subdomains], [7200, true], 'CP field names (ttl_seconds, include_subdomains)');
     assert.equal(mock.state.egressGrants.length, 0, 'a request is never a grant');
     for (const d of ['10.0.0.1', 'https://evil.com/x', 'printer.local', 'a', 'x.railway.internal']) assert.equal((await tool('rawaj', HOOK('rawaj', T3)).execute('c', { domain: d, reason: 'r' })).details.refused, 'BAD_DOMAIN', d);
-    assert.equal((await tool('rawaj', HOOK('rawaj', T3)).execute('c', { domain: 'example.org', reason: 'customer ' + CANARY })).details.refused, 'DLP_CANARY');
+    assert.equal((await tool('rawaj', HOOK('rawaj', T3)).execute('c', { domain: 'example.org', reason: 'customer ' + CANARY })).details.refused, 'DLP_BLOCKED', 'a refusal never says what matched (no oracle)');
     assert.equal((await tool('rawaj', HOOK('rawaj', T3)).execute('c', { domain: 'owasp.org', reason: 'r' })).details.result.status, 'already_allowed');
     assert.equal((await tool('main', undefined).execute('c', { domain: 'example.org', reason: 'r' })).details.refused, 'AGENT_NOT_ALLOWED');
     assert.equal((await tool('rawaj', 'agent:rawaj:main').execute('c', { domain: 'example.org', reason: 'r' })).details.refused, 'CP_SESSION_NOT_BOUND', 'an unbound session cannot ask');

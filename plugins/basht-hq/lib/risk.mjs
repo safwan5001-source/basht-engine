@@ -33,7 +33,7 @@ export const RISK_TABLE = Object.freeze({
   hq__audit_read: R('read', { allow: ['miyar', 'haseen'] }),
   hq__task_create: R('internal-write', { task: 'optional' }),            // creates the task: CP puts non-main tasks in `proposed`
   hq__task_update: R('internal-write', { task: 'required' }),
-  hq__grant_request: R('internal-write', { task: 'required' }),
+  hq__grant_request: R('internal-write', { task: 'required', deny: ['main', 'miyar', 'haseen'] }),   // CP: main grants directly; overseers have no execution powers
   hq__artifact_put: R('internal-write', { task: 'required' }),
   hq__note_put: R('internal-write'),
   hq__knowledge_propose: R('internal-write'),
