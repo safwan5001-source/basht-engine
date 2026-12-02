@@ -37,7 +37,8 @@
     "hq__artifact_put",
     "hq__note_put",
     "hq__compute",
-    "hq__escalate"
+    "hq__escalate",
+    "hq__task_report"
    ],
    "deny": [
     "group:runtime",

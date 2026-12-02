@@ -34,6 +34,7 @@
     "hq__artifact_put",
     "hq__note_put",
     "hq__compute",
+    "hq__task_report",
     "broker__web_fetch_allowlisted",
     "broker__daftra_read*",
     "broker__daftra_report*",

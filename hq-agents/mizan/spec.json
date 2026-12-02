@@ -36,6 +36,8 @@
     "hq__note_put",
     "hq__compute",
     "hq__escalate",
+    "hq__task_report",
+    "broker__daftra_status",
     "broker__web_fetch_allowlisted",
     "broker__daftra_read*",
     "broker__daftra_report*",

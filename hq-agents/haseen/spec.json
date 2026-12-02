@@ -33,6 +33,7 @@
     "hq__artifact_put",
     "hq__note_put",
     "hq__compute",
+    "hq__task_report",
     "broker__railway_read*",
     "broker__github_security_read*",
     "broker__openclaw_config_redacted_read"

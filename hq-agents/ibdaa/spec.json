@@ -37,6 +37,7 @@
     "hq__note_put",
     "hq__compute",
     "hq__escalate",
+    "hq__task_report",
     "broker__media_*"
    ],
    "deny": [

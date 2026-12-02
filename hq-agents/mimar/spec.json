@@ -36,6 +36,7 @@
     "hq__note_put",
     "hq__compute",
     "hq__escalate",
+    "hq__task_report",
     "broker__github_branch_create",
     "broker__github_commit_files",
     "broker__github_pr_open",
