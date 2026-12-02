@@ -30,6 +30,7 @@ import { applyAgentAdminTools } from "./agent-admin-tools.js";
 import { applyProtectionPlugins } from "./protection-plugins.js";
 import { applyHqPlugin } from "./hq-plugin.js";
 import { applyHqAgents } from "./hq-agents.js";
+import { withWrapperLock } from "./wrapper-lock.js";
 import { validateSessionRpc } from "./session-rpc-guard.js";
 import { threadsEnabled } from "./thread-keys.js";
 import { PROTECTION_RPC, RETRY_CLOSED_MS, createThreadsProtection, markPluginNotFound, verifyEveryFromEnv } from "./threads-protection.js";
@@ -49,6 +50,8 @@ const APP_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const STATE_DIR =
   process.env.OPENCLAW_STATE_DIR?.trim() ||
   path.join(os.homedir(), ".openclaw");
+/** The persistent volume root (/data): the state dir minus its trailing /.openclaw. The wrapper-wide config lock and the HQ crash journal live in <DATA_DIR>/.basht-wrapper. */
+const DATA_DIR = STATE_DIR ? STATE_DIR.replace(/\/\.openclaw\/?$/, "") : "/data";
 const WORKSPACE_DIR =
   process.env.OPENCLAW_WORKSPACE_DIR?.trim() ||
   path.join(STATE_DIR, "workspace");
@@ -584,28 +587,37 @@ async function ensureGatewayRunning() {
   if (!gatewayStarting) {
     gatewayStarting = (async () => {
       await recoverStaleGatewayLockOnBoot();
-      await syncTrustedProxies();
-      await syncAllowedOrigins();
-      try {
-        const seeded = seedPersonaFiles(WORKSPACE_DIR);
-        if (seeded.created.length) log.info("persona", `seeded ${seeded.created.join(", ")}`);
-        if (seeded.errors.length) log.warn("persona", seeded.errors.join("; "));
-        await applyAgentDefaults(
-          (args) => runCmd(OPENCLAW_NODE, clawArgs(args)),
-          process.env,
-          log,
-        );
-      } catch (err) {
-        log.warn("persona", `skipped: ${err.message}`);
-      }
-      // W2-P: load/unload the protection plugins (only when BASHT_PROTECTION_PLUGINS says so; never throws)
-      await applyProtectionPlugins((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR });
-      // BASHT HQ: load/unload the HQ governance plugin (only when BASHT_HQ_PLUGIN says so; never throws; src/hq-plugin.js)
-      await applyHqPlugin((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR });
-      // BASHT HQ: provision/remove the first-team agents (only when BASHT_HQ_AGENTS / BASHT_HQ_AGENTS_REMOVE say so; never touches main; never throws; src/hq-agents.js)
-      await applyHqAgents((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR, dataDir: STATE_DIR ? STATE_DIR.replace(/\/\.openclaw\/?$/, "") : "/data" });
-      // D-B4-12: deny the agent's plugin/gateway admin tools (only when BASHT_AGENT_ADMIN_TOOLS says so; never throws)
-      await applyAgentAdminTools((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { stateDir: STATE_DIR });
+      // Every step that writes the OpenClaw config runs under ONE wrapper-wide lock (src/wrapper-lock.js), so two overlapping starts cannot interleave
+      // half-applied states. Contention (a live holder after 20 s) skips the whole block: the holder applies it. A lock that cannot be created at all (error)
+      // keeps the previous behaviour for the legacy steps (they run unlocked) while the HQ agents step (src/hq-agents.js), which needs the lock to journal safely, writes nothing.
+      const configSteps = async (lock) => {
+        await syncTrustedProxies();
+        await syncAllowedOrigins();
+        try {
+          const seeded = seedPersonaFiles(WORKSPACE_DIR);
+          if (seeded.created.length) log.info("persona", `seeded ${seeded.created.join(", ")}`);
+          if (seeded.errors.length) log.warn("persona", seeded.errors.join("; "));
+          await applyAgentDefaults(
+            (args) => runCmd(OPENCLAW_NODE, clawArgs(args)),
+            process.env,
+            log,
+          );
+        } catch (err) {
+          log.warn("persona", `skipped: ${err.message}`);
+        }
+        // W2-P: load/unload the protection plugins (only when BASHT_PROTECTION_PLUGINS says so; never throws)
+        await applyProtectionPlugins((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR });
+        // BASHT HQ: load/unload the HQ governance plugin (only when BASHT_HQ_PLUGIN says so; never throws; src/hq-plugin.js)
+        await applyHqPlugin((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR });
+        // BASHT HQ: provision/remove the first-team agents (only when BASHT_HQ_AGENTS / BASHT_HQ_AGENTS_REMOVE say so, or a crash journal needs replaying; never touches main; never throws; src/hq-agents.js)
+        await applyHqAgents((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { appDir: APP_DIR, dataDir: DATA_DIR, lock });
+        // D-B4-12: deny the agent's plugin/gateway admin tools (only when BASHT_AGENT_ADMIN_TOOLS says so; never throws)
+        await applyAgentAdminTools((args) => runCmd(OPENCLAW_NODE, clawArgs(args)), process.env, log, { stateDir: STATE_DIR });
+      };
+      const locked = await withWrapperLock(DATA_DIR, configSteps, { waitMs: 20_000 });
+      if (locked.locked) log.warn("wrapper-lock", "another start holds the config lock: the config steps are skipped on this start (the holder applies them)");
+      else if (locked.phase === "run") throw locked.cause;
+      else if (locked.error) { log.warn("wrapper-lock", `the config lock is unusable (${locked.error}): the config steps run WITHOUT it; HQ agents are not touched`); await configSteps(null); }
       await startGateway();
       const ready = await waitForGatewayReady({ timeoutMs: 60_000 });
       if (!ready) {
