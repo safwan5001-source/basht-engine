@@ -81,8 +81,6 @@ MACRO_PART = re.compile(r"(^|/)(vbaProject\.bin|vbaData\.xml|vbaProjectSignature
 EMBED_DIRS = ("xl/embeddings/", "word/embeddings/", "ppt/embeddings/")
 EMBED_OK_EXT = (".png", ".jpeg", ".jpg", ".gif", ".emf", ".wmf", ".tif", ".tiff", ".bmp", ".svg",
                 ".xlsx", ".docx", ".pptx")   # OOXML packages (chart data workbooks): stored, NEVER opened or parsed
-EXTERNAL_REL = re.compile(rb'<Relationship\b[^>]*?TargetMode\s*=\s*"External"[^>]*>', re.I)
-REL_TYPE = re.compile(rb'Type\s*=\s*"[^"]*/([A-Za-z]+)"')
 DDE_XML = re.compile(rb"<f[ >][^<]{0,400}?(?:\w+\|'|\bDDE\w*\s*\()|<ddeLink\b|\bDDEAUTO\b|<w:instrText[^>]*>\s*DDE", re.I)
 # a formula element, with or without a namespace prefix (<f>, <f t=..>, <s:f>) and with any white space (a newline, a tab) before its attributes:
 # conservative on purpose, because "no formulas" makes the worker skip the formula pass (an uncached formula would then vanish silently)
@@ -91,6 +89,11 @@ FORMULA_TAG = re.compile(rb"<(?:[A-Za-z_][\w.\-]*:)?f[\s>/]")
 # either quote character on the value (hidden='1'), white space around "=", and a quoted value that itself holds a ">" (valid XML). Attribute text can
 # never hold a raw "<" (XML escapes it), so the attribute scan stops at the next tag: linear in the part, not quadratic on an unterminated quote.
 _ATTRS = rb"""(?:[^<>"']|"[^"<]*"|'[^'<]*')*?"""
+# an external relationship, whatever the XML spelling: an optional namespace prefix (<r:Relationship>), either quote character (TargetMode='External'),
+# white space around "=", the attributes in any order, and a quoted value that itself holds a ">" (valid XML). Same attribute scan as above.
+EXTERNAL_REL = re.compile(rb"""<(?:[A-Za-z_][\w.\-]*:)?Relationship\b""" + _ATTRS + rb"""\sTargetMode\s*=\s*(?:"External"|'External')"""
+                          + _ATTRS + rb""">""", re.I)
+REL_TYPE = re.compile(rb"""\sType\s*=\s*(?:"[^"]*/([A-Za-z]+)"|'[^']*/([A-Za-z]+)')""")
 HIDDEN_XML = re.compile(rb"""<(?:[A-Za-z_][\w.\-]*:)?(?:row|col)\b""" + _ATTRS + rb"""\shidden\s*=\s*(?:"(?:1|true)"|'(?:1|true)')"""
                         rb"""|<(?:[A-Za-z_][\w.\-]*:)?sld\b""" + _ATTRS + rb"""\sshow\s*=\s*(?:"(?:0|false)"|'(?:0|false)')""", re.I)
 HIDDEN_PARTS = ("xl/", "ppt/slides/")                  # docx hidden text / tracked deletions are detected by the worker; "xl/": ANY part (a workbook may
@@ -380,7 +383,7 @@ def preflight_zip(path, size, kind):
                 continue
             for m in EXTERNAL_REL.finditer(zf.read(i)):
                 t = REL_TYPE.search(m.group(0))
-                t = t.group(1).decode("ascii", "replace") if t else "unknown"
+                t = (t.group(1) or t.group(2)).decode("ascii", "replace") if t else "unknown"
                 if t.lower() != "hyperlink":
                     ext_kinds[t] = ext_kinds.get(t, 0) + 1
         if any(k.startswith("xl/externallinks/") for k in seen):

@@ -544,6 +544,42 @@ class ReviewRegressions(unittest.TestCase):
         self.assertIn("hidden_content", self.run_x(hid, "pptx")["meta"]["warnings"])
         self.assertNotIn("hidden_content", self.run_x(deck, "pptx")["meta"]["warnings"])
 
+    def test_external_relationships_are_found_in_any_xml_spelling(self):
+        """Codex P2 (PR #3): only TargetMode="External" (double quotes) on an unprefixed <Relationship> was recognised, so a DOCX with an externally linked
+        image written as TargetMode='External' or <r:Relationship …> got no external_links_ignored warning and the footer could claim full coverage.
+        Every equivalent spelling, any attribute order and a quoted value holding ">" now raise the warning; an internal relationship raises none."""
+        img = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+        spellings = {
+            "double": '<Relationship Id="rId9" Type="%s" Target="http://x.invalid/a.png" TargetMode="External"/>' % img,
+            "single": "<Relationship Id='rId9' Type='%s' Target='http://x.invalid/a.png' TargetMode='External'/>" % img,
+            "order": '<Relationship TargetMode="External" Target="http://x.invalid/a.png" Id="rId9" Type="%s"/>' % img,
+            "spaced": '<Relationship Id="rId9" Type="%s" Target="http://x.invalid/a.png" TargetMode = \'External\' />' % img,
+            "gt": '<Relationship Id="rId9" Target="http://x.invalid/a>b.png" Type="%s" TargetMode="External"/>' % img,
+        }
+        prefixed = ('<?xml version="1.0" encoding="UTF-8"?><r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<r:Relationship Id="rId9" Type="%s" Target="http://x.invalid/a.png" TargetMode=\'External\'/></r:Relationships>' % img)
+
+        def build(name, rels_xml):
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("[Content_Types].xml", CT_DOCX)
+                z.writestr("_rels/.rels", RELS)
+                z.writestr("word/document.xml", doc(para("Base paragraph")))
+                z.writestr("word/_rels/document.xml.rels", rels_xml)
+            return self.write(name + ".docx", b.getvalue())
+        wrap = lambda r: ('<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                          + r + '</Relationships>')
+        cases = {k: build("ext-" + k, wrap(v)) for k, v in spellings.items()}
+        cases["prefixed"] = build("ext-prefixed", prefixed)
+        for name, path in cases.items():
+            r = self.run_x(path, "docx")
+            self.assertTrue(r["ok"], (name, r))
+            self.assertIn("external_links_ignored", r["meta"]["warnings"], name)
+        internal = build("ext-none", wrap('<Relationship Id="rId9" Type="%s" Target="media/a.png"/>' % img))
+        r = self.run_x(internal, "docx")
+        self.assertTrue(r["ok"], r)
+        self.assertNotIn("external_links_ignored", r["meta"]["warnings"])
+
     def test_formula_in_a_relocated_sheet_part_is_reported(self):
         """Independent review (PR #3): the formula/hidden scan covered only xl/worksheets/; a workbook may keep a sheet elsewhere under xl/."""
         import openpyxl
