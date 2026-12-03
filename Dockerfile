@@ -103,6 +103,13 @@ COPY patches/openclaw-memory-flush-owner.mjs patches/memory-flush-doctor.mjs pat
 RUN node patches/openclaw-memory-flush-owner.mjs /usr/local/lib/node_modules/openclaw \
   && grep -q 'basht-patch:memory-flush-owner-identity' /usr/local/lib/node_modules/openclaw/dist/agent-runner-memory-Bmk5_PZf.mjs \
   && openclaw --version | grep -Eq '^OpenClaw 2026\.11\.10( |$)'
+# BASHT loopback-MCP audit patch for the pinned OpenClaw (docs/OPENCLAW_MCP_LOOPBACK_AUDIT_PATCH.md). Makes tool calls served by
+# the Gateway's loopback MCP bridge (claude-cli runs) visible as audit-ledger `tool_action` rows under the bridge call id the
+# basht-hq plugin attests. Same guarantees as above: version-pinned, hash-checked, exact-match anchors, build fails on any drift.
+COPY patches/openclaw-mcp-loopback-audit.mjs ./patches/
+RUN node patches/openclaw-mcp-loopback-audit.mjs /usr/local/lib/node_modules/openclaw \
+  && grep -q 'basht-patch:mcp-loopback-tool-audit' /usr/local/lib/node_modules/openclaw/dist/mcp-http.handlers-CeDtOf69.mjs \
+  && openclaw --version | grep -Eq '^OpenClaw 2026\.11\.10( |$)'
 COPY --chmod=755 entrypoint.sh ./entrypoint.sh
 COPY --chmod=755 skill-sync.sh ./skill-sync.sh
 COPY --chmod=755 scripts/install-marketing-skills.sh ./install-marketing-skills.sh
