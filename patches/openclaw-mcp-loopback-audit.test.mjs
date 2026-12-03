@@ -326,6 +326,119 @@ test("integration: a revoked client grant blocks the call before execution => on
   assert.equal(events[0].deniedReason, "client-grant-revoked");
 });
 
+/** Drive ONE tools/call through the real patched handler and capture EVERY tool.execution.* diagnostic event (not filtered by tool name). */
+async function callCapturing(tool, extra = {}) {
+  const { handleMcpJsonRpc, onToolEvent } = await loadPatchedHandler();
+  const events = [];
+  const off = onToolEvent((e) => { if (String(e.type).startsWith("tool.execution.")) events.push(e); });
+  try {
+    const pending = handleMcpJsonRpc({ message: { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: tool.name, arguments: {} } },
+      toolSchema: [{ name: tool.name, description: tool.name, inputSchema: { type: "object", properties: {} } }], tools: [tool], hookContext, signal: new AbortController().signal, ...extra });
+    return { pending, events, off };
+  } catch (error) {
+    off?.();
+    throw error;
+  }
+}
+const shape = (events) => events.map((e) => (e.terminalReason ? `${e.type}:${e.terminalReason}` : e.deniedReason ? `${e.type}:${e.deniedReason}` : e.type));
+
+test("integration R1: grant revoked BEFORE execution => the event sequence is exactly [blocked(client-grant-revoked)], never started, tool body never ran", integration, async () => {
+  let ran = false;
+  const tool = mkTool("t_r1", async () => { ran = true; return ok(); });
+  const { pending, events, off } = await callCapturing(tool, { authorizeToolCall: () => false });
+  let response;
+  try { response = await pending; } finally { off?.(); }
+  assert.equal(ran, false, "the tool body must not run once the grant is gone");
+  assert.equal(response.result.isError, true);
+  assert.match(JSON.stringify(response.result.content), /Tool call authorization expired/);
+  assert.deepEqual(shape(events), ["tool.execution.blocked:client-grant-revoked"], "one blocked event and NOTHING else: no started, no second terminal");
+  assert.equal(events.filter((e) => e.type === "tool.execution.started").length, 0);
+  assert.match(events[0].toolCallId, /^mcp-[0-9a-f-]{36}$/);
+  assert.equal(events[0].toolName, "t_r1");
+});
+
+test("integration R1: the grant check is evaluated BEFORE the start anchor (a call denied there can never have produced a started event)", integration, async () => {
+  // Order probe: record the instant authorizeToolCall is first consulted relative to the first emitted event.
+  const order = [];
+  const tool = mkTool("t_r1_order", async () => { order.push("body"); return ok(); });
+  const { handleMcpJsonRpc, onToolEvent } = await loadPatchedHandler();
+  const off = onToolEvent((e) => { if (String(e.type).startsWith("tool.execution.")) order.push(e.type); });
+  try {
+    await handleMcpJsonRpc({ message: { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "t_r1_order", arguments: {} } },
+      toolSchema: [{ name: "t_r1_order", description: "o", inputSchema: { type: "object", properties: {} } }], tools: [tool], hookContext, signal: new AbortController().signal,
+      authorizeToolCall: () => { order.push("grant-check"); return true; } });
+  } finally { off?.(); }
+  // 1st consult = pre-execute check (before started); the stored thunk is only consulted by nested wrappers (none here), so exactly one consult.
+  assert.deepEqual(order, ["grant-check", "tool.execution.started", "body", "tool.execution.completed"]);
+});
+
+test("integration R2a: grant revoked WHILE the tool runs (no nested authority-checked op) => started then exactly ONE terminal, no orphan, tracker clean", integration, async () => {
+  const dist = path.join(PKG, "dist");
+  const find = (re) => { const m = fs.readdirSync(dist).filter((n) => re.test(n)); assert.equal(m.length, 1, String(re)); return m[0]; };
+  const activity = await import(pathToFileURL(path.join(dist, find(/^diagnostic-run-activity-[\w-]+\.mjs$/))).href);
+  const bus = await import(pathToFileURL(path.join(dist, "diagnostic-events-BjejgOn7.mjs")).href);
+  activity.u();
+  const snapshot = async () => { await bus.b(); return activity.i({ sessionId: hookContext.sessionId, sessionKey: hookContext.sessionKey, runId: hookContext.runId }); };
+  try {
+    let grantCurrent = true; let release; const gate = new Promise((resolve) => { release = resolve; });
+    let consulted = 0;
+    const tool = mkTool("t_r2a", async () => { await gate; return ok(); });
+    const { pending, events, off } = await callCapturing(tool, { authorizeToolCall: () => { consulted += 1; return grantCurrent; } });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.deepEqual(shape(events), ["tool.execution.started"], "while the tool holds: started and nothing else");
+      assert.equal((await snapshot()).activeToolName, "t_r2a", "tracked as active while it runs");
+      grantCurrent = false;                       // <-- the client grant is revoked mid-execution
+      release();
+      const response = await pending;
+      assert.equal(response.result.isError, false, "nothing nested consulted the grant, so the handler completes normally (the Gateway's own tool pipeline is a separate, outer check: see the lab evidence)");
+      assert.equal(consulted, 1, "only the pre-execute check consulted the grant; the stored thunk was never called");
+      await bus.b();
+      assert.deepEqual(shape(events), ["tool.execution.started", "tool.execution.completed"], "started + exactly one terminal");
+      assert.equal(events[1].toolCallId, events[0].toolCallId);
+      assert.equal((await snapshot()).activeWorkKind, undefined, "no stuck active tool");
+    } finally { off?.(); }
+  } finally { activity.d(); }
+});
+
+test("integration R2b: grant revoked WHILE the tool runs and the tool then makes a nested authority-checked operation (real withSessionMcpCallerAuthority) => started, then exactly ONE error terminal, tracker clean", integration, async () => {
+  const dist = path.join(PKG, "dist");
+  const find = (re) => { const m = fs.readdirSync(dist).filter((n) => re.test(n)); assert.equal(m.length, 1, String(re)); return m[0]; };
+  const ctxMod = await import(pathToFileURL(path.join(dist, find(/^agent-bundle-mcp-request-context-[\w-]+\.mjs$/))).href);
+  const withCallerAuthority = ctxMod.i;                 // withSessionMcpCallerAuthority: captures the thunk the handler stored (AsyncLocalStorage) and checks it on every call
+  assert.equal(typeof withCallerAuthority, "function");
+  const activity = await import(pathToFileURL(path.join(dist, find(/^diagnostic-run-activity-[\w-]+\.mjs$/))).href);
+  const bus = await import(pathToFileURL(path.join(dist, "diagnostic-events-BjejgOn7.mjs")).href);
+  activity.u();
+  const snapshot = async () => { await bus.b(); return activity.i({ sessionId: hookContext.sessionId, sessionKey: hookContext.sessionKey, runId: hookContext.runId }); };
+  try {
+    let grantCurrent = true; let release; const gate = new Promise((resolve) => { release = resolve; });
+    const nestedRan = [];
+    const tool = mkTool("t_r2b", async () => {
+      const nested = withCallerAuthority(async (label) => { nestedRan.push(label); return label; });   // wrapper created INSIDE the running tool (store is set)
+      assert.equal(await nested("before-revoke"), "before-revoke", "while the grant is current the nested operation runs");
+      await gate;                                                                                       // the grant is revoked while we hold here
+      await nested("after-revoke");                                                                     // <-- nested op after revocation must be refused by the real thunk
+      return ok();
+    });
+    const { pending, events, off } = await callCapturing(tool, { authorizeToolCall: () => grantCurrent });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.deepEqual(shape(events), ["tool.execution.started"]);
+      grantCurrent = false;
+      release();
+      const response = await pending;
+      await bus.b();
+      assert.equal(response.result.isError, true);
+      assert.match(JSON.stringify(response.result.content), /Tool call authorization expired/);
+      assert.deepEqual(nestedRan, ["before-revoke"], "the nested operation after revocation never ran");
+      assert.deepEqual(shape(events), ["tool.execution.started", "tool.execution.error:failed"], "started + exactly one terminal (error/failed): no orphan started, no duplicate terminal, no blocked event");
+      assert.equal(events[1].toolCallId, events[0].toolCallId);
+      assert.equal((await snapshot()).activeWorkKind, undefined, "no stuck active tool after a mid-flight revocation");
+    } finally { off?.(); }
+  } finally { activity.d(); }
+});
+
 test("integration: an unavailable tool or a malformed request emits nothing", integration, async () => {
   const { handleMcpJsonRpc, onToolEvent } = await loadPatchedHandler();
   const events = [];
