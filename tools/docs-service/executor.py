@@ -45,17 +45,29 @@ _libc = ctypes.CDLL(None, use_errno=True)
 # ---------------------------------------------------------------------------------------------------- seccomp (group filter)
 _AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
 _DENY = {
+    # sockets of every kind, ptrace-class, IPC that outlives a job, kernel keyrings, namespaces / mounts / handles: none of it is needed to read a document
     "x86_64": dict(socket=41, connect=42, accept=43, sendto=44, recvfrom=45, sendmsg=46, recvmsg=47, bind=49, listen=50, socketpair=53,
                    ptrace=101, unshare=272, accept4=288, perf_event_open=298, recvmmsg=299, sendmmsg=307, setns=308,
                    process_vm_readv=310, process_vm_writev=311, bpf=321, userfaultfd=323, io_uring_setup=425, io_uring_enter=426,
-                   io_uring_register=427),
+                   io_uring_register=427,
+                   shmget=29, shmat=30, shmctl=31, semget=64, semop=65, semctl=66, msgget=68, msgsnd=69, msgrcv=70, msgctl=71,
+                   mount=165, umount2=166, pivot_root=155, chroot=161, semtimedop=220, mq_open=240, add_key=248, request_key=249, keyctl=250,
+                   name_to_handle_at=303, open_by_handle_at=304, kcmp=312, open_tree=428, move_mount=429, fsopen=430, fsconfig=431,
+                   fsmount=432, fspick=433, pidfd_getfd=438, process_madvise=440, mount_setattr=442),
     "aarch64": dict(socket=198, socketpair=199, bind=200, listen=201, accept=202, connect=203, sendto=206, recvfrom=207, sendmsg=211,
                     recvmsg=212, accept4=242, recvmmsg=243, sendmmsg=269, ptrace=117, process_vm_readv=270, process_vm_writev=271,
                     unshare=97, setns=268, bpf=280, perf_event_open=241, userfaultfd=282, io_uring_setup=425, io_uring_enter=426,
-                    io_uring_register=427),
+                    io_uring_register=427,
+                    shmget=194, shmat=196, shmctl=195, semget=190, semop=193, semctl=191, msgget=186, msgsnd=189, msgrcv=188, msgctl=187,
+                    mount=40, umount2=39, pivot_root=41, chroot=51, semtimedop=192, mq_open=180, add_key=217, request_key=218, keyctl=219,
+                    name_to_handle_at=264, open_by_handle_at=265, kcmp=272, open_tree=428, move_mount=429, fsopen=430, fsconfig=431,
+                    fsmount=432, fspick=433, pidfd_getfd=438, process_madvise=440, mount_setattr=442),
 }
-_BPF_LD_W_ABS, _BPF_JEQ_K, _BPF_JGE_K, _BPF_RET_K = 0x20, 0x15, 0x35, 0x06
-_RET_ALLOW, _RET_KILL, _RET_EPERM = 0x7FFF0000, 0x00000000, 0x00050001
+_CLONE = {"x86_64": 56, "aarch64": 220}
+_CLONE3 = {"x86_64": 435, "aarch64": 435}                          # ENOSYS: glibc falls back to clone(), whose flags the filter can read
+_CLONE_NEW = 0x7E020080                                            # NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET|NEWTIME
+_BPF_LD_W_ABS, _BPF_JEQ_K, _BPF_JGE_K, _BPF_JSET_K, _BPF_RET_K = 0x20, 0x15, 0x35, 0x45, 0x06
+_RET_ALLOW, _RET_KILL, _RET_EPERM, _RET_ENOSYS = 0x7FFF0000, 0x00000000, 0x00050001, 0x00050026
 
 
 def _bpf(code, jt, jf, k):
@@ -63,24 +75,47 @@ def _bpf(code, jt, jf, k):
 
 
 def build_filter():
-    """Classic-BPF program: wrong architecture or x32 ABI -> kill; denied syscall -> EPERM; everything else allowed."""
+    """Classic-BPF program: wrong architecture or x32 ABI -> kill; denied syscall -> EPERM; clone3 -> ENOSYS; clone with any CLONE_NEW* flag
+    -> EPERM (no user/net/mount namespace for a job); everything else allowed. Jump targets are resolved by label."""
     import platform
     arch = platform.machine()
     if arch not in _AUDIT_ARCH:
         raise OSError("unsupported architecture for the group filter: %s" % arch)
-    nrs = sorted(_DENY[arch].values())
-    prog = [_bpf(_BPF_LD_W_ABS, 0, 0, 4),                         # seccomp_data.arch
-            _bpf(_BPF_JEQ_K, 1, 0, _AUDIT_ARCH[arch]),
-            _bpf(_BPF_RET_K, 0, 0, _RET_KILL),
-            _bpf(_BPF_LD_W_ABS, 0, 0, 0)]                         # seccomp_data.nr
+    ins = []                                                       # (code, jt_label|int, jf_label|int, k, label_here)
+    labels = {}
+
+    def emit(code, jt=0, jf=0, k=0, label=None):
+        if label:
+            labels[label] = len(ins)
+        ins.append([code, jt, jf, k])
+
+    emit(_BPF_LD_W_ABS, k=4)                                       # seccomp_data.arch
+    emit(_BPF_JEQ_K, 1, 0, _AUDIT_ARCH[arch])
+    emit(_BPF_RET_K, k=_RET_KILL)
+    emit(_BPF_LD_W_ABS, k=0)                                       # seccomp_data.nr
     if arch == "x86_64":                                           # x32 syscalls carry bit 30: they would dodge the list
-        prog += [_bpf(_BPF_JGE_K, 0, 1, 0x40000000), _bpf(_BPF_RET_K, 0, 0, _RET_KILL)]
-    n = len(nrs)
-    for i, nr in enumerate(nrs):
-        prog.append(_bpf(_BPF_JEQ_K, n - i, 0, nr))               # match: jump to the EPERM return placed after the ALLOW
-    prog.append(_bpf(_BPF_RET_K, 0, 0, _RET_ALLOW))
-    prog.append(_bpf(_BPF_RET_K, 0, 0, _RET_EPERM))
-    return b"".join(prog), len(prog)
+        emit(_BPF_JGE_K, 0, 1, 0x40000000)
+        emit(_BPF_RET_K, k=_RET_KILL)
+    for nr in sorted(_DENY[arch].values()):
+        emit(_BPF_JEQ_K, "eperm", 0, nr)
+    emit(_BPF_JEQ_K, "enosys", 0, _CLONE3[arch])
+    emit(_BPF_JEQ_K, "clone", 0, _CLONE[arch])
+    emit(_BPF_RET_K, k=_RET_ALLOW)
+    emit(_BPF_LD_W_ABS, k=16, label="clone")                       # seccomp_data.args[0] (low word, little endian) = clone flags
+    emit(_BPF_JSET_K, "eperm", 0, _CLONE_NEW)
+    emit(_BPF_RET_K, k=_RET_ALLOW)
+    emit(_BPF_RET_K, k=_RET_ENOSYS, label="enosys")
+    emit(_BPF_RET_K, k=_RET_EPERM, label="eperm")
+    out = []
+    for i, (code, jt, jf, k) in enumerate(ins):
+        if isinstance(jt, str):
+            jt = labels[jt] - i - 1
+        if isinstance(jf, str):
+            jf = labels[jf] - i - 1
+        if not (0 <= jt <= 255 and 0 <= jf <= 255):
+            raise OSError("seccomp jump out of range")
+        out.append(_bpf(code, jt, jf, k))
+    return b"".join(out), len(out)
 
 
 class _SockFprog(ctypes.Structure):
@@ -161,6 +196,7 @@ def child_env(cfg, req, op):
     if op == "validate":
         env["BASHT_OFFICE_EXTRACTOR"] = cfg.extractor              # validate_output's own extractor step reads with the LOCAL extractor here
         env["OPENCLAW_WORKSPACE_DIR"] = req
+        env["BASHT_DOCS_IN_SERVICE"] = "1"                         # validate_output.py honours --in-service only with this (never set on the engine)
     env.update(cfg.test_env)
     return env
 
@@ -206,8 +242,9 @@ def hand_over(cfg, req):
         os.close(rfd)
 
 
-def sanitize_tree(path, uid):
-    """After the job: everything under `path` belongs to `uid` (the front) again. Runs as root with no parse process alive, so nothing can race.
+def sanitize_tree(path, uid, expect_uid=None):
+    """After the job: everything under `path` belongs to `uid` (the front) again. Runs as root after every parse-uid task is gone (kill_parse_uid proves it); regular files must still belong to
+    `expect_uid` (the job's uid) with one link, so an inode the job linked in from elsewhere (hard links are not protected on every host) is dropped.
     Symlinks are kept but never followed (the front refuses them); hard links, FIFOs, sockets and devices are removed."""
     fd = os.open(path, os.O_RDONLY | _NOFOLLOW | os.O_DIRECTORY)
     try:
@@ -230,7 +267,7 @@ def sanitize_tree(path, uid):
             elif stat.S_ISDIR(st.st_mode):
                 _own(p, None, uid, 0o700, want_dir=True)
             elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
-                _own(p, None, uid, 0o600)
+                _own(p, None, uid, 0o600, expect_uid=expect_uid, one_link=True)
             else:
                 os.unlink(p)
         except (OSError, ValueError):
@@ -240,16 +277,31 @@ def sanitize_tree(path, uid):
                 pass
 
 
-def kill_parse_uid(cfg):
-    """Kill every process of the parse uid, whatever session or group it left to: a child that becomes that uid and sends kill(-1)."""
-    if cfg.parse_uid is None:
-        return
+def parse_uid_tasks(uid):
+    """How many live (non-zombie) processes belong to `uid`."""
+    n = 0
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            if os.stat("/proc/" + name).st_uid != uid:
+                continue
+            with open("/proc/%s/stat" % name, "rb") as fh:
+                state = fh.read().rsplit(b")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            continue
+        if state != b"Z":
+            n += 1
+    return n
+
+
+def _kill_all_as(uid):
     pid = os.fork()
     if pid == 0:
         try:
             os.setgroups([])
-            os.setgid(cfg.parse_uid)
-            os.setuid(cfg.parse_uid)
+            os.setgid(uid)
+            os.setuid(uid)
             os.kill(-1, signal.SIGKILL)
         finally:
             os._exit(0)
@@ -257,6 +309,19 @@ def kill_parse_uid(cfg):
         os.waitpid(pid, 0)
     except OSError:
         pass
+
+
+def kill_parse_uid(cfg):
+    """Kill every process of the parse uid, whatever session or group it left to (a child that becomes that uid and sends kill(-1)), and repeat
+    until /proc shows none left (a fork in flight survives one pass). -> True when no task of that uid remains."""
+    if cfg.parse_uid is None:
+        return True
+    for _ in range(60):
+        _kill_all_as(cfg.parse_uid)
+        if parse_uid_tasks(cfg.parse_uid) == 0:
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def rm_tree(path):
@@ -310,6 +375,7 @@ def _preexec(cfg, limits):
             os.setgroups([])
             os.setgid(uid)
             os.setuid(uid)
+            resource.setrlimit(resource.RLIMIT_NPROC, (512, 512))   # a fork bomb of the parse uid stops here (the count is per uid)
         _pdeathsig()                                               # after setuid: a credential change clears it
         install_group_filter()                                     # raises -> the job does not start
     return apply
@@ -378,6 +444,7 @@ def run_job(cfg, job, cancel=lambda: False):
     except (ValueError, OSError):
         return None, "bad_job"
     p = None
+    result = (None, "spawn_failed")
     try:
         try:
             p = subprocess.Popen(argv, cwd=req, env=child_env(cfg, req, op), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -385,8 +452,7 @@ def run_job(cfg, job, cancel=lambda: False):
                                  preexec_fn=_preexec(cfg, _limits(op)))
         except (OSError, subprocess.SubprocessError):
             return None, "spawn_failed"
-        out, why = _read_capped(p, STDOUT_MAX, time.monotonic() + deadline, cancel)
-        return out, why
+        result = _read_capped(p, STDOUT_MAX, time.monotonic() + deadline, cancel)
     finally:
         if p is not None:
             try:
@@ -401,13 +467,16 @@ def run_job(cfg, job, cancel=lambda: False):
                 p.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
-        kill_parse_uid(cfg)
-        if cfg.parse_uid is not None:
+        clean = kill_parse_uid(cfg)
+        if cfg.parse_uid is not None and clean:
             try:
-                sanitize_tree(req, cfg.front_uid)
+                sanitize_tree(req, cfg.front_uid, cfg.parse_uid)
             except OSError:
                 pass
         purge_scratch(cfg)
+    if not clean:                                                      # a task of the parse uid would not die: nothing it touched is handed back
+        return None, "cleanup_failed"
+    return result
 
 
 # ---------------------------------------------------------------------------------------------------- self checks
@@ -437,6 +506,21 @@ r["socketpair"] = blocked(lambda: socket.socketpair())
 libc = ctypes.CDLL(None, use_errno=True)
 r["ptrace"] = libc.ptrace(0, 0, 0, 0) == -1 and ctypes.get_errno() == 1        # PTRACE_TRACEME: allowed unless the filter denies it
 r["nnp"] = libc.prctl(39, 0, 0, 0, 0) == 1
+import platform
+A = platform.machine() == "aarch64"
+libc.syscall.restype = ctypes.c_long
+def sysblocked(nr, *args):
+    args = list(args) + [0] * (6 - len(args))
+    rc = libc.syscall(nr, *[ctypes.c_long(a) for a in args])
+    if rc != -1:
+        return False, rc
+    return ctypes.get_errno() == 1, rc
+ok, rc = sysblocked(194 if A else 29, 0, 4096, 0o1600)                  # shmget(IPC_PRIVATE): an IPC object that would outlive the job
+if not ok and rc >= 0:
+    libc.syscall(ctypes.c_long(195 if A else 31), ctypes.c_long(rc), ctypes.c_long(0), ctypes.c_long(0))   # IPC_RMID
+r["shm"] = ok
+r["clone3"] = (libc.syscall(ctypes.c_long(435), ctypes.c_long(0), ctypes.c_long(0)) == -1 and ctypes.get_errno() == 38)   # ENOSYS from the filter (EINVAL otherwise)
+r["clone_ns"] = sysblocked(220 if A else 56, 0x10000000 | 0x10000)[0]   # CLONE_NEWUSER|CLONE_THREAD is invalid for the kernel (EINVAL, no task made); the filter answers EPERM first
 r["env"] = sorted(os.environ)
 print(json.dumps(r))
 """

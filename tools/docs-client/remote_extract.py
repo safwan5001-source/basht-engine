@@ -500,11 +500,9 @@ def validate_once(a):
                 raise Fail("engine_unavailable", "docs_unreachable")
         finally:
             conn.close()
-        checks = header.get("checks")
-        if isinstance(checks, list) and all(isinstance(c, dict) and isinstance(c.get("check"), str) and isinstance(c.get("ok"), bool) for c in checks) \
-                and header.get("ok") in (True, False):
-            return {"ok": header["ok"] and all(c["ok"] for c in checks), "checks": [
-                {"check": c["check"][:60], "ok": c["ok"], "detail": str(c.get("detail", ""))[:300]} for c in checks[:60]]}
+        verdict = validate_verdict(header)
+        if verdict is not None:
+            return verdict
         err = header.get("error")
         return {"ok": False, "error": err if err in CODES else "engine_unavailable", "reason": header.get("reason") if isinstance(header.get("reason"), str) else "internal_error"}
     except Fail as e:
@@ -514,6 +512,18 @@ def validate_once(a):
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def validate_verdict(header):
+    """The service's /validate answer as {"ok", "checks"}, or None when it is not a complete verdict. An empty or partial verdict (`all([])` is True)
+    is never a pass: validate_output always reports the extractor read, or a broken zip."""
+    checks = header.get("checks") if isinstance(header, dict) else None
+    if isinstance(checks, list) and all(isinstance(c, dict) and isinstance(c.get("check"), str) and isinstance(c.get("ok"), bool) for c in checks) \
+            and header.get("ok") in (True, False) \
+            and any(c["check"] == "extractor_reads_it" or (c["check"] == "zip_integrity" and not c["ok"]) for c in checks):
+        return {"ok": header["ok"] and all(c["ok"] for c in checks), "checks": [
+            {"check": c["check"][:60], "ok": c["ok"], "detail": str(c.get("detail", ""))[:300]} for c in checks[:60]]}
+    return None
 
 
 def main(argv):

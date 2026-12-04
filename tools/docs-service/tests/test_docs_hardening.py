@@ -108,6 +108,25 @@ class AuthTests(Base):
         self.assertNotIn(TOKEN, s.logtext())
         self.assertIn("auth_failed", s.logtext())
 
+    def test_one_peer_cannot_hold_every_connection(self):
+        s = self.svc(extractor=self.stub_ok)
+        held = []
+        try:
+            for _ in range(3):
+                c = socket.create_connection(("127.0.0.1", s.port), timeout=10)
+                c.sendall(b"GET /probe HTTP/1.0\r\n")                         # a header that never finishes
+                held.append(c)
+            time.sleep(0.3)
+            c = socket.create_connection(("127.0.0.1", s.port), timeout=10)
+            c.sendall(b"GET /healthz HTTP/1.0\r\n\r\n")
+            self.assertTrue(c.recv(64).startswith(b"HTTP/1.0 503"), "the 4th connection from the same peer is refused at once")
+            c.close()
+        finally:
+            for c in held:
+                c.close()
+        time.sleep(0.5)
+        self.assertEqual(get(s, "/healthz", sign=False)[0], 200, "and the slots come back when the trickling peers leave")
+
     def test_tampering_is_refused(self):
         s = self.svc(extractor=self.stub_ok)
         body = b"hello"
@@ -585,6 +604,86 @@ print(json.dumps({"ok": True, "meta": {"kind": "pdf"}, "derivativePath": good, "
 
 
 # ====================================================================== validate_output.py through the same service
+class FilterTests(unittest.TestCase):
+    """The group seccomp program, evaluated in Python (no process, no privileges): what each syscall/flag gets, on both architectures."""
+
+    @staticmethod
+    def run_bpf(prog, arch, nr, args0=0):
+        import struct
+        ins = [struct.unpack("=HBBI", prog[i:i + 8]) for i in range(0, len(prog), 8)]
+        data = {0: nr, 4: arch, 16: args0 & 0xFFFFFFFF}
+        a, pc = 0, 0
+        while True:
+            code, jt, jf, k = ins[pc]
+            pc += 1
+            if code == 0x20:
+                a = data.get(k, 0)
+            elif code == 0x15:
+                pc += jt if a == k else jf
+            elif code == 0x35:
+                pc += jt if a >= k else jf
+            elif code == 0x45:
+                pc += jt if a & k else jf
+            elif code == 0x06:
+                return k
+            else:
+                raise AssertionError(code)
+
+    def test_decisions(self):
+        import platform
+        sys.path.insert(0, os.path.join(ROOT, "tools", "docs-service"))
+        import executor as E
+        arch = platform.machine()
+        if arch not in E._AUDIT_ARCH:
+            self.skipTest("arch")
+        prog, _n = E.build_filter()
+        au = E._AUDIT_ARCH[arch]
+        deny = E._DENY[arch]
+        for name in ("socket", "connect", "ptrace", "io_uring_setup", "bpf", "shmget", "msgget", "semget", "mq_open", "keyctl", "add_key", "mount", "chroot",
+                     "pivot_root", "open_by_handle_at", "pidfd_getfd", "kcmp", "process_madvise", "fsopen", "move_mount", "unshare", "setns"):
+            self.assertIn(name, deny)
+            self.assertEqual(self.run_bpf(prog, au, deny[name]), E._RET_EPERM, name)
+        self.assertEqual(self.run_bpf(prog, au, E._CLONE3[arch]), E._RET_ENOSYS)                      # glibc then falls back to clone()
+        self.assertEqual(self.run_bpf(prog, au, E._CLONE[arch], 0x00000011), E._RET_ALLOW)             # a plain fork: SIGCHLD
+        self.assertEqual(self.run_bpf(prog, au, E._CLONE[arch], 0x003D0F00), E._RET_ALLOW)             # a thread: VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS...
+        for flag in (0x10000000, 0x40000000, 0x00020000, 0x20000000, 0x08000000, 0x04000000, 0x02000000, 0x80):
+            self.assertEqual(self.run_bpf(prog, au, E._CLONE[arch], flag | 0x11), E._RET_EPERM, hex(flag))
+        for common in (0, 1, 2, 3, 9, 12, 39, 59, 231, 257):                                           # read/write/open/... stay allowed (x86_64 numbers; none denied)
+            if arch == "x86_64":
+                self.assertEqual(self.run_bpf(prog, au, common), E._RET_ALLOW, common)
+        self.assertEqual(self.run_bpf(prog, 0x40000003, 0), E._RET_KILL)                                # another architecture
+        if arch == "x86_64":
+            self.assertEqual(self.run_bpf(prog, au, 0x40000000 | deny["socket"]), E._RET_KILL)         # x32 ABI
+
+    def test_client_never_accepts_an_empty_or_partial_verdict(self):
+        sys.path.insert(0, os.path.dirname(CLIENT))
+        import remote_extract as RX
+        good = {"ok": True, "checks": [{"check": "extractor_reads_it", "ok": True}]}
+        self.assertEqual(RX.validate_verdict(good)["ok"], True)
+        for bad in ({"ok": True, "checks": []}, {"ok": True, "checks": [{"check": "zip_integrity", "ok": True}]}, {"ok": True}, {"ok": True, "checks": "x"},
+                    {"ok": None, "checks": good["checks"]}, {"ok": True, "checks": [{"check": "x", "ok": "yes"}, good["checks"][0]]}, None):
+            self.assertIsNone(RX.validate_verdict(bad), bad)
+        self.assertEqual(RX.validate_verdict({"ok": False, "checks": [{"check": "zip_integrity", "ok": False}]})["ok"], False)
+
+    def test_in_service_flag_is_inert_on_the_engine(self):
+        script = os.path.join(ROOT, "skills", "basht-office-documents", "scripts", "validate_output.py")
+        d = tempfile.mkdtemp(prefix="vo-")
+        f = os.path.join(d, "x.md")
+        open(f, "w").write("# x\n")
+        env = {"PATH": "/usr/bin:/bin", "OPENCLAW_WORKSPACE_DIR": d, "BASHT_OFFICE_EXTRACTOR": os.path.join(d, "no-such-extractor.py")}
+        for extra in ({}, {"BASHT_DOCS_URL": "http://127.0.0.1:9"}):
+            p = subprocess.run([sys.executable, "-I", script, f, "--in-service"], capture_output=True, env={**env, **extra}, timeout=60)
+            r = json.loads(p.stdout)
+            names = [c["check"] for c in r["checks"]]
+            self.assertFalse(r["ok"], r)
+            self.assertIn("in_outbox", names)                                                           # the engine-local checks were NOT skipped
+            if not extra:
+                self.assertIn("no_parser_here", names)                                                  # and nothing parsed the file
+            else:
+                self.assertEqual(names, ["in_outbox", "not_a_symlink"])                                 # (outside the outbox: refused before any call)
+        shutil.rmtree(d, ignore_errors=True)
+
+
 class ValidateTests(Base):
     @classmethod
     def stubs(cls):
@@ -600,7 +699,7 @@ rep = {"argv": [os.path.basename(a[0])] + a[1:2] + [("--spec=" + os.path.basenam
        "spec": spec, "size": os.path.getsize(a[0]), "head": open(a[0], "rb").read(16).decode("latin1"), "env": sorted(os.environ), "cwd_is_req": os.getcwd() == os.environ.get("TMPDIR"),
        "ls": sorted(os.listdir(os.getcwd()))}
 mode = os.environ.get("STUB_MODE", "")
-print(json.dumps({"ok": True, "file": a[0], "checks": [{"check": "stub", "ok": True, "detail": ""}], "_report": rep}))
+print(json.dumps({"ok": True, "file": a[0], "checks": [{"check": "extractor_reads_it", "ok": True, "detail": ""}], "_report": rep}))
 ''')
         cls.stub_extract = write_stub(os.path.join(cls.tmp, "stub_extract.py"), r'''
 a = sys.argv[1:]
@@ -632,7 +731,7 @@ print(json.dumps({"ok": True, "meta": {"kind": "md", "truncated": False, "warnin
         self.assertEqual(r["head"], "PK\x03\x04fake-xlsx-by")
         self.assertEqual(r["uid"], PARSE_UID if SPLIT else os.geteuid())
         self.assertEqual(sorted(r["env"]), sorted(["LANG", "LC_ALL", "PATH", "HOME", "TMPDIR", "OFFICE_REQUIRE_SANDBOX", "OFFICE_PYTHON", "BASHT_OFFICE_EXTRACTOR",
-                                                    "OPENCLAW_WORKSPACE_DIR"]), "no token, no secret, no BASHT_DOCS_URL (the job parses locally, inside the service)")
+                                                    "OPENCLAW_WORKSPACE_DIR", "BASHT_DOCS_IN_SERVICE"]), "no token, no secret, no BASHT_DOCS_URL (the job parses locally, inside the service)")
         self.assertTrue(r["cwd_is_req"])
         self.assertEqual(sorted(r["ls"]), ["input.xlsx", "spec.json"])
         self.assertEqual(s.leftovers(), [])
@@ -692,8 +791,12 @@ print(json.dumps({"ok": True, "meta": {"kind": "md", "truncated": False, "warnin
         spec = os.path.join(self.tmp, "spec.json")
         with open(spec, "w") as fh:
             json.dump({"blocks": [{"heading": "Quarterly Report"}]}, fh)
-        env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "OPENCLAW_WORKSPACE_DIR": ws, "OFFICE_PYTHON": sys.executable, "BASHT_DOCS_URL": s.url, "BASHT_DOCS_TOKEN": TOKEN}
-        script = os.path.join(ROOT, "skills", "basht-office-documents", "scripts", "validate_output.py")
+        env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "OPENCLAW_WORKSPACE_DIR": ws, "OFFICE_PYTHON": sys.executable, "BASHT_DOCS_URL": s.url, "BASHT_DOCS_TOKEN": TOKEN,
+               "BASHT_OFFICE_EXTRACTOR": CLIENT}    # in the image the default is /app/tools/docs-client/remote_extract.py
+        # Codex P1: the skill is synced into /data/workspace/skills/... in production, so run a COPY from a place with no tools/ above it
+        synced = os.path.join(self.tmp, "workspace", "skills", "basht-office-documents")
+        shutil.copytree(os.path.join(ROOT, "skills", "basht-office-documents"), synced, ignore=shutil.ignore_patterns("__pycache__", "tests"))
+        script = os.path.join(synced, "scripts", "validate_output.py")
 
         def run(env, *args):
             p = subprocess.run([sys.executable, "-I", script, deliverable, *args], capture_output=True, env=env, timeout=240)
@@ -733,7 +836,7 @@ print(json.dumps({"ok": True, "meta": {"kind": "md", "truncated": False, "warnin
         e = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "BASHT_DOCS_URL": s.url, "BASHT_DOCS_TOKEN": TOKEN}
         p = subprocess.run([sys.executable, "-I", CLIENT, f, "--kind", "md", "--validate"], capture_output=True, env=e, timeout=60)
         r = json.loads(p.stdout)
-        self.assertEqual((p.returncode, r["ok"], r["checks"]), (0, True, [{"check": "stub", "ok": True, "detail": ""}]))
+        self.assertEqual((p.returncode, r["ok"], r["checks"]), (0, True, [{"check": "extractor_reads_it", "ok": True, "detail": ""}]))
         self.assertNotIn("_report", r, "only the checks cross back to the engine")
         p = subprocess.run([sys.executable, "-I", CLIENT, f, "--kind", "exe", "--validate"], capture_output=True, env=e, timeout=60)
         self.assertEqual((p.returncode, json.loads(p.stdout)["error"]), (1, "unsupported_type"))

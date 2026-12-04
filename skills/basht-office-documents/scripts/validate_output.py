@@ -26,7 +26,9 @@ from decimal import ROUND_HALF_UP, Decimal
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from office_common import DOCS_URL, EXTRACTOR, EXTS, OFFICE_PYTHON, extractor_env, has_arabic, is_outbox_path  # noqa: E402
 
-DOCS_CLIENT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "tools", "docs-client", "remote_extract.py")
+# The signed client is the SAME one the reader uses: with BASHT_DOCS_URL, office_common.EXTRACTOR is BASHT_OFFICE_EXTRACTOR or the installed
+# /app/tools/docs-client/remote_extract.py. Never derived from this file's location: the skill is synced into the workspace (/data/workspace/skills/...).
+DOCS_CLIENT = EXTRACTOR
 
 CHECKS = []
 
@@ -210,7 +212,9 @@ def main(argv):
     if not argv or argv[0].startswith("-"):
         print(__doc__)
         return 2
-    in_service = "--in-service" in argv
+    # --in-service is honoured ONLY inside the basht-docs job (the service sets BASHT_DOCS_IN_SERVICE=1 for validate jobs and nowhere else), so an
+    # agent on the engine cannot add the flag to make this machine parse the file itself.
+    in_service = "--in-service" in argv and os.environ.get("BASHT_DOCS_IN_SERVICE") == "1"
     path = os.path.abspath(argv[0])
     spec_path = option(argv, "--spec")
     spec = None
@@ -226,8 +230,10 @@ def main(argv):
     if DOCS_URL and not in_service:
         if ext in EXTS and all(c["ok"] for c in CHECKS):
             remote_checks(path, ext, spec_path)
-    else:
+    elif in_service or os.path.isfile(EXTRACTOR):
         content_checks(path, ext, spec)
+    else:                                   # an engine without the service and without a local parser: nothing may parse the file here
+        check("no_parser_here", False, "set BASHT_DOCS_URL (validation runs in the isolated service); this machine has no parser")
     ok = all(c["ok"] for c in CHECKS)
     print(json.dumps({"ok": ok, "file": path, "checks": CHECKS}, ensure_ascii=False))
     return 0 if ok else 1

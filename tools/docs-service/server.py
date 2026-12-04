@@ -58,7 +58,7 @@ MAX_SPEC = 256 * 1024
 MAX_RESPONSE = 96 * 1024 * 1024
 MAX_FILES = 400
 RECEIVE_DEADLINE_S = 60.0
-HEADER_DEADLINE_S = 20.0                 # request line + headers, in TOTAL (a slow-header trickle cannot hold a connection)
+HEADER_DEADLINE_S = 8.0                  # request line + headers, in TOTAL (a slow-header trickle cannot hold a connection)
 RESPONSE_DEADLINE_S = 120.0              # sending the answer, in TOTAL
 SOCKET_IDLE_S = 15.0
 DRAIN_MAX_S = 5.0                        # a refused (busy) upload is read for at most this long so the 503 reaches the caller
@@ -79,6 +79,7 @@ STALE_AFTER_S = 600
 SWEEP_EVERY_S = 60
 PROBE_TTL_S = 60.0
 MAX_CONNECTIONS = 8
+MAX_CONNECTIONS_PER_PEER = 3             # one peer (a compromised sibling) cannot hold every connection while it trickles bytes
 BUSY_GRACE_S = 1.0
 CHUNK = 64 * 1024
 AUTH_SKEW_S = 120
@@ -281,6 +282,8 @@ def regular_size(path):
 def collect(result, out):
     """The files the result names, as [(relative name, absolute path, size)], all strictly inside `out`; None when anything is off."""
     root = os.path.realpath(out)
+    if os.path.islink(out) or root != os.path.join(os.path.realpath(os.path.dirname(out)), os.path.basename(out)):
+        return None                                    # the job controls `out`: a link there would point this process at files it can read
     names = []
     for key in ("derivativePath", "profilePath"):
         if result.get(key):
@@ -662,8 +665,31 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 16
     allow_reuse_address = True
 
+    _peers = {}
+    _peers_lock = threading.Lock()
+
+    def _peer_take(self, peer):
+        with self._peers_lock:
+            if self._peers.get(peer, 0) >= MAX_CONNECTIONS_PER_PEER:
+                return False
+            self._peers[peer] = self._peers.get(peer, 0) + 1
+            return True
+
+    def _peer_drop(self, peer):
+        with self._peers_lock:
+            n = self._peers.get(peer, 0) - 1
+            if n > 0:
+                self._peers[peer] = n
+            else:
+                self._peers.pop(peer, None)
+
     def process_request(self, request, client_address):
-        if not _conns.acquire(blocking=False):      # too many open connections: refuse before reading anything
+        peer = client_address[0]
+        ok = self._peer_take(peer)
+        if ok and not _conns.acquire(blocking=False):
+            self._peer_drop(peer)
+            ok = False
+        if not ok:                                  # too many open connections (in total or from this peer): refuse before reading anything
             try:
                 request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             except OSError:
@@ -676,6 +702,7 @@ class Server(ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
+            self._peer_drop(client_address[0])
             _conns.release()
 
 
@@ -725,7 +752,9 @@ def front_main(fd):
     except (OSError, ValueError):
         return 2
     token = hello.get("token") or ""
-    return serve(Auth(token or None), rx, hello.get("extractor", ""), hello.get("python", ""), hello.get("separation"))
+    if not token:                                     # split mode never runs without authentication (the lab switch is the single-process mode)
+        return 2
+    return serve(Auth(token), rx, hello.get("extractor", ""), hello.get("python", ""), hello.get("separation"))
 
 
 def main(argv):

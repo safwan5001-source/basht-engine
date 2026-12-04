@@ -169,7 +169,8 @@ def verify_isolation(cfg, srv_pids):
         if cfg.parse_uid is not None and (r.get("uid") != cfg.parse_uid or r.get("gid") != cfg.parse_uid or r.get("groups") != []):
             problems.append("job identity is not the parse uid without groups")
         for k, what in (("inet", "inet sockets"), ("inet6", "inet6 sockets"), ("unix", "unix sockets"), ("socketpair", "socketpair"),
-                        ("ptrace", "ptrace"), ("nnp", "no_new_privs")):
+                        ("ptrace", "ptrace"), ("nnp", "no_new_privs"), ("shm", "SysV IPC"), ("clone3", "clone3"),
+                        ("clone_ns", "clone with new namespaces")):
             if r.get(k) is not True:
                 problems.append("%s not blocked/enforced for a job" % what)
         extra = set(r.get("env") or []) - PEER_OK_ENV - set(getattr(cfg, "test_env", None) or {})    # test-only names exist only with DOCS_ALLOW_TEST_ENV=1
