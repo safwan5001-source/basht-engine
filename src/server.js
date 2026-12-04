@@ -24,6 +24,7 @@ import {
 import { applyAgentDefaults, seedPersonaFiles } from "./agent-persona.js";
 import { MIN_TOKEN_LENGTH as APP_MIN_TOKEN_LENGTH, createAppBridge, parseTranscribeOutput } from "./app-bridge.js";
 import { CONTROL_READ_RPC, CONTROL_WRITE_RPC, validateControlRpc } from "./app-control.js";
+import { createFilesDeps, startFilesSweepers } from "./files-wiring.js";
 import { createGatewayLink } from "./gateway-link.js";
 import { auditLedgerConfigFromEnv, createAuditLedgerEndpoint, startAuditLedgerServer } from "./audit-ledger-endpoint.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
@@ -831,7 +832,13 @@ const appBridge = createAppBridge({
   transcribe: appBridgeTranscribe,
   // Optional request signing ("basht-bridge-v1"): unset mode = `optional` (a signed request is verified, an unsigned one still passes; no secret = nothing to verify). See docs/BASHT_APP_BRIDGE.md ("Signing").
   signing: signingConfigFromEnv(process.env, (msg) => log.warn("app-bridge", msg)),
+  // B7 documents (src/files-wiring.js): {} unless BASHT_FILES=on; then the safe extractor, the guard's taint mark and the outbox.
+  // The files routes and files.v1 open only while the threads readiness gate is open (fail closed).
+  filesDeps: createFilesDeps({ env: process.env, stateDir: STATE_DIR, workspaceDir: WORKSPACE_DIR, log: { info: (t, m) => console.log(`[${t}] ${m}`) } }),
 });
+// B7 (BASHT_FILES=on and the bridge on only): the sweeper of the engine's openclaw-staged-* copies, per BASHT_STAGED_SWEEP (default
+// dry-run: counts only). The bridge's own app-staging sweeper starts with its files store. Flag off: nothing starts.
+if (appBridge) startFilesSweepers({ env: process.env, workspaceDir: WORKSPACE_DIR, log });
 const threadsGate = appBridge ? threadsGateCandidate : null; // review I4: no bridge, no gate (nothing verifies, nothing is spawned)
 // review I3: an in-process gateway restart or plugin reload is not a process exit: a link that drops closes the gate at once, a link
 // that (re)connects and the gateway's config.changed / plugins.changed events re-verify soon (coalesced: one pass for a burst)

@@ -20,6 +20,7 @@
 // (src/thread-keys.js) and never forwards one it was given. Nothing here is retried, and nothing is ever re-sent on its own.
 import crypto from "node:crypto";
 import { mediaHandler, parseImages } from "./app-bridge-media.js";
+import { FILE_SEND_REASON, parseFileIds } from "./app-bridge-files.js";
 import { isResetRow, stepsFrom } from "./app-bridge-convo.js";
 import { safeSearchSnippet } from "./snippet-redact.js";
 import { CHAT_HISTORY_MAX, SESSIONS_CAP_PARAMS } from "./gateway-link.js";
@@ -44,6 +45,9 @@ const READ_TIMEOUT_MS = 15_000;
 const MAX_LIVE_RUNS = 50;
 const MAX_SEND_RECORDS = 500;
 const MAX_MESSAGE_CHARS = 8000;
+export const TAINT_INITIAL_MS = 2 * 60 * 60_000; // the mark written before a file turn: covers the run (approvals wait up to 30 min)
+export const TAINT_AFTER_MS = 15 * 60_000; // CONTRACT §7: the window after the run's end
+const MAX_TURN_ATTACHMENTS = 8; // = the write link's MAX_ATTACHMENTS (images + files of one turn)
 const MAX_SEARCH_TIDS = 500;
 const SEARCH_BATCH = 100;
 const SEARCH_LIMIT = 20;
@@ -215,9 +219,17 @@ export function isEngineStarting(err) {
   return err.reason === "startup-sidecars" || /\bunavailable during gateway startup\b|has not completed startup/i.test(String(err.message ?? ""));
 }
 
-export function classifySendError(err) {
+export function classifySendError(err, { files = false } = {}) {
   const c = err?.code;
   if (c === "bad_params") return { status: 400, error: "bad_request" };
+  // B7 (BASHT_FILES=on only; lab L2): refusals the engine gives an attachment before admitting anything. Definite, in codes the API's
+  // final closed list already counts as definite (B7 integration): 400 bad_request (reason bad_request, filesReason engine_attachment)
+  // and 503 not_written (reason engine_storage).
+  if (files && err?.refused) {
+    const msg = String(err.message ?? "");
+    if (c === "INVALID_REQUEST" && /\bempty payload\b|\binvalid base64 content\b/i.test(msg)) return { status: 400, error: "bad_request", reason: FILE_SEND_REASON, filesReason: "engine_attachment" };
+    if (c === "UNAVAILABLE" && /Failed to (?:save intercepted media|prepare attachments)/i.test(msg)) return { status: 503, error: "not_written", reason: "engine_storage" };
+  }
   if (c === "too_large") return { status: 413, error: "too_large", reason: str(err.reason, 40) };
   if (c === "not_written") return { status: 503, error: "not_written" };
   if (c === "ack_lost" || c === "ack_timeout") return { status: 502, error: "outcome_unknown", reason: c };
@@ -404,6 +416,17 @@ export async function findTurn(link, qualified, K) {
 export function registerThreadRoutes(router, ctx) {
   const { link, writeLink, gatewayCall, now = Date.now, log, gate } = ctx;
   const runs = createThreadRuns({ writeLink, now, messageText: ctx.messageText });
+  // B7: runs that carried files -> their qualified key: the taint window is refreshed (+TAINT_AFTER_MS) once the run ends
+  const taintRuns = new Map();
+  const refreshTaint = (K) => {
+    const q = taintRuns.get(K); if (!q) return;
+    taintRuns.delete(K);
+    Promise.resolve().then(() => ctx.files.markTainted(q, { reason: "files", untilMs: now() + TAINT_AFTER_MS }))
+      .catch(() => log?.warn?.("app-bridge", "taint refresh failed"));
+  };
+  writeLink?.onEvent?.((name, p) => {
+    if (name === "chat" && p && taintRuns.has(p.runId) && ["final", "aborted", "error"].includes(p.state)) refreshTaint(p.runId);
+  });
   const sends = new Map(); // clientMsgId -> { tid, at, sessionSha256, bodySha256 }: this process only (the API holds the durable record)
   const viewSha = new Map(); // runId -> sessionSha256 PROVEN by the run view (bounded)
   const viewShaMiss = new Map(); // runId -> when the last proof attempt failed (bounded): at most one attempt per TURN_CACHE_MS
@@ -453,11 +476,57 @@ export function registerThreadRoutes(router, ctx) {
       if (pics.error === "image_too_large" || pics.error === "images_too_large") { reply(res, 413, "too_large", { reason: pics.error }); return null; }
       bad(res, pics.error); return null;
     }
-    if ((!message.trim() && !pics.images.length) || message.length > MAX_MESSAGE_CHARS) { bad(res, "bad_message"); return null; }
+    // B7 (BASHT_FILES=on and the files routes open): `files` = up to 3 staged file ids. With files closed the field is not read
+    // (exactly as before batch 7).
+    const filesOn = ctx.files?.isOpen?.() === true;
+    // Review fix 4: files asked for while they are closed (flag off, store or taint unavailable, gate closed) are REFUSED, never dropped
+    // for a text-only turn. A body without `files` (or with an empty one) is handled exactly as before.
+    if (!filesOn && Array.isArray(req.body?.files) && req.body.files.length > 0) { reply(res, 400, "bad_request", { reason: FILE_SEND_REASON, filesReason: "files_unavailable" }); return null; }
+    const fl = filesOn ? parseFileIds(req.body?.files) : { ids: [] };
+    // B7 integration: a file problem is `reason: "bad_request"` (definite for the API, whose closed list is final) + the precise code
+    const badFiles = (code) => reply(res, 400, "bad_request", { reason: FILE_SEND_REASON, filesReason: code });
+    if (fl.error) { badFiles(fl.error); return null; }
+    if ((!message.trim() && !pics.images.length && !fl.ids.length) || message.length > MAX_MESSAGE_CHARS) { bad(res, "bad_message"); return null; }
     if (commandRefusal(message)) { reply(res, 400, "command_not_allowed"); return null; }
+    if (pics.images.length + fl.ids.length > MAX_TURN_ATTACHMENTS) { badFiles("too_many_attachments"); return null; }
     const attachments = pics.images.map((im, i) => ({ type: "image", mimeType: im.mime, fileName: `image-${i + 1}.${MIME_EXT[im.mime]}`, content: im.data }));
-    const bodySha256 = sha256(JSON.stringify([k.tid, message, pics.images.map((im) => sha256(im.data))]));
-    return { message, attachments, bodySha256 };
+    const bodySha256 = sha256(JSON.stringify([k.tid, message, pics.images.map((im) => sha256(im.data)), ...(fl.ids.length ? [fl.ids] : [])]));
+    const imageBytes = pics.images.reduce((n, im) => n + im.bytes, 0);
+    return { message, attachments, bodySha256, fileIds: fl.ids, imageBytes };
+  }
+
+  /**
+   * B7: the staged files of a send, read and checked INSIDE the send mutex (state, owner, expiry, sizes), then the final turn:
+   * images first (unchanged), then the files as doc-<n>.<ext>; the footer lines go after the owner's words. Answers 400/413 itself.
+   * Returns the body to dispatch (with `files` for the 202 and a `settle` that flips the ids to sent) or null.
+   */
+  function withFiles(res, body, K) {
+    if (!body.fileIds?.length) return body;
+    const p = ctx.files.prepare(body.fileIds, K);
+    if (p.error) { reply(res, p.status, p.error, { ...(p.reason ? { reason: p.reason } : {}), ...(p.filesReason ? { filesReason: p.filesReason } : {}) }); return null; }
+    const refuse = (fn) => { p.release?.(); fn(); return null; };
+    // the message total: images + files by the rule of prepare (docs/BASHT_FILES.md "Message total")
+    if (body.imageBytes + p.bytes > ctx.files.limits.maxTotalBytes) return refuse(() => reply(res, 413, "too_large", { reason: "files_too_large" }));
+    const message = p.footer ? (body.message.trim() ? `${body.message}\n\n${p.footer}` : p.footer) : body.message;
+    if (message.length > MAX_MESSAGE_CHARS) return refuse(() => bad(res, "bad_message"));
+    return { ...body, message, attachments: [...body.attachments, ...p.attachments], files: p.files,
+      settle: () => ctx.files.markSent(p.records, K), release: p.release };
+  }
+
+  /**
+   * B7 (CONTRACT §7, lab L9): a turn that carries files is untrusted. BEFORE its chat.send the guard's taint mark is written through
+   * the injected `markTainted(qualifiedKey, {reason, untilMs})` (no dependency = no-op); refreshed to end + TAINT_AFTER_MS when the run
+   * ends. A mark that cannot be written refuses the send (definite: nothing was written). Returns true to go on.
+   */
+  async function taintBefore(res, k, K, full) {
+    if (!full.files?.length || typeof ctx.files?.markTainted !== "function") return true;
+    try { await ctx.files.markTainted(k.qualified, { reason: "files", untilMs: now() + TAINT_INITIAL_MS }); } catch {
+      log?.warn?.("app-bridge", "thread send: taint mark failed, files not sent");
+      reply(res, 503, "not_written", { reason: "taint_failed" }); return false;
+    }
+    taintRuns.set(K, k.qualified);
+    while (taintRuns.size > MAX_SEND_RECORDS) taintRuns.delete(taintRuns.keys().next().value);
+    return true;
   }
 
   /** chat.send once over the write link and answer with the closed contract. Must run inside gate.exclusive. */
@@ -470,12 +539,14 @@ export function registerThreadRoutes(router, ctx) {
     try {
       ack = await writeLink.chatSend({ sessionKey: k.unqualified, message: body.message, idempotencyKey: K, attachments: body.attachments });
     } catch (err) {
-      const c = classifySendError(err);
-      if (c.error === "outcome_unknown") gate.noteAccepted(k.tid); // it may be running: it counts for the one-run cap
+      const c = classifySendError(err, { files: ctx.files?.isOpen?.() === true });
+      if (c.error === "outcome_unknown") { gate.noteAccepted(k.tid); body.settle?.(); } // it may be running: it counts for the one-run cap (and its files are spent)
       else if (!existed) runs.drop(K);
       log?.warn?.("app-bridge", `thread send: ${c.error}${c.reason ? ` (${c.reason})` : ""}`);
-      return reply(res, c.status, c.error, { ...(c.reason ? { reason: c.reason } : {}), ...(c.retryAfterMs ? { retryAfterMs: c.retryAfterMs } : {}) });
+      return reply(res, c.status, c.error, { ...(c.reason ? { reason: c.reason } : {}), ...(c.filesReason ? { filesReason: c.filesReason } : {}),
+        ...(c.retryAfterMs ? { retryAfterMs: c.retryAfterMs } : {}) });
     }
+    body.settle?.(); // B7: acknowledged: its files are sent (never offered for another turn)
     try {
       const status = ["started", "in_flight", "ok"].includes(ack?.status) ? ack.status : null;
       // BUG-1: "ok" = this id already ran to completion earlier (a repeat after a restart): nothing runs now, no final will come
@@ -489,7 +560,7 @@ export function registerThreadRoutes(router, ctx) {
       remember(K, { tid: k.tid, at: sends.get(K)?.at ?? now(), sessionSha256: sha, bodySha256: body.bodySha256 });
       gate.noteAccepted(k.tid); // the accept window starts at the answer (after any session read), never earlier
       if (!status) return reply(res, 502, "outcome_unknown", { reason: "unexpected_ack" });
-      return res.status(202).json({ ok: true, runId: K, thread: k.tid, ack: status, boot: ctx.boot(), sessionSha256: sha, ...extra });
+      return res.status(202).json({ ok: true, runId: K, thread: k.tid, ack: status, boot: ctx.boot(), sessionSha256: sha, ...(body.files ? { files: body.files } : {}), ...extra });
     } catch {
       return reply(res, 502, "outcome_unknown", { reason: "exception" }); // written and acknowledged, but the answer could not be built
     }
@@ -637,14 +708,16 @@ export function registerThreadRoutes(router, ctx) {
     return { ok: true, thread: k.tid, messages: ctx.mapRows(k.qualified, rows), earlier, later, found: true };
   }
 
-  const media = mediaHandler({ ...ctx.media, readable: () => true,
-    findMessage: async (key, messageId) => {
-      const r = await link.request("chat.history", { sessionKey: key, messageId, limit: 1 }, { timeoutMs: READ_TIMEOUT_MS });
-      return (Array.isArray(r?.messages) ? r.messages : []).find((m) => m?.__openclaw?.id === messageId) ?? null;
-    } }, (req) => threadKeys(req.params.tid)?.qualified);
-  router.get("/threads/:tid/media", (req, res) => {
+  const findMessage = async (key, messageId) => {
+    const r = await link.request("chat.history", { sessionKey: key, messageId, limit: 1 }, { timeoutMs: READ_TIMEOUT_MS });
+    return (Array.isArray(r?.messages) ? r.messages : []).find((m) => m?.__openclaw?.id === messageId) ?? null;
+  };
+  const media = mediaHandler({ ...ctx.media, readable: () => true, findMessage }, (req) => threadKeys(req.params.tid)?.qualified);
+  router.get("/threads/:tid/media", async (req, res) => {
     const k = keysOf(req, res); if (!k) return undefined;
     if (!link?.isUp?.()) return linkDown(res);
+    // B7 (files open, an outbox dependency injected): an outgoing file named by a marker of that message is served from the outbox
+    if (ctx.outboxMedia && (await ctx.outboxMedia(req, res, k.qualified, findMessage))) return undefined;
     return media(req, res);
   });
 
@@ -677,8 +750,12 @@ export function registerThreadRoutes(router, ctx) {
       try { s = await describe(k.qualified); } catch { return reply(res, 503, "not_written", { reason: "precheck_failed" }); }
       if (s?.archived === true) return reply(res, 409, "archived");
       const sessionSha256 = s?.sessionId ? sha256(s.sessionId) : null;
-      remember(K, { tid: k.tid, at: now(), sessionSha256, bodySha256: body.bodySha256 });
-      return dispatch(res, k, K, body, sessionSha256);
+      const full = withFiles(res, body, K); if (!full) return undefined;
+      try {
+        if (!(await taintBefore(res, k, K, full))) return undefined;
+        remember(K, { tid: k.tid, at: now(), sessionSha256, bodySha256: body.bodySha256 });
+        return await dispatch(res, k, K, full, sessionSha256);
+      } finally { full.release?.(); }
     });
   });
 
@@ -729,7 +806,11 @@ export function registerThreadRoutes(router, ctx) {
       if (!r.complete) return notAllowed("reconcile_incomplete");
       if (r.found || r.wait === "ok" || r.wait === "error") return notAllowed("already_received");
       if (createdSince) return notAllowed("session_changed");
-      return dispatch(res, k, K, body, current, { resent: true });
+      const full = withFiles(res, body, K); if (!full) return undefined;
+      try {
+        if (!(await taintBefore(res, k, K, full))) return undefined;
+        return await dispatch(res, k, K, full, current, { resent: true });
+      } finally { full.release?.(); }
     });
   });
 
@@ -784,6 +865,7 @@ export function registerThreadRoutes(router, ctx) {
       }
       o = runOutcome({ live: liveView, wait, seg, K, messageText: ctx.messageText, now: now() });
     }
+    if (TERMINAL.has(o.status) && taintRuns.has(K)) refreshTaint(K); // B7: the run ended (seen by a read, not an event)
     if (o.notFound) return reply(res, 404, "not_found"); // m2: an uncached run is reported only when K's user row is in THIS conversation
     if (live) {
       live.lastOutcome = o;

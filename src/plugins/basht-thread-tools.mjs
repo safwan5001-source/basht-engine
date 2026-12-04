@@ -117,8 +117,37 @@ export function pathCandidates(raw, cwd, home) {
   }
   return [...out];
 }
+// B7 (ENG-1 footer): the ORIGINALS of the owner's documents live in <stateDir>/app-files/ (<id>.<ext>, <id>.meta.json, <id>.derived.md).
+// READ-class tools (APP_FILES_READ_TOOLS) may reach exactly that subtree; nothing else under the state dir (app-taint, app-staging,
+// app-quarantine, credentials, openclaw.json, transcripts stay blocked), and no tool that writes. A path counts as inside only when
+// BOTH its lexical form and its real form (symlinks resolved) are below the real <stateDir>/app-files, and that directory is a real
+// directory (not a symlink) directly in the real state dir: a symlink in or to app-files, "..", another letter case or a look-alike
+// character all land outside and stay blocked. Path forms OpenClaw resolves ("@", "file://", "~") are judged as for every other path.
+export const APP_FILES_DIR_NAME = "app-files";
+export const APP_FILES_READ_TOOLS = Object.freeze(new Set(["read", "ls", "grep", "glob"]));
+/** The real path of <stateDir>/app-files for each configured state dir, when it is a real directory (not a symlink); checked per call. */
+function appFilesRoots() {
+  const out = [];
+  for (const d of STATE_DIRS) {
+    try {
+      const dir = `${d}/${APP_FILES_DIR_NAME}`;
+      // ONE check (review F9): the real path of app-files must be exactly <real state dir>/app-files and a directory. A symlinked
+      // app-files (to the state dir, to anything) resolves elsewhere and gives no carve-out.
+      const realState = fs.realpathSync(d), realDir = fs.realpathSync(dir);
+      if (realDir !== `${realState}/${APP_FILES_DIR_NAME}` || !fs.statSync(realDir).isDirectory()) continue;
+      out.push([path.posix.normalize(dir), realDir]);
+    } catch { /* absent or unreadable: no carve-out */ }
+  }
+  return out;
+}
+const under = (p, root) => p === root || p.startsWith(`${root}/`);
+/** Is the absolute candidate (lexical) and its real path inside <stateDir>/app-files (see above)? */
+function inAppFiles(c, roots) {
+  const r = realish(c);
+  return roots.some(([lex, real]) => (under(c, lex) || under(c, real)) && under(r, real));
+}
 /** A path argument: every form OpenClaw may resolve it to (and its real path), judged; outside the workspace the raw string too. */
-function pathTouchesEngineState(v, cwds = []) {
+function pathTouchesEngineState(v, cwds = [], { appFiles = null } = {}) {
   if (typeof v !== "string") return false;
   const t = v.replace(/\\/g, "/");
   if (t.includes("\0")) return touchesEngineState(t); // OpenClaw refuses such a path; judged lexically
@@ -128,6 +157,7 @@ function pathTouchesEngineState(v, cwds = []) {
   const bases = [base, ...cwds.filter((c) => typeof c === "string" && c && !c.includes("\0")).flatMap((c) => pathCandidates(c.replace(/\\/g, "/"), base, home))];
   for (const b of new Set(bases)) {
     for (const c0 of pathCandidates(t, b, home)) {
+      if (appFiles && appFiles.length && inAppFiles(c0, appFiles)) continue; // B7: a read of the documents' originals only
       for (const c of new Set([c0, realish(c0)])) {
         if (CONFIG_FILES.includes(c)) return true;
         const rel = belowWorkspace(c);
@@ -209,7 +239,7 @@ export const PATH_KEYS = Object.freeze(["path", "paths", "file", "file_path", "f
   "outputPath", "output_path", "inputPath", "input_path", "notebook_path", "notebookPath"]);
 const CWD_KEYS = ["cwd", "workdir"];
 /** The file-tool decision for engine state: null (fine) or a reason. Unreadable path keys and unparseable patches: refused. */
-function fileToolEngineState(n, p, { bodies = true } = {}) {
+function fileToolEngineState(n, p, { bodies = true, appFiles = null } = {}) {
   const cwds = CWD_KEYS.map((k) => own(p, k));
   if (cwds.some((c) => c !== undefined && c !== null && typeof c !== "string")) return "unreadable";
   const paths = [];
@@ -221,7 +251,7 @@ function fileToolEngineState(n, p, { bodies = true } = {}) {
     else return "unreadable";
   }
   const strs = cwds.filter((c) => typeof c === "string");
-  if (paths.some((v) => pathTouchesEngineState(v, strs)) || strs.some((c) => pathTouchesEngineState(c))) return "state";
+  if (paths.some((v) => pathTouchesEngineState(v, strs, { appFiles })) || strs.some((c) => pathTouchesEngineState(c, [], { appFiles }))) return "state";
   // Codex (D-B4-13): a native codex apply_patch reaches before_tool_call as {command: <patch text>}
   for (const k of bodies ? ["patch", "input", ...(n === "apply_patch" ? ["command"] : [])] : []) {
     const body = own(p, k);
@@ -308,7 +338,7 @@ export function decide(policy, toolName, params, ctx) {
     return corpus === undefined || (typeof corpus === "string" && MEMORY_LOCAL_CORPORA.has(corpus)) ? null : read("searching session transcripts");
   }
   if (FILE_TOOLS.has(n)) {
-    const r = fileToolEngineState(n, p);
+    const r = fileToolEngineState(n, p, { appFiles: APP_FILES_READ_TOOLS.has(n) ? appFilesRoots() : null });
     if (r === "unreadable") return { d: "deny", why: "a file tool call this policy cannot read (path or patch)" };
     return r ? read("engine state files (other conversations' transcripts)") : null;
   }

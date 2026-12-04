@@ -692,6 +692,24 @@ is in the gateway config with its entry enabled and conversation access granted;
 "configured" is not "loaded": `openclaw plugins list` stays the gate check).
 An app that sees none of these must treat threads as unsupported (the routes are 404).
 
+## B7: documents and the file library (`/app/v1/files*`, `files` on a thread send): `src/app-bridge-files.js`
+
+OFF unless `BASHT_FILES=on` (then also only while the independent conversations are open). Off = the bridge behaves exactly as before B7:
+no route (404 `not_found`), no capability id, no `/status` field, `files` in a send body not read. On:
+
+- `POST /files` (raw body, `Content-Length` ≤ 15,000,000, `?idem=`, `?ext=` (API hint, text kinds only) or `?kind=`) streams into `<stateDir>/app-staging`, validates by bytes,
+  pre-checks PDF/text (or runs the injected Office extractor) and answers `201 {file, extract}` or a closed error code;
+  `GET /files/:id[/meta]`, `DELETE /files/:id`. Not parsed by the JSON body parser; the signature body hash is checked while streaming.
+- `POST /threads/:tid/send {files:[id ≤ 3]}` sends the staged files as `type:"file"` attachments `doc-<n>.<ext>` (Office: its text as
+  `doc-<n>.md` plus a footer line), answers `files:[{id, n, name}]`, and marks them sent. Legacy `/send` refuses `files`.
+- The write link accepts `type:"file"` with the closed MIME list and `doc-[1-3].<ext>` names; size limits are per attachment
+  (`image_too_large` / `file_too_large`), the frame check stays the last gate.
+- `/status` (flag on): `files.v1` / `files.office.v1` / `files.ocr.v1`, `attachments.files`, `files.usage`.
+- History (files open): engine `attachment` blocks are listed (artifact download, base64 only for now), `attachment_error` blocks are
+  listed unavailable, the owner's documents are named `doc-<n>.<ext>`, the bridge's footer lines are not shown.
+
+Full contract, limits, error table, injected dependencies and rollback: `docs/BASHT_FILES.md`.
+
 ## App control (B5–B7): `src/app-control.js`
 
 Mounted by the bridge after its token check (same gate, same JSON 404 for unknown paths). Every gateway call goes through the

@@ -148,7 +148,8 @@ test("sizes are checked against hello-ok limits BEFORE writing: too_large is def
   const L = { maxPayload: 26214400, maxBytes: 19464192, maxImageBytes: 6291456 };
   assert.equal(attachmentsTooLarge([img(6291456)], L), null);
   assert.equal(attachmentsTooLarge([img(6291457)], L), "image_too_large");
-  assert.equal(attachmentsTooLarge([img(5_000_000), img(5_000_000), img(5_000_000), img(5_000_000)], L), "images_too_large");
+  // B7: per attachment, as the engine applies them (lab L2); the message total is the frame check's (the last gate), not a sum here
+  assert.equal(attachmentsTooLarge([img(5_000_000), img(5_000_000), img(5_000_000), img(5_000_000)], L), null);
   const { gw, link } = await up({ hello: { policy: { tickIntervalMs: 15000, maxPayload: 300_000, attachments: { maxBytes: 1_000_000, maxImageBytes: 150_000 } } } });
   const before = gw.last().sent.length;
   await assert.rejects(link.chatSend({ sessionKey: KEY, message: "x", idempotencyKey: K, attachments: [img(160_000)] }), { code: "too_large", reason: "image_too_large" });

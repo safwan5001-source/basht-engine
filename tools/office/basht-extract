@@ -1,0 +1,3 @@
+#!/bin/sh
+# basht-extract <id> [--cursor C] [--sheet NAME] [--pages A-B]: re-read a stored original by id (docs/BASHT_OFFICE.md).
+exec /opt/basht-office/bin/python -I -S /app/tools/office/basht_extract.py "$@"

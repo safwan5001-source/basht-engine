@@ -258,3 +258,39 @@ test('Claude CLI is pinned and uses private persistent configuration without cha
   assert.ok(entry.indexOf('export CLAUDE_CONFIG_DIR') < entry.indexOf('exec gosu openclaw'));
   assert.ok(!/claude auth login|--set-default/.test(code('entrypoint.sh')));
 });
+
+test('office layer: OCR + a hash-locked venv, nothing resolved at runtime, no LibreOffice, extractor self-test at build', () => {
+  const t = dockerfileLines('Dockerfile').join('\n');
+  for (const pkg of ['python3-venv', 'tesseract-ocr', 'tesseract-ocr-ara', 'tesseract-ocr-eng']) assert.match(t, new RegExp(`\\b${pkg}\\b`));
+  assert.ok(!/libreoffice|soffice|unoconv/i.test(t), 'no LibreOffice (docs/BASHT_OFFICE.md, O-D2)');
+  assert.match(t, /^COPY tools\/office\/requirements\.txt /m);
+  assert.match(t, /python3 -m venv \/opt\/basht-office/);
+  const pip = t.match(/\/opt\/basht-office\/bin\/pip install ([^&]+)/);
+  assert.ok(pip, 'the venv is installed with pip from the lock file');
+  for (const flag of ['--require-hashes', '--no-deps', '--only-binary=:all:', '--no-cache-dir']) assert.ok(pip[1].includes(flag), 'pip install lacks ' + flag);
+  assert.equal((t.match(/pip install/g) ?? []).length, 1, 'exactly one pip install in the image');
+  assert.match(t, /pip uninstall -y -q pip setuptools/, 'the venv cannot install anything later');
+  assert.match(t, /import openpyxl, docx, pptx, xlsxwriter, pypdf, pypdfium2, defusedxml, xlrd, lxml, PIL/, 'build-time import check');
+  assert.match(t, /^COPY tools\/office \.\/tools\/office$/m);
+  assert.match(t, /^COPY --chmod=755 tools\/office\/basht-extract \/usr\/local\/bin\/basht-extract$/m, 'basht-extract on PATH');
+  assert.match(read('tools/office/basht-extract'), /^exec \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/basht_extract\.py "\$@"$/m);
+  assert.match(t, /USER openclaw\n(?:RUN .*\n)*RUN \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/safe_extract\.py --selftest/, 'self-test runs as the runtime user');
+  const ig = read('.dockerignore').split('\n').map((l) => l.trim());
+  assert.ok(ig.includes('tools/office/tests'), 'extractor tests never ship');
+  // every requirement line is pinned with at least one sha256
+  const req = read('tools/office/requirements.txt').replace(/\\\n\s*/g, ' ').split('\n').filter((l) => l && !l.startsWith('#'));
+  assert.ok(req.length >= 8);
+  for (const l of req) assert.match(l.trim(), /^[a-z0-9-]+==[0-9][^ ]*( +--hash=sha256:[0-9a-f]{64})+$/, 'unpinned or unhashed: ' + l);
+});
+
+test('office documents skill v3: synced fail-soft and only while BASHT_FILES=on, before the exec line', () => {
+  const entry = read('entrypoint.sh');
+  const i = entry.indexOf('basht-office-documents');
+  assert.ok(i > 0 && i < entry.indexOf('exec gosu openclaw'));
+  assert.match(entry, /if \[ "\$\{BASHT_FILES:-\}" = "on" \]; then\n\s+\/app\/skill-sync\.sh \/app\/skills "\$\{OPENCLAW_WORKSPACE_DIR:-\/data\/workspace\}" openclaw:openclaw basht-office-documents \\\n\s+\|\| echo/);
+  assert.match(read('skill-sync.sh'), /basht-daftra\|basht-accounting\|basht-transport-sales\|basht-office-documents\) ;;/);
+  const skill = read('skills/basht-office-documents/SKILL.md');
+  assert.match(skill, /^name: basht-office-documents$/m);
+  assert.match(skill, /^description: "v3\./m, 'skill-sync recognises v3 by this description prefix (backup of older copies)');
+  assert.match(skill, /basht-extract <id>/);
+});

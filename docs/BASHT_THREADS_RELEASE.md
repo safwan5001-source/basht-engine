@@ -446,6 +446,11 @@ default listing only, not out of history or search, and would make every send to
 together with the resume guard at the final enablement below; disable with
 `openclaw config set plugins.entries.basht-thread-tools.enabled false --strict-json`, keeping the path (BUG-3 applies equally).
 
+**B7 additions (docs/BASHT_FILES_SECURITY.md).** The resume guard gains an attachment-taint rule (a session that recently received
+files: every acting tool is a critical owner approval in an owner turn, blocked elsewhere; reads free) and a fourth hook,
+`message_received` (void; the taint signal, only while `BASHT_FILES=on`). Thread-tools lets `read`/`ls`/`grep`/`glob` reach exactly
+`<stateDir>/app-files/**` (the owner's document originals); everything else under the state dir stays blocked.
+
 ## D-B4-12 (approved 2026-11-29): the agent cannot change plugins or the gateway
 
 Owner's wording: "prevent the agent from modifying Plugins and Gateway settings or disabling the protection itself, while keeping

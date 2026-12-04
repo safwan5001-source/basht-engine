@@ -26,6 +26,7 @@
 //   GET  /app/v1/media?key&msg&ref -> one image/file of one message of a readable conversation (engine-owned files only)
 //   /app/v1/automations*, /usage, /memory/*, /capabilities -> src/app-control.js (B5–B7: read-mostly views, two cron switches)
 //   /app/v1/threads/*              -> src/app-bridge-threads.js (B4 independent conversations) ONLY while BASHT_THREADS=on; else 404
+//   /app/v1/files*                 -> src/app-bridge-files.js (B7 documents) ONLY while BASHT_FILES=on (and threads open); else 404
 //
 // Trust model
 // - Off unless BASHT_APP_TOKEN (>= 32 chars) is set. The app holds only that token; it never sees OPENCLAW_GATEWAY_TOKEN
@@ -62,6 +63,7 @@ import { SEND_BODY_LIMIT, cleanLiveText, createRefCache, checkMediaFile, extract
 import { CURSOR_RE, STEPS_EVERY_MS, anchoredPage, cleanSnippet, createResetLedger, isResetRow, registerConvoRoutes, rowId, stepsFrom } from "./app-bridge-convo.js";
 import { DEFINITE_REFUSALS, THREAD_FEATURES, threadsEnabled } from "./thread-keys.js";
 import { assistantRunId, createSendGate, isResumedRow, registerThreadRoutes, userRowRunId } from "./app-bridge-threads.js";
+import { FILE_DEFINITE_REFUSALS, FILE_LIMITS, createFilesService, filesEnabled, outboxMediaHandler, outboxOf, registerFileRoutes } from "./app-bridge-files.js";
 
 export const APP_SESSION = "app:owner";
 export const APP_SESSION_KEY = "agent:main:app:owner";
@@ -312,7 +314,7 @@ async function readCompletionStream(body, onText, onEngineRunId) {
  * @returns {import("express").Router | null} null when the bridge is not enabled
  */
 export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, log, fetchImpl = fetch, now = Date.now, gatewayCall: rawGatewayCall, link,
-  writeLink, stateDir, workspaceDir, transcribe, transcribeTimeoutMs = TRANSCRIBE_TIMEOUT_MS, signing, env = process.env, recentAcceptMs, threadsGate, searchDeadlineMs }) {
+  writeLink, stateDir, workspaceDir, transcribe, transcribeTimeoutMs = TRANSCRIBE_TIMEOUT_MS, signing, env = process.env, recentAcceptMs, threadsGate, filesDeps = {}, searchDeadlineMs }) {
   const appToken = String(token ?? "").trim();
   if (appToken.length < MIN_TOKEN_LENGTH) return null;
   // B4: independent conversations. OFF unless BASHT_THREADS=on: then nothing below behaves differently from before batch 4.
@@ -327,6 +329,25 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   const gateStatus = () => (threadsGate ? safe(() => threadsGate.status(), { state: "failed", verified: false, reason: VERIFY_FAILED, checks: [] })
     : { state: "absent", verified: false, reason: NO_GATE, checks: [] });
   const gatewayCall = rawGatewayCall ? capConcurrency(rawGatewayCall, GATEWAY_CONCURRENCY, GATEWAY_QUEUE_MAX) : undefined;
+  // B7: documents. OFF unless BASHT_FILES=on: then no route, no capability id, no /status field and no change to any send path.
+  // Open only while the independent conversations are (files travel on threads only) and the store could be set up in the state dir.
+  const filesFlag = filesEnabled(env);
+  let filesService = null; let filesWhy = null;
+  if (filesFlag) {
+    if (!stateDir) filesWhy = "no_state_dir";
+    // B7 integration: the wrapper's wiring requires the guard's taint mark; without it the files never open (fail closed)
+    else if (filesDeps.requireTaint === true && typeof filesDeps.markTainted !== "function") filesWhy = "taint_unavailable";
+    else {
+      try { filesService = createFilesService({ stateDir, now, log, ...filesDeps }); } catch (err) {
+        filesWhy = "store_unavailable"; log?.warn?.("app-bridge", `files store unavailable: ${err?.code ?? "error"}`);
+      }
+    }
+  }
+  const filesOpen = () => !!filesService && threadsOpen();
+  // ENG-3 dependencies (injected; absent = no-op): the outbox of outgoing files and the guard's taint mark
+  const outbox = filesService ? outboxOf(filesDeps.outbox) : null;
+  const markTainted = filesService && typeof filesDeps.markTainted === "function" ? filesDeps.markTainted : null;
+  const filesReason = () => (filesService ? (threadsOpen() ? null : "threads_unavailable") : filesWhy);
   const router = express.Router();
   const resetState = { active: false }; // B1: shared by /new and /send (see app-bridge-convo.js)
   const runLinks = new Map(); // engine run id -> runId of /send (this process only)
@@ -399,8 +420,19 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   // B4 (flag on only): the thread send/resend routes take the photo-sized body too (plan F-I12); with the flag off the choice is unchanged
   const THREAD_SEND_PATH = /^\/threads\/[^/]+\/(?:send|sends\/[^/]+\/resend)$/;
   const bigBody = (p) => p === "/send" || (threads && THREAD_SEND_PATH.test(p));
-  router.use((req, res, next) => (req.path === "/transcribe" ? next() : (bigBody(req.path) ? sendBody : jsonBody)(req, res, next)));
-  router.use((req, res, next) => (req.path === "/transcribe" || bodyMatchesSignature(req, res) ? next() : signatureRejected(res, "body")));
+  // B7 (flag on only): POST /files streams its raw body itself (and checks its signature hash as it streams): no parser here
+  const rawRoute = (req) => req.path === "/transcribe" || (filesFlag && req.method === "POST" && req.path === "/files");
+  router.use((req, res, next) => (rawRoute(req) ? next() : (bigBody(req.path) ? sendBody : jsonBody)(req, res, next)));
+  router.use((req, res, next) => (rawRoute(req) || bodyMatchesSignature(req, res) ? next() : signatureRejected(res, "body")));
+  /** The streamed body's sha256 against a verified signature (the same rule as bodyMatchesSignature, on a digest). */
+  const hashMatchesSignature = (res, hex) => {
+    const want = res.locals.signedSha256;
+    if (want === undefined || (typeof hex === "string" && hex.length === want.length && crypto.timingSafeEqual(Buffer.from(hex), Buffer.from(want)))) return true;
+    if (verifier.mode === "required") return false;
+    res.locals.signedSha256 = undefined;
+    noteRejected("body");
+    return true;
+  };
 
   const gatewayHeaders = { authorization: `Bearer ${gatewayToken}`, "content-type": "application/json" };
 
@@ -454,9 +486,13 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
     res.json({
       ok: true, appSession: APP_SESSION_KEY, link: link ? link.status() : { state: "off" },
       // FEATURES is the shared voice contract with the app (src/fixtures/voice-contract.json); EXTRA_FEATURES are the non-voice ids after it
-      features: [...FEATURES, ...EXTRA_FEATURES, ...(threadsOpen() ? [...SEARCH_SCOPE_FEATURES, ...HISTORY_AROUND_FEATURES, ...THREAD_FEATURES] : [])],
+      features: [...FEATURES, ...EXTRA_FEATURES, ...(threadsOpen() ? [...SEARCH_SCOPE_FEATURES, ...HISTORY_AROUND_FEATURES, ...THREAD_FEATURES] : []), ...(filesOpen() ? filesService.features() : [])],
       wrapper: { commit: wrapperCommit(env) }, // 12 hex characters of the build's commit, or null; nothing else from the environment
-      attachments: attachmentLimits(), // the limits /send and /media enforce (bytes), from the real constants
+      // the limits /send and /media enforce (bytes), from the real constants; B7 (files open): + attachments.files
+      attachments: filesOpen() ? { ...attachmentLimits(), files: filesService.limits() } : attachmentLimits(),
+      // B7 (flag on only): whether the files routes are open (and why not), and the store's size (counts and bytes only)
+      ...(filesFlag ? { files: filesService ? { open: filesOpen(), ...(filesOpen() ? {} : { reason: filesReason() }), usage: filesService.usage() }
+        : { open: false, reason: filesReason() } } : {}),
       voice: { ...speakStatus(guard, { linkUp: link?.isUp?.() === true, toolPath: !!speechDir }), warnings: guard.warnings },
       // turns running right now: a restart of the engine while this is above 0 makes the gateway re-run them (docs: release rule)
       runs: await runsProbe.read([...runs.values()].filter((r) => r.status === "running").length),
@@ -468,7 +504,7 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
       // the readiness gate (flag on only): state, each check with ok + a reason code, when it was checked; no config values
       ...(threads ? { threadsProtection: gateStatus() } : {}),
       ...(threadsOpen() ? { writeLinkProfile: writeLink?.config?.profile ?? null,
-        threads: { writeLink: writeLink ? writeLink.status().state : "off", definiteRefusals: [...DEFINITE_REFUSALS],
+        threads: { writeLink: writeLink ? writeLink.status().state : "off", definiteRefusals: [...DEFINITE_REFUSALS, ...(filesOpen() ? FILE_DEFINITE_REFUSALS : [])],
           resumeGuard: { configured: resumeGuardConfigured(configPath) } } } : {}),
     });
   });
@@ -490,7 +526,7 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   const ledger = createResetLedger(stateDir);
   const refs = createRefCache();
   const roots = mediaRoots(workspaceDir, stateDir); // a getter: roots are resolved lazily
-  const mediaCtx = { workspaceDir, stateDir, roots };
+  const mediaCtx = { workspaceDir, stateDir, roots, filesOn: () => filesOpen() };
   /** Transcript rows -> the app's rows: text (MEDIA: lines and attachment markers removed), media refs, id, reset boundaries. */
   /**
    * The runId /send returned for the turn that wrote user row `i` of `list`, or null. The engine does not store any id of its own on
@@ -514,7 +550,7 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   // and mark the reply the engine resumed after a restart (`resumed`); legacy reads are unchanged.
   const mapRows = (key, rows, complete = false, { thread = false } = {}) => { const list = rows.filter((m) => m && (m.role === "user" || m.role === "assistant" || isResetRow(m))); return list.map((m, i) => {
     if (isResetRow(m)) return { role: "system", kind: "reset", text: "", at: Number(m.timestamp) || 0, id: rowId(m), media: [] };
-    const { text, media, messageId } = extractMedia(m, key, messageText(m));
+    const { text, media, messageId } = extractMedia(m, key, messageText(m), { files: filesOpen() });
     for (const it of media) if (it.ref && messageId) refs.put(key, messageId, it);
     const pub = media.map((it) => {
       if (it.kind === "link") return publicMedia(it, true);
@@ -524,6 +560,12 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
       return publicMedia({ ...it, size }, ok);
     });
     const runId = thread ? (userRowRunId(m) ?? assistantRunId(m)) : runIdOf(key, list, i, complete);
+    // B7 (thread rows, files open, an outbox dependency): the reply's `[[file: outbox/…]]` markers become file items
+    if (thread && outbox && m.role === "assistant" && filesOpen()) {
+      const ob = outbox.extract(text);
+      return { role: m.role, text: ob.text, at: Number(m.timestamp) || 0, id: rowId(m), media: [...pub, ...ob.files], ...(runId ? { runId } : {}), ...assistantMeta(m),
+        ...(isResumedRow(m) ? { resumed: true } : {}) };
+    }
     return { role: m.role, text, at: Number(m.timestamp) || 0, id: rowId(m), media: pub, ...(runId ? { runId } : {}), ...(m.role === "assistant" ? assistantMeta(m) : {}),
       ...(thread && isResumedRow(m) ? { resumed: true } : {}) };
   }).filter((m) => m.kind === "reset" || m.text.trim() !== "" || m.media.length > 0); };
@@ -560,6 +602,9 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   router.post("/send", (req, res) => {
     if (resetState.active) return res.status(409).json({ ok: false, error: "busy" }); // «محادثة جديدة» under way (B1)
     const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+    // B7 (flag on): the legacy path never carries files (CONTRACT §0): a `files` field is refused, never silently dropped
+    // review fix 4: with the flag off too, a non-empty `files` array is refused (a body without it is unchanged)
+    if ((filesFlag && req.body?.files !== undefined) || (Array.isArray(req.body?.files) && req.body.files.length > 0)) return res.status(400).json({ ok: false, error: "files_not_supported" });
     const pics = parseImages(req.body?.images);
     if (pics.error) return res.status(400).json({ ok: false, error: pics.error });
     if ((!message && !pics.images.length) || message.length > MAX_MESSAGE_CHARS) return res.status(400).json({ ok: false, error: "bad_request" });
@@ -1056,8 +1101,14 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
         },
       },
       boot: () => link?.epoch ?? writeLink?.epoch ?? null,
+      // B7: the staged files of a thread send (read only while files are open)
+      ...(filesService ? { files: { isOpen: filesOpen, limits: FILE_LIMITS, prepare: (ids, K) => filesService.prepare(ids, K), markSent: (ids, K) => filesService.markSent(ids, K),
+        ...(markTainted ? { markTainted } : {}) } } : {}),
+      ...(outbox ? { outboxMedia: outboxMediaHandler({ outbox: filesDeps.outbox, isOpen: filesOpen, messageText }) } : {}),
       mapRows: (key, rows) => mapRows(key, rows, false, { thread: true }),
-      messageText, cleanLiveText, cleanSnippet,
+      messageText, cleanSnippet,
+      // B7: a live reply's outbox markers are not shown either (files open, outbox injected)
+      cleanLiveText: (t, o) => { const c = cleanLiveText(t, o); return outbox && filesOpen() ? outbox.extract(c).text : c; },
       // B6 search.scope.v2: the extra keys POST /threads/search may query for `include`, from the SAME policy as legacy readableKeys():
       // the owner's own direct WhatsApp chat(s) (isReadable: exact key shape, owners from the gateway config) and the main session
       // only while it is owner-only. Never a group, another contact, another agent, nor anything the caller sent.
@@ -1070,6 +1121,12 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
       },
       models: { mapModel, modelRef, levelIds },
       media: { ...mediaCtx, gatewayCall, cache: refs, log } });
+  }
+  if (filesFlag) {
+    // B7: the files routes; closed (no store, or threads not open) = 404 files_unavailable + reason, before anything is read
+    const closed = (res) => res.status(404).json({ ok: false, error: "files_unavailable", reason: filesReason() });
+    if (filesService) registerFileRoutes(router, { service: filesService, isOpen: filesOpen, closed, hashMatchesSignature, signatureRejected, now, log });
+    else router.use("/files", (_req, res) => closed(res));
   }
   router.use(createLiveRoutes({ link, log, threads }));
   // B5–B7: automations, usage, memory (read-only) and capabilities — same token gate, own fixed shapes (src/app-control.js)
