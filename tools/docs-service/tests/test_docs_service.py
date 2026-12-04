@@ -476,6 +476,8 @@ class Front(unittest.TestCase):
         self.assertEqual(s.leftovers(6), [], "request dir (and slot) released within seconds, well before the 12 s the extractor would take")
         self.assertIn("outcome=peer_gone", s.logtext())
 
+    @unittest.skipUnless(os.environ.get("BASHT_DOCS_TEST_REAP") == "1",
+                         "kills same-uid orphans: only in a throwaway container/uid (never on a CI runner or a developer host)")
     def test_orphans_of_a_request_are_reaped(self):
         """review #8 (mitigation): code that daemonised out of the process group does not outlive its request (container mode)."""
         s = self.svc(extractor=self.stub_daemon, extra={"DOCS_REAP_STRAYS": "1"})
@@ -504,7 +506,7 @@ class Front(unittest.TestCase):
         os.kill(pid2, 9)
 
     def test_a_stray_holding_the_output_pipe_cannot_wedge_the_slot(self):
-        s = self.svc(extractor=self.stub_holds_pipe, extra={"DOCS_KILL_AFTER_S": "3", "DOCS_REAP_STRAYS": "1"})
+        s = self.svc(extractor=self.stub_holds_pipe, extra={"DOCS_KILL_AFTER_S": "3"})
         t = time.monotonic()
         st, _, data = post(s, "?kind=pdf", b"x", timeout=40)
         self.assertEqual(st, 200)
@@ -512,6 +514,10 @@ class Front(unittest.TestCase):
         self.assertLess(time.monotonic() - t, 20)
         self.assertEqual(s.leftovers(5), [])
         self.assertEqual(post(s, "?kind=pdf", b"x", timeout=40)[0], 200, "the slot is free again")
+        try:
+            os.kill(int(open(self.strayfile).read()), 9)          # the stray is outside the group: this test cleans up after itself
+        except (OSError, ValueError):
+            pass
 
     def test_default_bind_starts(self):
         """review #11: no DOCS_BIND = dual-stack `::`, falling back to IPv4 where IPv6 does not exist."""

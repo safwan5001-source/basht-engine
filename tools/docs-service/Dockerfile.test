@@ -17,6 +17,6 @@ RUN groupadd --system --gid 10001 docs \
   && mkdir -p /tmp/t && chown docs:docs /tmp/t
 WORKDIR /app
 COPY tools ./tools
-ENV OFFICE_PYTHON=/opt/basht-office/bin/python TMPDIR=/tmp/t HOME=/tmp/t PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore
+ENV BASHT_DOCS_TEST_REAP=1 OFFICE_PYTHON=/opt/basht-office/bin/python TMPDIR=/tmp/t HOME=/tmp/t PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore
 USER docs
 CMD ["sh", "/app/tools/docs-service/run-tests-on-railway.sh"]
