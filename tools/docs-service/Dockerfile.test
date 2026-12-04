@@ -19,4 +19,4 @@ WORKDIR /app
 COPY tools ./tools
 ENV OFFICE_PYTHON=/opt/basht-office/bin/python TMPDIR=/tmp/t HOME=/tmp/t PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore
 USER docs
-CMD ["sh", "-c", "uname -r; id; grep -E 'Seccomp|NoNewPrivs' /proc/self/status; /opt/basht-office/bin/python -m unittest -v tools/docs-service/tests/test_docs_service.py > /tmp/t/out.log 2>&1; rc=$?; grep -vE '^(test_|  )' /tmp/t/out.log | tail -80; grep -cE ' ok$' /tmp/t/out.log | sed 's/^/passed tests: /'; echo DOCS_TEST_EXIT=$rc; sleep 7200"]
+CMD ["sh", "/app/tools/docs-service/run-tests-on-railway.sh"]
