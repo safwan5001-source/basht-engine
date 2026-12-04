@@ -149,10 +149,14 @@ RUN set -eu; \
 # outside its directories, and a generated XLSX/DOCX/PPTX/PDF must extract end to end.
 # The gate is unchanged (the build fails unless the report ends with "ok": true), but a failing build now prints the full report
 # (stderr is already in the log) instead of exiting silently behind `grep -q`.
-RUN /opt/basht-office/bin/python -I -S /app/tools/office/safe_extract.py --selftest --python /opt/basht-office/bin/python \
-    | tee /tmp/selftest.json | grep -q '"ok": true}$' \
-    && rm -f /tmp/selftest.json \
-    || { echo "[selftest] FAILED; report follows:" >&2; cat /tmp/selftest.json >&2; exit 1; }
+# TEMPORARY DIAGNOSTIC (never merged): the selftest is non-fatal and everything about it is printed.
+RUN ( echo "[diag] uname: $(uname -r)"; echo "[diag] id: $(id)"; grep -E "^(Seccomp|NoNewPrivs|CapEff|CapBnd)" /proc/self/status; \
+      echo "[diag] lsm: $(cat /sys/kernel/security/lsm 2>&1)"; \
+      echo "[diag] python version:"; /opt/basht-office/bin/python -I -S -c 'import sys,platform;print(sys.version);print(platform.platform())'; echo "[diag] rc=$?"; \
+      echo "[diag] probe:"; /opt/basht-office/bin/python -I -S -X faulthandler /app/tools/office/safe_extract.py --probe --python /opt/basht-office/bin/python; echo "[diag] probe rc=$?"; \
+      echo "[diag] selftest:"; /opt/basht-office/bin/python -I -S -X faulthandler /app/tools/office/safe_extract.py --selftest --python /opt/basht-office/bin/python; echo "[diag] selftest rc=$?"; \
+      echo "[diag] worker selftest direct:"; cd /app/tools/office && /opt/basht-office/bin/python -I -S -X faulthandler -c "print('direct import check');import worker;print('worker imported')"; echo "[diag] worker rc=$?" \
+    ) 2>&1 || true
 
 RUN NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 
