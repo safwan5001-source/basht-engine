@@ -86,12 +86,17 @@ test("remote mode: the probe reads the SERVICE's level and OCR; until then the c
   assert.equal(seen.at(-1).url, "/probe");
 });
 
-test("remote mode: an invalid BASHT_DOCS_URL is not remote mode and never reaches a parser", async () => {
-  for (const bad of ["", "ftp://x", "http://u:p@h:1", "http://h:1/path", "http://h:1/?q=1", "nonsense"]) {
-    const e = createOfficeExtractor({ python: py, docsUrl: bad, stateDir: tmp, script: DEFAULT_REMOTE_SCRIPT });
-    const r = await e.extractFile({ path: input, kind: "pdf", outDir: path.join(tmp, "bad", "out") });
-    assert.equal(r.ok, false, bad);
-    assert.equal(r.error, "engine_unavailable", bad);
+test("remote mode: a malformed BASHT_DOCS_URL means the extractor is UNAVAILABLE — never a local parser (review #4)", async () => {
+  fs.writeFileSync(path.join(tmp, "plain.txt"), "hello");
+  for (const bad of ["ftp://x", "http://u:p@h:1", "http://h:1/path", "http://h:1/?q=1", "nonsense", "basht-docs.railway.internal:8080"]) {
+    // NO `script` option: the default script must be the remote client whatever the URL looks like
+    const e = createOfficeExtractor({ python: py, docsUrl: bad, stateDir: tmp });
+    assert.equal(e.officeAvailable(), false, bad);
+    for (const [file, kind] of [[input, "pdf"], [path.join(tmp, "plain.txt"), "txt"]]) {
+      const r = await e.extractFile({ path: file, kind, outDir: path.join(tmp, "bad", "out") });
+      assert.equal(r.ok, false, `${bad} ${kind}`);
+      assert.equal(r.error, "engine_unavailable", `${bad} ${kind}`);
+    }
   }
 });
 

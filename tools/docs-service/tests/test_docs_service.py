@@ -174,6 +174,25 @@ class Front(unittest.TestCase):
         cls.stub_slow = write_stub(os.path.join(cls.tmp, "stub_slow.py"), (
             "time.sleep(2.5)\n"
             "print(%r + '}')\n" % corrupt))
+        cls.stub_long = write_stub(os.path.join(cls.tmp, "stub_long.py"), (
+            "time.sleep(12)\n"
+            "print(%r + '}')\n" % corrupt))
+        cls.stub_evil_dirs = write_stub(os.path.join(cls.tmp, "stub_evil_dirs.py"), (
+            "d = os.path.join(os.getcwd(), 'bx-evil', 'inner'); os.makedirs(d)\n"
+            "open(os.path.join(d, 'big.bin'), 'wb').write(b'z' * 100000)\n"
+            "os.chmod(d, 0o000); os.chmod(os.path.dirname(d), 0o500)\n"
+            "print(%r + '}')\n" % corrupt))
+        cls.strayfile = os.path.join(cls.tmp, "stray.pid")
+        cls.stub_daemon = write_stub(os.path.join(cls.tmp, "stub_daemon.py"), (
+            "import subprocess\n"
+            "g = subprocess.Popen(['/bin/sleep', '300'], start_new_session=True, stdout=subprocess.DEVNULL)\n"      # leaves the extractor's process group
+            "open(%r, 'w').write(str(g.pid))\n"
+            "print(%r + '}')\n" % (cls.strayfile, corrupt)))
+        cls.stub_holds_pipe = write_stub(os.path.join(cls.tmp, "stub_holds_pipe.py"), (
+            "import subprocess\n"
+            "g = subprocess.Popen(['/bin/sleep', '300'], start_new_session=True)\n"       # keeps our stdout pipe open, outside the group
+            "open(%r, 'w').write(str(g.pid))\n"
+            "time.sleep(300)\n" % cls.strayfile))
         cls.stub_crash = write_stub(os.path.join(cls.tmp, "stub_crash.py"), (
             "open(os.path.join(os.getcwd(), 'half-written.bin'), 'wb').write(b'x' * 1000)\n"
             "sys.exit(1)\n"))
@@ -246,7 +265,8 @@ class Front(unittest.TestCase):
         src = open(SERVICE).read()
         names = set(re.findall(r'os\.environ(?:\.get)?\(\s*"([A-Z0-9_]+)"', src)) | set(re.findall(r'os\.environ\[\s*"([A-Z0-9_]+)"', src))
         self.assertEqual(names, {"DOCS_KILL_AFTER_S", "DOCS_EXTRACTOR", "OFFICE_PYTHON", "DOCS_TMP_ROOT", "DOCS_REQUIRE_SANDBOX",
-                                 "DOCS_ALLOW_TEST_ENV", "DOCS_ALLOW_ROOT", "PORT", "DOCS_BIND"})
+                                 "DOCS_ALLOW_TEST_ENV", "DOCS_ALLOW_ROOT", "PORT", "DOCS_BIND", "DOCS_RECEIVE_DEADLINE_S",
+                                 "DOCS_HEADER_DEADLINE_S", "DOCS_RESPONSE_DEADLINE_S", "DOCS_REAP_STRAYS"})
         for n in names:
             self.assertNotRegex(n, r"(?i)token|secret|key|password|credential|database|url")
 
@@ -270,7 +290,7 @@ class Front(unittest.TestCase):
         s = self.svc(extractor=self.stub_env)
         st, _, data = post(s, "?kind=xlsx&sheet=%D8%A7%D9%84%D9%85%D8%A8%D9%8A%D8%B9%D8%A7%D8%AA", b"x")
         h, _ = parse_frame(data)
-        self.assertEqual(h["_argv"][h["_argv"].index("--sheet") + 1], "المبيعات")
+        self.assertIn("--sheet=المبيعات", h["_argv"])
 
     def test_size_limit_and_framing(self):
         s = self.svc(extractor=self.stub_env)
@@ -338,6 +358,166 @@ class Front(unittest.TestCase):
         th.join(20)
         self.assertEqual(first["r"][0], 200)
         self.assertEqual(s.leftovers(), [])
+
+    def test_busy_answer_reaches_a_large_uploader(self):
+        """review #1: a 14 MB upload refused as busy gets the 503 (not a connection reset), through the real client too."""
+        s = self.svc(extractor=self.stub_long)
+        first = {}
+        th = threading.Thread(target=lambda: first.update(r=post(s, "?kind=pdf", b"x", timeout=60)))
+        th.start()
+        time.sleep(1.0)
+        st, hdrs, data = post(s, "?kind=pdf", b"\0" * 14_000_000, timeout=60)
+        self.assertEqual((st, json.loads(data)), (503, {"ok": False, "error": "busy"}))
+        src = os.path.join(self.tmp, "big.pdf")
+        with open(src, "wb") as fh:
+            fh.write(b"\0" * 14_000_000)
+        r = client_run(s.url, src, "pdf", os.path.join(self.tmp, "bigout", "out"))
+        self.assertEqual((r["ok"], r["error"]), (False, "busy"), "the engine sees busy + retry, not docs_unreachable")
+        th.join(40)
+
+    def test_wait_lock_retries_while_busy(self):
+        s = self.svc(extractor=self.stub_slow)
+        th = threading.Thread(target=lambda: post(s, "?kind=pdf", b"x"))
+        th.start()
+        time.sleep(0.8)
+        src = os.path.join(self.tmp, "w.pdf")
+        open(src, "wb").write(b"x")
+        r = client_run(s.url, src, "pdf", os.path.join(self.tmp, "wout", "out"), "--wait-lock", "20")
+        th.join(20)
+        self.assertNotEqual(r.get("error"), "busy", "the caller's --wait-lock is honoured by the client")
+
+    def test_receive_deadline_is_total_not_per_byte(self):
+        """review #2: one byte every second, forever, is cut at the total deadline and frees the single slot."""
+        s = self.svc(extractor=self.stub_env, extra={"DOCS_RECEIVE_DEADLINE_S": "3"})
+        raw = socket.create_connection(("127.0.0.1", s.port), timeout=30)
+        raw.sendall(b"POST /extract?kind=pdf HTTP/1.0\r\nContent-Length: 1000000\r\n\r\n")
+        t = time.monotonic()
+        closed = None
+        try:
+            while time.monotonic() - t < 15:
+                raw.sendall(b"x")
+                time.sleep(0.7)
+                raw.settimeout(0.01)
+                try:
+                    if raw.recv(4096):
+                        closed = time.monotonic() - t
+                        break
+                except socket.timeout:
+                    pass
+                raw.settimeout(30)
+        except OSError:
+            closed = time.monotonic() - t
+        raw.close()
+        self.assertIsNotNone(closed, "the connection was cut")
+        self.assertLess(closed, 9)
+        self.assertEqual(s.leftovers(10), [])
+        self.assertEqual(post(s, "?kind=pdf", b"x")[0], 200)
+
+    def test_slow_headers_cannot_hold_all_connections(self):
+        """review #3: 8 trickling connections are dropped at the total header deadline; /healthz answers again."""
+        s = self.svc(extractor=self.stub_env, extra={"DOCS_HEADER_DEADLINE_S": "2"})
+        socks = []
+        for _ in range(8):
+            c = socket.create_connection(("127.0.0.1", s.port), timeout=10)
+            c.sendall(b"GET /heal")
+            socks.append(c)
+        time.sleep(0.5)
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=5)
+        c.request("GET", "/healthz")
+        self.assertEqual(c.getresponse().status, 503, "all slots taken while they trickle")
+        time.sleep(3.0)
+        ok = False
+        for _ in range(10):
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=5)
+                c.request("GET", "/healthz")
+                ok = c.getresponse().status == 200
+            except OSError:
+                pass
+            if ok:
+                break
+            time.sleep(0.5)
+        for c in socks:
+            c.close()
+        self.assertTrue(ok, "after the header deadline the service answers again")
+
+    def test_option_values_starting_with_a_dash_are_values_not_flags(self):
+        """review #6: `sheet=-Summary` reaches the extractor as ONE argument `--sheet=-Summary`."""
+        s = self.svc(extractor=self.stub_env)
+        st, _, data = post(s, "?kind=xlsx&sheet=-Summary&cursor=-1", b"x")
+        h, _ = parse_frame(data)
+        self.assertEqual(st, 200)
+        self.assertIn("--sheet=-Summary", h["_argv"])
+        self.assertIn("--cursor=-1", h["_argv"])
+        self.assertNotIn("-Summary", h["_argv"])
+
+    def test_unreadable_subdirectories_do_not_survive(self):
+        """review #7: a worker that chmods its directories to 000/500 does not leave the request directory behind."""
+        s = self.svc(extractor=self.stub_evil_dirs)
+        st, _, _ = post(s, "?kind=pdf", b"x")
+        self.assertEqual(st, 200)
+        self.assertEqual(s.leftovers(5), [])
+        os.makedirs(os.path.join(s.req_root, "r-" + "0" * 16, "a", "b"))
+        open(os.path.join(s.req_root, "r-" + "0" * 16, "a", "b", "f"), "w").write("x")
+        os.chmod(os.path.join(s.req_root, "r-" + "0" * 16, "a", "b"), 0o000)
+        os.chmod(os.path.join(s.req_root, "r-" + "0" * 16, "a"), 0o500)
+        s.stop()
+        s2 = Service(self.tmp, extractor=self.stub_env, name="sweep2", extra={"DOCS_TMP_ROOT": s.req_root})
+        self.services.append(s2)
+        self.assertEqual(s2.leftovers(5), [], "the start-up sweep removes it too")
+
+    def test_aborted_call_frees_the_slot(self):
+        """review #9: a caller that goes away does not keep the extraction slot for the extractor's full deadline."""
+        s = self.svc(extractor=self.stub_long)
+        raw = socket.create_connection(("127.0.0.1", s.port), timeout=10)
+        raw.sendall(b"POST /extract?kind=pdf HTTP/1.0\r\nContent-Length: 1\r\n\r\nx")
+        time.sleep(1.5)
+        raw.close()
+        self.assertEqual(s.leftovers(6), [], "request dir (and slot) released within seconds, well before the 12 s the extractor would take")
+        self.assertIn("outcome=peer_gone", s.logtext())
+
+    def test_orphans_of_a_request_are_reaped(self):
+        """review #8 (mitigation): code that daemonised out of the process group does not outlive its request (container mode)."""
+        s = self.svc(extractor=self.stub_daemon, extra={"DOCS_REAP_STRAYS": "1"})
+        st, _, _ = post(s, "?kind=pdf", b"x")
+        self.assertEqual(st, 200)
+        pid = int(open(self.strayfile).read())
+        end = time.monotonic() + 5
+        alive = True
+        while alive and time.monotonic() < end:
+            try:
+                with open("/proc/%d/stat" % pid) as fh:
+                    f = fh.read().rsplit(")", 1)[1].split()
+                alive = f[0] != "Z"
+                if alive and f[1] != "1":
+                    self.skipTest("this host has a subreaper: the orphan is not a child of init")
+            except OSError:
+                alive = False
+            time.sleep(0.2)
+        self.assertFalse(alive, "the stray process was killed")
+        # and without the switch nothing outside the process group is touched (a shared host / CI runner)
+        s2 = self.svc(extractor=self.stub_daemon)
+        post(s2, "?kind=pdf", b"x")
+        pid2 = int(open(self.strayfile).read())
+        time.sleep(1.5)
+        os.kill(pid2, 0)
+        os.kill(pid2, 9)
+
+    def test_a_stray_holding_the_output_pipe_cannot_wedge_the_slot(self):
+        s = self.svc(extractor=self.stub_holds_pipe, extra={"DOCS_KILL_AFTER_S": "3", "DOCS_REAP_STRAYS": "1"})
+        t = time.monotonic()
+        st, _, data = post(s, "?kind=pdf", b"x", timeout=40)
+        self.assertEqual(st, 200)
+        self.assertEqual(parse_frame(data)[0]["reason"], "timeout")
+        self.assertLess(time.monotonic() - t, 20)
+        self.assertEqual(s.leftovers(5), [])
+        self.assertEqual(post(s, "?kind=pdf", b"x", timeout=40)[0], 200, "the slot is free again")
+
+    def test_default_bind_starts(self):
+        """review #11: no DOCS_BIND = dual-stack `::`, falling back to IPv4 where IPv6 does not exist."""
+        s = self.svc(extractor=self.stub_env, extra={"DOCS_BIND": ""})
+        st, _, _ = post(s, "?kind=pdf", b"x")
+        self.assertEqual(st, 200)
 
     def test_hard_kill_takes_the_whole_process_group(self):
         s = self.svc(extractor=self.stub_sleep, extra={"DOCS_KILL_AFTER_S": "3"})
@@ -509,7 +689,11 @@ class Client(unittest.TestCase):
             "header too large": struct.pack(">I", 2 << 20) + b"{}",
             "zero header": struct.pack(">I", 0),
             "not json": struct.pack(">I", 4) + b"nope",
-            "too many files": frame(self.good_header(files=[{"name": "f%d.md" % i, "size": 0} for i in range(201)]), b""),
+            "too many files": frame(self.good_header(files=[{"name": "f%d.md" % i, "size": 0} for i in range(401)]), b""),
+            "dotdot derivative": frame(self.good_header(derivativePath="../derivative.md"), b"hello"),
+            "newline in name": frame(self.good_header(files=[{"name": "derivative.md\n", "size": 5}], derivativePath="derivative.md\n"), b"hello"),
+            "dot component": frame(self.good_header(files=[{"name": "./derivative.md", "size": 5}], derivativePath="./derivative.md"), b"hello"),
+            "rendered not in files": frame(self.good_header(rendered=["p1.png"]), b"hello"),
             "empty response": b"",
         }
         for name, fr in cases.items():
@@ -720,6 +904,25 @@ class RealExtractor(unittest.TestCase):
         r = json.loads(p.stdout.decode().strip().split("\n")[-1])
         self.assertEqual((r["ok"], r["error"]), (False, "engine_unavailable"))
 
+    def test_many_sheets_and_dash_sheet_names_through_the_service(self):
+        """review #5/#6: a 199-sheet workbook (201 output files) and a sheet named `-Summary` read exactly as the unchanged extractor reads them."""
+        import openpyxl
+        wb = openpyxl.Workbook()
+        wb.active.title = "-Summary"
+        wb.active["A1"] = "total"
+        for i in range(198):
+            ws = wb.create_sheet("S%03d" % i)
+            ws["A1"] = i
+        path = os.path.join(self.tmp, "many.xlsx")
+        wb.save(path)
+        out = os.path.join(self.tmp, "many-out", "out")
+        r = client_run(self.svc.url, path, "xlsx", out)
+        self.assertTrue(r["ok"], json.dumps(r)[:1500])
+        self.assertGreaterEqual(len(r["csvPaths"]), 199)
+        out2 = os.path.join(self.tmp, "dash-out", "out")
+        r2 = client_run(self.svc.url, path, "xlsx", out2, "--sheet=-Summary")
+        self.assertTrue(r2["ok"], json.dumps(r2)[:1500])
+
     def test_busy_while_a_real_extraction_runs(self):
         long = next((c for c in self.cases if c.kind == "pdf" and c.expect == "ok"), None)
         self.assertIsNotNone(long)
@@ -730,7 +933,8 @@ class RealExtractor(unittest.TestCase):
         second = client_run(self.svc.url, long.path, "pdf", os.path.join(self.tmp, "b2", "out"))
         th.join(120)
         self.assertTrue(res["first"]["ok"])
-        self.assertIn(second.get("error"), ("busy", None), "the second call is either refused (busy) or came after the first finished")
+        if second.get("error") is not None:
+            self.assertEqual(second["error"], "busy")
 
 
 if __name__ == "__main__":

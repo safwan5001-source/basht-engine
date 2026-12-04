@@ -29,7 +29,12 @@ MAX_HEADER = 1 << 20
 MAX_RESPONSE = 96 * 1024 * 1024
 CONNECT_TIMEOUT_S = 10.0
 CALL_TIMEOUT_S = 135.0                    # the service kills a stuck extraction at 120 s and answers
-NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}(/[A-Za-z0-9._-]{1,80}){0,2}$")
+NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,80}(/[A-Za-z0-9._-]{1,80}){0,2}")      # always used with fullmatch (a trailing newline never passes)
+MAX_FILES = 400                                  # the extractor allows 200 sheets: one csv each + derivative + profile + page renders
+
+
+def good_name(n):
+    return isinstance(n, str) and NAME_RE.fullmatch(n) is not None and not any(c in (".", "..") for c in n.split("/"))
 MARK = ".basht-extract"
 CODES = ("empty", "too_large", "unsupported_type", "macro_rejected", "encrypted", "corrupt", "unsafe", "busy", "bad_cursor",
          "engine_unavailable")
@@ -177,13 +182,12 @@ def receive(resp, out, kind):
     if not isinstance(header, dict):
         raise Fail("engine_unavailable", "bad_response")
     files = header.get("files") if header.get("ok") is True else []
-    if not isinstance(files, list) or len(files) > 200:
+    if not isinstance(files, list) or len(files) > MAX_FILES:
         raise Fail("engine_unavailable", "bad_response")
     total, names = 0, set()
     for f in files:
-        if (not isinstance(f, dict) or not isinstance(f.get("name"), str) or not NAME_RE.match(f["name"]) or f["name"] in names
-                or ".." in f["name"].split("/") or not isinstance(f.get("size"), int) or isinstance(f["size"], bool)
-                or f["size"] < 0):
+        if (not isinstance(f, dict) or not good_name(f.get("name")) or f["name"] in names
+                or not isinstance(f.get("size"), int) or isinstance(f["size"], bool) or f["size"] < 0):
             raise Fail("engine_unavailable", "bad_response")
         names.add(f["name"])
         total += f["size"]
@@ -237,11 +241,14 @@ def extract(a):
             conn.putheader("Content-Length", str(size))
             conn.endheaders()
             body = FdBody(fd, size)
-            while True:
-                b = body.read(1 << 16)
-                if not b:
-                    break
-                conn.sock.sendall(b)
+            try:
+                while True:
+                    b = body.read(1 << 16)
+                    if not b:
+                        break
+                    conn.sock.sendall(b)
+            except OSError:
+                pass                       # the service may refuse (busy) and close before it has read the body: its answer is still readable
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException):
             raise Fail("engine_unavailable", "docs_unreachable")
@@ -271,16 +278,20 @@ def extract(a):
             if isinstance(header.get("stats"), dict):
                 res["stats"] = header["stats"]
             return res
+        sent = {f["name"] for f in header.get("files") or []}
+        refs = [header.get("derivativePath"), header.get("profilePath")] + list(header.get("csvPaths") or []) + list(header.get("rendered") or [])
+        if any(r and r not in sent for r in refs):
+            raise Fail("engine_unavailable", "bad_response")
         def rebase(rel):
             return os.path.join(out, rel) if isinstance(rel, str) and rel else None
         for key in ("derivativePath", "profilePath"):
-            if header.get(key) and not NAME_RE.match(str(header[key])):
+            if header.get(key) and not good_name(header[key]):
                 raise Fail("engine_unavailable", "bad_response")
         if not header.get("derivativePath") or not os.path.isfile(os.path.join(stage, header["derivativePath"])):
             raise Fail("engine_unavailable", "bad_response")
         for key in ("csvPaths", "rendered"):
             for rel in header.get(key) or []:
-                if not isinstance(rel, str) or not NAME_RE.match(rel) or not os.path.isfile(os.path.join(stage, rel)):
+                if not good_name(rel) or not os.path.isfile(os.path.join(stage, rel)):
                     raise Fail("engine_unavailable", "bad_response")
         commit_out(out, stage)
         stage = None
@@ -308,6 +319,17 @@ def extract(a):
             os.close(fd)
         res.setdefault("stats", {})
         res["stats"].setdefault("client_s", round(time.monotonic() - t0, 3))
+
+
+def extract_waiting(a):
+    """--wait-lock N (the callers' flag from the local layout): when the service is busy, retry for up to N seconds (at most 60)."""
+    wait = max(0.0, min(60.0, float(getattr(a, "wait_lock", 0.0) or 0.0)))
+    t_end = time.monotonic() + wait
+    while True:
+        r = extract(a)
+        if r.get("error") != "busy" or time.monotonic() + 2.0 >= t_end:
+            return r
+        time.sleep(2.0)
 
 
 def probe():
@@ -359,7 +381,7 @@ def main(argv):
     if not a.input or not a.kind:
         ap.print_usage(sys.stderr)
         return 2
-    print(json.dumps(extract(a), ensure_ascii=False))
+    print(json.dumps(extract_waiting(a), ensure_ascii=False))
     return 0
 
 

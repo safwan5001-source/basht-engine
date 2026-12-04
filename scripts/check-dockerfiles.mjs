@@ -311,6 +311,7 @@ test('Dockerfile.docs: separate secret-less machine, unprivileged user, the unch
   assert.deepEqual([...t.matchAll(/^COPY (?:--chmod=\d+ )?(\S+)/gm)].map((m) => m[1]).sort(),
     ['tools/docs-service/server.py', 'tools/office', 'tools/office/requirements.txt'].sort(), 'only the extractor, its pins and the front are copied');
   assert.match(t, /DOCS_REQUIRE_SANDBOX=seccomp/, 'the isolation requirement is explicit (kernel/Landlock does not exist on Railway)');
+  assert.match(t, /DOCS_REAP_STRAYS=1/, 'orphans of a request are reaped in the container');
   assert.match(t, /OFFICE_REQUIRE_SANDBOX=seccomp \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/safe_extract\.py --selftest/, 'build gate = the extractor self-test');
   assert.match(t, /echo "\$rep"; exit 1/, 'the report is printed when the gate fails');
   assert.match(t, /--require-hashes/); assert.match(t, /--only-binary=:all:/); assert.match(t, /pip uninstall -y -q pip setuptools/);

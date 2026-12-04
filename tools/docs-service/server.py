@@ -34,6 +34,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -51,12 +52,28 @@ KINDS = ("pdf", "docx", "xlsx", "pptx", "xls", "txt", "md", "csv", "json")
 MAX_BODY = 15_000_000
 MAX_RESPONSE = 96 * 1024 * 1024
 RECEIVE_DEADLINE_S = 60.0
+HEADER_DEADLINE_S = 20.0                 # request line + headers, in TOTAL (a slow-header trickle cannot hold a connection)
+RESPONSE_DEADLINE_S = 120.0              # sending the answer, in TOTAL
 SOCKET_IDLE_S = 15.0
+DRAIN_MAX_S = 5.0                        # a refused (busy) upload is read for at most this long so the 503 reaches the caller
 KILL_AFTER_S = 120.0
 try:                                           # tests may only LOWER the limit
     KILL_AFTER_S = max(1.0, min(KILL_AFTER_S, float(os.environ.get("DOCS_KILL_AFTER_S", "inf"))))
 except ValueError:
     pass
+
+
+def _lowered(default, name):
+    """A test knob may only LOWER a limit (never raise it); a bad value is ignored."""
+    try:
+        return max(0.5, min(default, float(name))) if name else default
+    except ValueError:
+        return default
+
+
+RECEIVE_DEADLINE_S = _lowered(RECEIVE_DEADLINE_S, os.environ.get("DOCS_RECEIVE_DEADLINE_S"))
+HEADER_DEADLINE_S = _lowered(HEADER_DEADLINE_S, os.environ.get("DOCS_HEADER_DEADLINE_S"))
+RESPONSE_DEADLINE_S = _lowered(RESPONSE_DEADLINE_S, os.environ.get("DOCS_RESPONSE_DEADLINE_S"))
 STDOUT_MAX = 4 * 1024 * 1024
 STALE_AFTER_S = 600
 SWEEP_EVERY_S = 60
@@ -72,9 +89,10 @@ REQ_ROOT = os.environ.get("DOCS_TMP_ROOT") or "/tmp/basht-docs"
 REQUIRED = (os.environ.get("DOCS_REQUIRE_SANDBOX") or "seccomp").strip()
 TEST_ENV = ("BASHT_OFFICE_NO_KERNEL_SANDBOX", "BASHT_OFFICE_DEADLINE_S", "BASHT_OFFICE_DEBUG")   # forwarded ONLY when DOCS_ALLOW_TEST_ENV=1
 
-CURSOR_RE = re.compile(r"^[A-Za-z0-9:._-]{0,40}$")
-RANGE_RE = re.compile(r"^[0-9]{1,6}-[0-9]{1,6}$")
-NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}(/[A-Za-z0-9._-]{1,80}){0,2}$")
+CURSOR_RE = re.compile(r"[A-Za-z0-9:._-]{0,40}")
+RANGE_RE = re.compile(r"[0-9]{1,6}-[0-9]{1,6}")
+NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,80}(/[A-Za-z0-9._-]{1,80}){0,2}")
+MAX_FILES = 400
 REQ_DIR_RE = re.compile(r"^r-[0-9a-f]{16}$")
 
 _slot = threading.Lock()                 # the ONE extraction slot
@@ -97,6 +115,52 @@ def set_not_dumpable():
         pass
 
 
+def rm_tree(path):
+    """Remove a request directory even when a (compromised) worker left sub-directories it made unreadable (mode 000 / 500)."""
+    try:
+        for root, dirs, _files in os.walk(path, topdown=True, followlinks=False):
+            for d in dirs:
+                dp = os.path.join(root, d)
+                try:
+                    if not os.path.islink(dp):
+                        os.chmod(dp, 0o700)
+                except OSError:
+                    pass
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def reap_strays():
+    """Container mode (DOCS_REAP_STRAYS=1, set by Dockerfile.docs): after every request, an orphan of this uid (parent = init/tini) is killed.
+    A hostile document's code that daemonised out of the extractor's process group (setsid) must not outlive its request and watch the next
+    upload. Off by default (a shared host or a CI runner has other legitimate processes); orphans only, never the front or init."""
+    if os.environ.get("DOCS_REAP_STRAYS") != "1":
+        return 0
+    me, uid = os.getpid(), os.getuid()
+    n = 0
+    try:
+        pids = [int(x) for x in os.listdir("/proc") if x.isdigit()]
+    except OSError:
+        return 0
+    for pid in pids:
+        if pid in (1, me):
+            continue
+        try:
+            if os.lstat("/proc/%d" % pid).st_uid != uid:
+                continue
+            with open("/proc/%d/stat" % pid) as fh:
+                fields = fh.read().rsplit(")", 1)[1].split()
+            if fields[0] == "Z" or fields[1] != "1":           # zombie (nothing to kill) or not an orphan of init
+                continue
+            os.kill(pid, signal.SIGKILL)
+            n += 1
+        except (OSError, IndexError, ValueError):
+            pass
+    return n
+
+
 def sweep(max_age=None):
     """Remove request directories left behind (a crash, a kill). max_age None = all of them (start-up, nothing is running)."""
     n = 0
@@ -112,10 +176,11 @@ def sweep(max_age=None):
             if max_age is not None and now - st.st_mtime < max_age:
                 continue
             if stat.S_ISDIR(st.st_mode) and not os.path.islink(p):
-                shutil.rmtree(p, ignore_errors=True)
+                rm_tree(p)
             else:
                 os.unlink(p)
-            n += 1
+            if not os.path.lexists(p):
+                n += 1
         except OSError:
             pass
     return n
@@ -137,19 +202,45 @@ def child_env(req):
     return env
 
 
-def run_extractor(argv, req, timeout=KILL_AFTER_S):
-    """Run the unchanged extractor as `python -I -S safe_extract.py ...` in its own session; kill the whole group on timeout."""
+def peer_gone(conn):
+    """True when the caller closed its side (its request is fully read, so it should only be waiting for the answer)."""
+    if conn is None:
+        return False
+    try:
+        r, _, _ = select.select([conn], [], [], 0)
+        if not r:
+            return False
+        return conn.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
+
+
+def run_extractor(argv, req, timeout=KILL_AFTER_S, conn=None):
+    """Run the unchanged extractor as `python -I -S safe_extract.py ...` in its own session; kill the whole group on timeout, or as
+    soon as the caller has gone away (an aborted or timed-out engine call must not keep the one extraction slot busy)."""
     p = subprocess.Popen([OFFICE_PYTHON, "-I", "-S", EXTRACTOR] + argv, cwd=req, env=child_env(req), stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+    t_end = time.monotonic() + timeout
     try:
-        out, _ = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        p.communicate()
-        return None, "timeout"
+        while True:
+            try:
+                out, _ = p.communicate(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= t_end or peer_gone(conn):
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:                      # a process that left the group may still hold the pipe: never wait for it
+                        p.communicate(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        for f in (p.stdout,):
+                            try:
+                                f.close()
+                            except OSError:
+                                pass
+                    return None, ("timeout" if time.monotonic() >= t_end else "peer_gone")
     finally:
         try:
             os.killpg(p.pid, signal.SIGKILL)     # anything left in the group (normally nothing; ESRCH ignored)
@@ -196,7 +287,7 @@ def collect(result, out):
         if not ap.startswith(root + os.sep):          # realpath: a link that leaves the output dir resolves outside it
             return None
         rel = os.path.relpath(ap, root)
-        if not NAME_RE.match(rel) or rel in seen:
+        if not NAME_RE.fullmatch(rel) or rel in seen or any(c in (".", "..") for c in rel.split("/")) or len(seen) >= MAX_FILES:
             return None
         size = regular_size(ap)
         if size is None:
@@ -238,6 +329,43 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # ------------------------------------------------------------------ helpers
+    def handle(self):
+        # request line + headers must arrive within HEADER_DEADLINE_S in TOTAL (the socket idle timeout alone is reset by every byte)
+        t = threading.Timer(HEADER_DEADLINE_S, self.drop_connection)
+        t.daemon = True
+        self._hdr_timer = t
+        t.start()
+        try:
+            super().handle()
+        finally:
+            t.cancel()
+
+    def drop_connection(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def headers_done(self):
+        t = getattr(self, "_hdr_timer", None)
+        if t:
+            t.cancel()
+
+    def drain(self, limit=MAX_BODY):
+        """Read (and discard) what the caller is still sending, for a bounded time, so a refusal reaches it instead of a reset."""
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            t_end = time.monotonic() + DRAIN_MAX_S
+            left = limit
+            while left > 0 and time.monotonic() < t_end:
+                self.connection.settimeout(max(0.1, min(2.0, t_end - time.monotonic())))
+                b = self.rfile.read1(min(CHUNK, left))
+                if not b:
+                    break
+                left -= len(b)
+        except (OSError, ValueError):
+            pass
+
     def send_json(self, code, obj, extra=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -258,6 +386,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ GET
     def do_GET(self):
+        self.headers_done()
         path = urllib.parse.urlsplit(self.path).path
         if path in ("/healthz", "/setup/healthz"):       # the second name is the repo-root railway.toml's healthcheck path
             ok = os.path.isfile(EXTRACTOR) and os.access(OFFICE_PYTHON, os.X_OK)
@@ -276,7 +405,7 @@ class Handler(BaseHTTPRequestHandler):
         req = None
         try:
             req = self.new_req_dir()
-            r, why = run_extractor(["--probe", "--python", OFFICE_PYTHON], req, 90.0)
+            r, why = run_extractor(["--probe", "--python", OFFICE_PYTHON], req, 90.0, self.connection)
             if not isinstance(r, dict):
                 return self.fail(503, "engine_unavailable")
             with _probe_lock:
@@ -284,7 +413,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, r)
         finally:
             if req:
-                shutil.rmtree(req, ignore_errors=True)
+                rm_tree(req)
+            reap_strays()
             _slot.release()
 
     # ------------------------------------------------------------------ POST /extract
@@ -307,12 +437,12 @@ class Handler(BaseHTTPRequestHandler):
             return None, "bad_request"
         g = lambda k, d="": q[k][0] if k in q else d      # noqa: E731
         kind, cursor, sheet, pages, render, ocr = g("kind"), g("cursor"), g("sheet"), g("pages"), g("render"), g("ocr", "auto")
-        if kind not in KINDS or not CURSOR_RE.match(cursor) or ocr not in ("auto", "off"):
+        if kind not in KINDS or not CURSOR_RE.fullmatch(cursor) or ocr not in ("auto", "off"):
             return None, "bad_request"
         if len(sheet) > 31 or any(ord(c) < 32 or ord(c) == 127 for c in sheet):
             return None, "bad_request"
         for r in (pages, render):
-            if r and not RANGE_RE.match(r):
+            if r and not RANGE_RE.fullmatch(r):
                 return None, "bad_request"
         mc = g("max_chars", "")
         if mc and not re.fullmatch(r"[0-9]{1,6}", mc):
@@ -325,9 +455,11 @@ class Handler(BaseHTTPRequestHandler):
         fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             while left > 0:
-                if time.monotonic() > t_end:
+                remaining = t_end - time.monotonic()
+                if remaining <= 0:
                     return False
-                chunk = self.rfile.read(min(CHUNK, left))
+                self.connection.settimeout(min(SOCKET_IDLE_S, remaining))      # a single read can never outlast the total deadline
+                chunk = self.rfile.read1(min(CHUNK, left))
                 if not chunk:
                     return False
                 os.write(fd, chunk)
@@ -337,13 +469,16 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_POST(self):
+        self.headers_done()
         q, err = self.parse_query()
         if err:
             return self.fail(404 if err == "not_found" else 400, err)
         # before the body is read: a second uploader is refused. A 1 s grace covers a caller that sends its next request the moment it has
         # read the previous response (the previous request's directory is removed just after its last byte is sent).
         if not _slot.acquire(timeout=BUSY_GRACE_S):
-            return self.fail(503, "busy", {"Retry-After": "5"})
+            self.fail(503, "busy", {"Retry-After": "5"})
+            self.drain()
+            return
         t0 = time.monotonic()
         req = None
         outcome = "error"
@@ -373,8 +508,11 @@ class Handler(BaseHTTPRequestHandler):
             for flag, key in (("--cursor", "cursor"), ("--sheet", "sheet"), ("--pages", "pages"), ("--render", "render"),
                               ("--max-chars", "max_chars")):
                 if q[key]:
-                    argv += [flag, q[key]]
-            result, why = run_extractor(argv, req)
+                    argv.append("%s=%s" % (flag, q[key]))          # one argument: a value that starts with "-" is never read as a flag
+            result, why = run_extractor(argv, req, conn=self.connection)
+            if why == "peer_gone":
+                outcome = "peer_gone"
+                return
             if why == "timeout":
                 result = {"ok": False, "error": "unsafe", "reason": "timeout", "meta": {"kind": q["kind"], "truncated": False, "warnings": []}}
             elif not isinstance(result, dict):
@@ -398,12 +536,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(total))
             self.send_header("Connection", "close")
             self.end_headers()
+            t_send = time.monotonic() + RESPONSE_DEADLINE_S
+            self.connection.settimeout(SOCKET_IDLE_S)
             self.wfile.write(struct.pack(">I", len(hb)) + hb)
             for _, ap, s in files:
                 fd = os.open(ap, os.O_RDONLY | os.O_NOFOLLOW)
                 try:
                     left = s
                     while left > 0:
+                        if time.monotonic() > t_send:
+                            raise OSError("response deadline")
                         b = os.read(fd, min(CHUNK, left))
                         if not b:
                             raise OSError("short file")
@@ -416,7 +558,8 @@ class Handler(BaseHTTPRequestHandler):
             pass                                    # client went away: nothing more to send; cleanup is in finally
         finally:
             if req:
-                shutil.rmtree(req, ignore_errors=True)
+                rm_tree(req)
+            reap_strays()
             _slot.release()
             log("req=%s kind=%s size=%d outcome=%s ms=%d" % (os.path.basename(req or "-"), q.get("kind"), size, outcome,
                                                             int((time.monotonic() - t0) * 1000)))
@@ -469,8 +612,13 @@ def main():
     threading.Thread(target=sweeper, daemon=True).start()
     port = int(os.environ.get("PORT") or "8080")
     bind = os.environ.get("DOCS_BIND") or "::"
-    cls = Server6 if ":" in bind else Server
-    srv = cls((bind, port), Handler)
+    try:
+        srv = (Server6 if ":" in bind else Server)((bind, port), Handler)
+    except OSError as e:
+        if ":" not in bind or bind != "::":
+            raise
+        log("IPv6 unavailable (%s): binding IPv4 0.0.0.0" % e.strerror)
+        srv = Server(("0.0.0.0", port), Handler)
     signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=srv.shutdown, daemon=True).start())
     log("listening on [%s]:%d required_sandbox=%s" % (bind, port, REQUIRED))
     try:

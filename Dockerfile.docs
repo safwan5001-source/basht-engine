@@ -52,6 +52,7 @@ ENV PORT=8080 \
     DOCS_EXTRACTOR=/app/tools/office/safe_extract.py \
     OFFICE_PYTHON=/opt/basht-office/bin/python \
     DOCS_REQUIRE_SANDBOX=seccomp \
+    DOCS_REAP_STRAYS=1 \
     DOCS_TMP_ROOT=/tmp/basht-docs \
     PYTHONDONTWRITEBYTECODE=1
 

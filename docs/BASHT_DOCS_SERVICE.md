@@ -27,9 +27,22 @@ service** with no secret, no volume, no production data and no public domain, by
 `native_write_outside` is allowed at this level). That is why the machine itself carries nothing worth reading: the isolation is
 the machine + seccomp, not Landlock.
 
+**Second honest limit (found by the independent review, not removable while the extractor stays unchanged):** the front, the extractor and the
+sandboxed worker share one uid, and the worker's seccomp list does not deny `kill`. A document that achieves *native code execution* inside the
+worker can therefore (a) kill the front (the container restarts: an availability loss, no data), and (b) while its request is running, try to
+interfere with the extractor parent (whether `/proc/<ppid>/mem` is writable depends on the host kernel's `ptrace_scope`). Mitigations in place:
+the front itself is not dumpable (its memory, environment and fds are unreadable to the worker); every request ends with a kill of its whole
+process group **and** of any same-uid orphan outside it (`DOCS_REAP_STRAYS=1`, container only) before the single slot is released, so
+nothing a document started can watch the next upload; the machine holds no secret and no production data. Possible hardening later (needs a
+change to the extractor's privilege model, outside this scope): run the extractor as root so its built-in uid drop separates it from the
+front, or add `kill/tgkill/tkill` to the worker's deny list.
+
 ## Limits, timeouts, cleanup
-Body ≤ 15,000,000 B (413 from the header; 411 without `Content-Length`/chunked) · receive ≤ 60 s total, 15 s socket idle · one extraction at a
-time (503 `busy`, `Retry-After: 5`, after a 1 s grace; a second uploader's body is never read) · extractor deadline 110 s, **group SIGKILL at
+Body ≤ 15,000,000 B (413 from the header; 411 without `Content-Length`/chunked) · request line + headers ≤ 20 s **total** (a header trickle is dropped), body receive ≤ 60 s **total** (enforced per read, so one byte at a time
+does not extend it), 15 s socket idle, response send ≤ 120 s total · one extraction at a
+time (503 `busy`, `Retry-After: 5`, after a 1 s grace; a refused uploader's body is discarded for ≤ 5 s so the 503 reaches it instead of a reset;
+the caller's `--wait-lock N` is honoured by the client by retrying `busy` for ≤ N s, max 60) · a caller that disconnects mid-extraction
+stops it (the slot is not held for the full deadline) · extractor deadline 110 s, **group SIGKILL at
 120 s** · worker CPU 90 s / 1.5 GiB address space / 200 MiB file / 256 fds · response ≤ 96 MiB · connections ≤ 8 · Railway limits:
 **2 GB RAM, 1 vCPU** (measured peak of the whole suite incl. the hostile corpus on the real machine: 0.40 GB).
 Every request lives in `/tmp/basht-docs/r-<id>` (0700), removed in `finally` (success, refusal, crash, timeout, disconnect); a start-up sweep
@@ -41,7 +54,10 @@ file names, text, bodies (one line per request: id, kind, size, outcome, ms).
 `4-byte BE header length + JSON header + files`. The header is the extractor's JSON result with paths relative to the output dir plus
 `files:[{name,size}]`. Extractor refusals (`corrupt`, `encrypted`, `macro_rejected`, …) are `200` with `ok:false`; HTTP errors mean the
 service could not handle the request. The client (`tools/docs-client/remote_extract.py`) keeps `safe_extract.py`'s command line and result, validates
-every frame (names, sizes, trailing bytes, sha256) and **never falls back to a local parser**: no URL / no answer / bad answer = `engine_unavailable`.
+every frame (names, sizes, trailing bytes, sha256) and **never falls back to a local parser**: no URL / no answer / bad answer = `engine_unavailable`. This holds in the JS wrapper too: any
+non-empty `BASHT_DOCS_URL`, valid or not (a typo such as a missing `http://`), selects the remote layout; a malformed one makes the extractor
+unavailable instead of parsing locally. Limit: up to 400 output files (a 199-sheet workbook is 201). Option values reach the extractor as a single
+`--opt=value` argument, so a sheet named `-Summary` is a value, never a flag.
 
 ## Wiring (engine service)
 * `BASHT_DOCS_URL=http://basht-docs.railway.internal:8080` on the OpenClaw service (a plain variable, **not a secret**) — **in the gateway and in the agents' exec

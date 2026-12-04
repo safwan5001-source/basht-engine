@@ -118,7 +118,9 @@ export function createOfficeExtractor(opts = {}) {
     const v = String(opts.docsUrl ?? process.env.BASHT_DOCS_URL ?? "").trim();
     try { const u = new URL(v); return (u.protocol === "http:" || u.protocol === "https:") && u.hostname && !u.username && !u.password && (u.pathname === "/" || u.pathname === "") && !u.search && !u.hash ? v : ""; } catch { return ""; }
   };
-  const remote = () => docsUrl() !== "";
+  // Remote mode is decided by the variable being SET (any non-empty value), never by it being valid: a malformed URL (a typo such as a missing
+  // scheme) must leave the extractor unavailable, not silently fall back to a local parser at a lower isolation level.
+  const remote = () => String(opts.docsUrl ?? process.env.BASHT_DOCS_URL ?? "").trim() !== "";
   const script = () => opts.script ?? (remote() ? DEFAULT_REMOTE_SCRIPT : DEFAULT_EXTRACTOR_SCRIPT);
   let lastProbe = null;
   const stateDir = () => opts.stateDir ?? (process.env.OPENCLAW_STATE_DIR?.trim() || path.join(os.homedir(), ".openclaw"));
@@ -130,7 +132,7 @@ export function createOfficeExtractor(opts = {}) {
   function officeAvailable() {
     try {
       fs.accessSync(python(), fs.constants.X_OK);
-      if (remote()) return fs.statSync(script()).isFile();             // no worker, no parser here: the service holds them
+      if (remote()) return docsUrl() !== "" && fs.statSync(script()).isFile();   // no worker, no parser here: the service holds them; a malformed URL = unavailable
       const dir = path.dirname(script());
       return fs.statSync(script()).isFile() && fs.statSync(path.join(dir, "worker.py")).isFile();
     } catch { return false; }
