@@ -411,6 +411,9 @@ class Front(unittest.TestCase):
         r = c.getresponse()
         self.assertEqual((r.status, json.loads(r.read())), (200, {"ok": True}))
         self.assertEqual(r.getheader("Server"), "basht-docs", "no software or version banner")
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10)
+        c.request("GET", "/setup/healthz")
+        self.assertEqual(c.getresponse().status, 200, "the repo-root railway.toml healthcheck path is answered")
 
 
 # ====================================================================== the client trusts no frame

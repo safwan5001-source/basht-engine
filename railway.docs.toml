@@ -1,0 +1,11 @@
+# OPTIONAL REFERENCE ONLY — not required and not relied on. PRIMARY wiring: set the service VARIABLE  RAILWAY_DOCKERFILE_PATH=Dockerfile.docs
+# on the basht-docs service (the repo-root railway.toml has no dockerfilePath, so the variable selects the file).
+# Holds NO variables and NO secrets. basht-docs has no volume and no public domain.
+[build]
+builder = "dockerfile"
+dockerfilePath = "Dockerfile.docs"
+
+[deploy]
+healthcheckPath = "/healthz"
+healthcheckTimeout = 60
+restartPolicyType = "on_failure"

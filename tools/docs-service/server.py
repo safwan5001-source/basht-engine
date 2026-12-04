@@ -9,7 +9,7 @@ This file is only the HTTP front. It does NOT parse anything and it contains no 
 check it has (preflight, zip/XML limits, macro/encryption refusal, seccomp + no_new_privs, empty worker environment, rlimits, deadline).
 
 Contract (standard library only):
-  GET  /healthz   -> 200 {"ok": true}                       cheap liveness, spawns nothing
+  GET  /healthz   (alias /setup/healthz, the repo-root railway.toml healthcheck) -> 200 {"ok": true}                       cheap liveness, spawns nothing
   GET  /probe     -> 200 {version, python, imports, ocr, langs, sandbox{level,...}}   the extractor's own --probe (cached 60 s)
   POST /extract?kind=K[&cursor=C][&sheet=S][&pages=A-B][&render=A-B][&ocr=auto|off][&max_chars=N]
        body = the raw file bytes (Content-Length required, at most 15,000,000)
@@ -259,7 +259,7 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ GET
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
-        if path == "/healthz":
+        if path in ("/healthz", "/setup/healthz"):       # the second name is the repo-root railway.toml's healthcheck path
             ok = os.path.isfile(EXTRACTOR) and os.access(OFFICE_PYTHON, os.X_OK)
             return self.send_json(200 if ok else 503, {"ok": ok})
         if path == "/probe":

@@ -294,3 +294,38 @@ test('office documents skill v3: synced fail-soft and only while BASHT_FILES=on,
   assert.match(skill, /^description: "v3\./m, 'skill-sync recognises v3 by this description prefix (backup of older copies)');
   assert.match(skill, /basht-extract <id>/);
 });
+
+// ---------------------------------------------------------------- basht-docs image (private document-reading service)
+test('Dockerfile.docs: separate secret-less machine, unprivileged user, the unchanged extractor, build gate at the required level', () => {
+  const t = dockerfileLines('Dockerfile.docs').join('\n');
+  assert.match(t, /^FROM debian:bookworm-slim$/m);
+  assert.match(t, /^USER docs$/m, 'the front and the extractor run unprivileged');
+  assert.ok(!/^USER root$/m.test(t), 'no root at runtime');
+  assert.match(t, /useradd --system --uid 10001 --gid docs .*--shell \/usr\/sbin\/nologin docs/);
+  assert.ok(!/\bVOLUME\b/.test(t), 'no volume: nothing persists and no production data is reachable');
+  assert.ok(!/^(ENV|ARG)\b.*(KEY|SECRET|TOKEN|PASSWORD|DATABASE|URL)/mi.test(t), 'no secret-like ENV/ARG');
+  assert.ok(!SECRETISH.test(code('Dockerfile.docs')), 'no secret-like name anywhere outside comments');
+  assert.deepEqual([...t.matchAll(/^COPY (?:--chmod=\d+ )?(\S+)/gm)].map((m) => m[1]).sort(),
+    ['tools/docs-service/server.py', 'tools/office', 'tools/office/requirements.txt'].sort(), 'only the extractor, its pins and the front are copied');
+  assert.match(t, /DOCS_REQUIRE_SANDBOX=seccomp/, 'the isolation requirement is explicit (kernel/Landlock does not exist on Railway)');
+  assert.match(t, /OFFICE_REQUIRE_SANDBOX=seccomp \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/safe_extract\.py --selftest/, 'build gate = the extractor self-test');
+  assert.match(t, /echo "\$rep"; exit 1/, 'the report is printed when the gate fails');
+  assert.match(t, /--require-hashes/); assert.match(t, /--only-binary=:all:/); assert.match(t, /pip uninstall -y -q pip setuptools/);
+  assert.ok(!/libreoffice|openclaw|node\b|npm|gosu|sudo/i.test(t.replace(/#.*$/gm, '')), 'no OpenClaw, Node, LibreOffice or privilege tooling in this image');
+  assert.match(t, /^EXPOSE 8080$/m);
+  assert.match(t, /^HEALTHCHECK .*\/healthz/m);
+  assert.match(t, /^ENTRYPOINT \["tini", "--", "python3", "-I", "-S", "\/app\/tools\/docs-service\/server\.py"\]$/m);
+});
+
+test('railway.docs.toml is an optional reference with no variables or secrets; the repo-root healthcheck path is answered by the service', () => {
+  const c = parseToml(read('railway.docs.toml'));
+  assert.equal(c.build.dockerfilePath, 'Dockerfile.docs');
+  assert.equal(c.deploy.healthcheckPath, '/healthz');
+  assert.ok(!('variables' in c), 'no variables in the reference file');
+  assert.ok(!SECRETISH.test(code('railway.docs.toml')));
+  assert.match(read('tools/docs-service/server.py'), /"\/healthz", "\/setup\/healthz"/, 'root railway.toml healthcheck (/setup/healthz) works on this service too');
+});
+
+test('.dockerignore: the docs service tests never ship', () => {
+  assert.match(read('.dockerignore'), /^tools\/docs-service\/tests$/m);
+});
