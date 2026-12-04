@@ -9,14 +9,18 @@ Proves, with the real extractor and a real worker where the host allows it, that
   * the client never trusts a frame (traversal, sizes, trailing bytes, wrong type, sha mismatch) and never falls back to local parsing.
 
     OFFICE_PYTHON=/opt/basht-office/bin/python  python3 -m unittest discover -s tools/docs-service/tests -v
-Run it as an UNPRIVILEGED user (CI does; in a root lab: `setpriv --reuid 65534 --regid 65534 --clear-groups`). The tests that need the
-office venv skip cleanly without OFFICE_PYTHON; the protocol/limit/cleanup/client tests need only python3.
+Two modes, chosen by who runs the tests: as ROOT (a container, a root lab: `sudo -n` in CI) the service runs SPLIT, exactly as in the image (launcher as
+root, front uid 10001, parse uid 10002); as a normal user it runs in the single-process lab mode (DOCS_ALLOW_UNPRIVILEGED=1) and the tests that need the
+uid separation skip. The tests that need the office venv skip cleanly without OFFICE_PYTHON; the protocol/limit/cleanup/client tests need only python3.
 """
+import hashlib
+import hmac
 import http.client
 import http.server
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import struct
@@ -37,9 +41,14 @@ PY = os.environ.get("OFFICE_PYTHON", "")
 OFFICE_SKIP = None
 if not PY or not os.access(PY, os.X_OK):
     OFFICE_SKIP = "OFFICE_PYTHON not set or not executable"
-ROOT_SKIP = "run unprivileged (the service refuses to run as root)" if os.geteuid() == 0 else None
+SPLIT = os.geteuid() == 0                      # as root the service runs split (front uid 10001 / parse uid 10002)
+SPLIT_SKIP = None if SPLIT else "needs root: the uid separation only exists when the launcher runs as root"
+PARSE_UID = 10002
+FRONT_UID = 10001
+TOKEN = secrets.token_urlsafe(40)
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "tools", "docs-client"))
+sys.dont_write_bytecode = True
 sys.path.insert(0, OFFICE_TESTS)
 
 CANARY = {"RAILWAY_TOKEN": "canary-railway-token-1f3a", "DATABASE_URL": "postgres://canary:canary@db/canary",
@@ -64,15 +73,18 @@ class Service:
         self.url = "http://127.0.0.1:%d" % self.port
         env = {"PATH": "/usr/bin:/bin:/usr/local/bin", "LANG": "C.UTF-8", "PORT": str(self.port), "DOCS_BIND": "127.0.0.1",
                "DOCS_EXTRACTOR": extractor or EXTRACTOR, "OFFICE_PYTHON": python or PY or sys.executable,
-               "DOCS_TMP_ROOT": self.req_root, "TMPDIR": tmp, **CANARY}
+               "DOCS_TMP_ROOT": self.req_root, "TMPDIR": tmp, "DOCS_TOKEN": TOKEN, **CANARY}
+        if not SPLIT:
+            env["DOCS_ALLOW_UNPRIVILEGED"] = "1"
         env.update(extra or {})
+        env = {k: v for k, v in env.items() if v is not None}
         self.log = os.path.join(tmp, name + ".log")
         self.fh = open(self.log, "wb")
         self.p = subprocess.Popen([sys.executable, SERVICE], env=env, stdout=self.fh, stderr=subprocess.STDOUT)
         self.wait()
 
     def wait(self):
-        t = time.monotonic() + 15
+        t = time.monotonic() + 60                  # split mode proves its separation (several short probes) before it listens
         while time.monotonic() < t:
             if self.p.poll() is not None:
                 raise RuntimeError("service exited: " + self.logtext())
@@ -115,13 +127,63 @@ class Service:
         self.fh.close()
 
 
-def post(svc, query, body, headers=None, timeout=60):
+def sign_headers(method, target, length, body_sha, token=None, nonce=None, ts=None):
+    ts = str(int(time.time()) if ts is None else ts)
+    nonce = nonce or secrets.token_hex(16)
+    key = (token or TOKEN).encode()
+    mac = hmac.new(key, "\n".join(("basht-docs-v1", method, target, ts, nonce, str(length), body_sha)).encode(), hashlib.sha256).hexdigest()
+    h = {"X-Docs-Auth": "v1:%s:%s:%s" % (ts, nonce, mac)}
+    if method == "POST":
+        h["X-Docs-Body-Sha256"] = body_sha
+    return h
+
+
+def resp_mac(nonce, sha_hex, token=None):
+    return hmac.new((token or TOKEN).encode(), ("basht-docs-v1-resp\n%s\n%s" % (nonce, sha_hex)).encode(), hashlib.sha256).digest()
+
+
+def post(svc, query, body, headers=None, timeout=60, path="/extract", sign=True, token=None):
+    target = path + query
+    h = dict(headers or {})
+    nonce = None
+    if sign:
+        sh = sign_headers("POST", target, len(body), hashlib.sha256(body).hexdigest(), token)
+        nonce = sh["X-Docs-Auth"].split(":")[2]
+        h.update(sh)
     c = http.client.HTTPConnection("127.0.0.1", svc.port, timeout=timeout)
-    c.request("POST", "/extract" + query, body=body, headers=headers or {})
+    c.request("POST", target, body=body, headers=h)
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    post.last_nonce = nonce
+    return r.status, dict(r.getheaders()), data
+
+
+def get(svc, path, timeout=30, sign=True, token=None, headers=None):
+    h = dict(headers or {})
+    if sign:
+        h.update(sign_headers("GET", path, 0, "", token))
+    c = http.client.HTTPConnection("127.0.0.1", svc.port, timeout=timeout)
+    c.request("GET", path, headers=h)
     r = c.getresponse()
     data = r.read()
     c.close()
     return r.status, dict(r.getheaders()), data
+
+
+def raw_head(method, target, length, sha="0" * 64, extra=b""):
+    """A signed request head for the raw-socket tests (partial bodies, trickles). `length` is what the head promises."""
+    h = sign_headers(method, target, length, sha)
+    lines = ["%s %s HTTP/1.0" % (method, target), "Content-Length: %s" % length, "X-Docs-Auth: " + h["X-Docs-Auth"]]
+    if method == "POST":
+        lines.append("X-Docs-Body-Sha256: " + h["X-Docs-Body-Sha256"])
+    return ("\r\n".join(lines) + "\r\n").encode() + extra + b"\r\n"
+
+
+def put_auth(c, method, target, length, sha="0" * 64):
+    h = sign_headers(method, target, length, sha)
+    for k, v in h.items():
+        c.putheader(k, v)
 
 
 def parse_frame(data):
@@ -132,7 +194,7 @@ def parse_frame(data):
     for f in header.get("files", []):
         files[f["name"]] = rest[off:off + f["size"]]
         off += f["size"]
-    assert off == len(rest), "frame has trailing bytes"
+    assert off + 32 == len(rest), "frame has trailing bytes (or no response MAC)"
     return header, files
 
 
@@ -143,22 +205,22 @@ def write_stub(path, body):
 
 
 def client_run(url, src, kind, out, *extra, env=None, py=None):
-    e = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"}
+    e = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "BASHT_DOCS_TOKEN": TOKEN}
     if url is not None:
         e["BASHT_DOCS_URL"] = url
     e.update(env or {})
+    e = {k: v for k, v in e.items() if v is not None}
     p = subprocess.run([py or sys.executable, "-I", CLIENT, src, "--kind", kind, "--out", out, *extra], capture_output=True, timeout=180, env=e)
     assert p.returncode == 0, p.stderr.decode()[-2000:]
     return json.loads(p.stdout)
 
 
 # ====================================================================== protocol, limits, isolation of the front (stub extractors)
-@unittest.skipIf(ROOT_SKIP, ROOT_SKIP or "")
 class Front(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="docs-front-")
-        os.chmod(cls.tmp, 0o755)
+        os.chmod(cls.tmp, 0o1777)                  # the stubs (run as the parse uid in split mode) write their pid files here
         cls.pidfile = os.path.join(cls.tmp, "grandchild.pid")
         corrupt = '{"ok": false, "error": "corrupt", "reason": "corrupt_pdf", "meta": {"kind": "pdf", "truncated": false, "warnings": []}, "sha256": null'
         cls.stub_env = write_stub(os.path.join(cls.tmp, "stub_env.py"), (
@@ -227,7 +289,7 @@ class Front(unittest.TestCase):
         self.assertEqual(st, 200)
         h, _ = parse_frame(data)
         env = h["_env"]
-        self.assertEqual(sorted(env), sorted(["LANG", "LC_ALL", "PATH", "HOME", "TMPDIR", "OFFICE_REQUIRE_SANDBOX"]))
+        self.assertEqual(sorted(env), sorted(["LANG", "LC_ALL", "PATH", "HOME", "TMPDIR", "OFFICE_REQUIRE_SANDBOX", "OFFICE_PYTHON"]))
         for k, v in CANARY.items():
             self.assertNotIn(k, env)
             self.assertNotIn(v, json.dumps(h))
@@ -235,7 +297,7 @@ class Front(unittest.TestCase):
         self.assertTrue(env["TMPDIR"].startswith(s.req_root + os.sep), "its temp space is the per-request directory")
         self.assertTrue(env["HOME"].startswith(s.req_root + os.sep))
         self.assertEqual(h["_cwd"], env["TMPDIR"])
-        self.assertEqual(h["_uid"], os.geteuid())
+        self.assertEqual(h["_uid"], PARSE_UID if SPLIT else os.geteuid(), "split mode: the extractor is NOT the user that holds the token")
         self.assertIn("residue.txt", h["_ls"])
         self.assertEqual(s.leftovers(), [], "the request directory (input, residue) is removed after the response")
         self.assertNotIn("DOCUMENT-TEXT", s.logtext(), "document content is never logged")
@@ -250,25 +312,26 @@ class Front(unittest.TestCase):
         self.assertEqual(st, 400, "unknown query parameters are refused, not ignored")
         for bad in ("audit-hook-only", "none", ""):
             env = {"PATH": "/usr/bin:/bin", "PORT": str(free_port()), "DOCS_BIND": "127.0.0.1", "DOCS_TMP_ROOT": os.path.join(self.tmp, "x"),
-                   "DOCS_REQUIRE_SANDBOX": bad or "audit-hook-only"}
+                   "DOCS_REQUIRE_SANDBOX": bad or "audit-hook-only", "DOCS_TOKEN": TOKEN}
+            if not SPLIT:
+                env["DOCS_ALLOW_UNPRIVILEGED"] = "1"
             p = subprocess.run([sys.executable, SERVICE], env=env, capture_output=True, timeout=20)
             self.assertEqual(p.returncode, 2, "the service does not start with a level below seccomp: " + bad)
 
-    def test_service_refuses_to_run_as_root(self):
-        if os.geteuid() == 0:
-            self.skipTest("already root")
-        # the check is a pure function of the euid; assert the guard exists and is on by default
-        src = open(SERVICE).read()
-        self.assertRegex(src, r'os\.geteuid\(\) == 0 and os\.environ\.get\("DOCS_ALLOW_ROOT"\) != "1"')
-
     def test_service_reads_no_secret_and_no_unlisted_variable(self):
-        src = open(SERVICE).read()
-        names = set(re.findall(r'os\.environ(?:\.get)?\(\s*"([A-Z0-9_]+)"', src)) | set(re.findall(r'os\.environ\[\s*"([A-Z0-9_]+)"', src))
-        self.assertEqual(names, {"DOCS_KILL_AFTER_S", "DOCS_EXTRACTOR", "OFFICE_PYTHON", "DOCS_TMP_ROOT", "DOCS_REQUIRE_SANDBOX",
-                                 "DOCS_ALLOW_TEST_ENV", "DOCS_ALLOW_ROOT", "PORT", "DOCS_BIND", "DOCS_RECEIVE_DEADLINE_S",
-                                 "DOCS_HEADER_DEADLINE_S", "DOCS_RESPONSE_DEADLINE_S", "DOCS_REAP_STRAYS"})
-        for n in names:
+        names, text = set(), ""
+        for f in ("server.py", "launcher.py", "executor.py"):
+            with open(os.path.join(os.path.dirname(SERVICE), f)) as fh:
+                src = fh.read()
+            text += src
+            names |= set(re.findall(r'(?:os\.environ|env)(?:\.get|\.pop)?\(\s*"([A-Z0-9_]+)"', src)) | set(re.findall(r'(?:os\.environ|env)\[\s*"([A-Z0-9_]+)"\](?!\s*=)', src))
+            names |= set(re.findall(r'\("(DOCS_[A-Z_]+_UID)"', src))
+        self.assertEqual(names, {"DOCS_KILL_AFTER_S", "DOCS_EXTRACTOR", "OFFICE_PYTHON", "DOCS_TMP_ROOT", "DOCS_REQUIRE_SANDBOX", "DOCS_VALIDATE_SCRIPT",
+                                 "DOCS_ALLOW_TEST_ENV", "DOCS_ALLOW_UNPRIVILEGED", "DOCS_ALLOW_NO_AUTH", "DOCS_TOKEN", "DOCS_NETNS", "DOCS_FRONT_UID",
+                                 "DOCS_PARSE_UID", "PORT", "DOCS_BIND", "DOCS_RECEIVE_DEADLINE_S", "DOCS_HEADER_DEADLINE_S", "DOCS_RESPONSE_DEADLINE_S"})
+        for n in names - {"DOCS_TOKEN"}:
             self.assertNotRegex(n, r"(?i)token|secret|key|password|credential|database|url")
+        self.assertNotIn("DOCS_REAP_STRAYS", text)
 
     # ---------------------------------------------------------------- request validation and limits
     def test_request_validation(self):
@@ -278,12 +341,8 @@ class Front(unittest.TestCase):
                   "?kind=xlsx&sheet=a%0Ab", "?kind=pdf&cursor"):
             st, _, _ = post(s, q, b"x")
             self.assertEqual(st, 400, q)
-        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10)
-        c.request("GET", "/extract?kind=pdf")
-        self.assertEqual(c.getresponse().status, 404)
-        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10)
-        c.request("POST", "/elsewhere", body=b"x")
-        self.assertEqual(c.getresponse().status, 404)
+        self.assertEqual(get(s, "/extract?kind=pdf")[0], 404)
+        self.assertEqual(post(s, "", b"x", path="/elsewhere")[0], 404)
         self.assertEqual(s.leftovers(), [])
 
     def test_sheet_name_with_arabic_reaches_the_extractor_intact(self):
@@ -299,6 +358,7 @@ class Front(unittest.TestCase):
         c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=20)
         c.putrequest("POST", "/extract?kind=pdf")
         c.putheader("Content-Length", "15000001")
+        put_auth(c, "POST", "/extract?kind=pdf", 15000001)
         c.endheaders()
         r = c.getresponse()
         self.assertEqual(r.status, 413, "15,000,001 is refused from the header, before any byte is read")
@@ -308,6 +368,7 @@ class Front(unittest.TestCase):
             c.putrequest("POST", "/extract?kind=pdf", skip_accept_encoding=True)
             for k, v in hdr.items():
                 c.putheader(k, v)
+            put_auth(c, "POST", "/extract?kind=pdf", "")
             c.endheaders()
             self.assertEqual(c.getresponse().status, 411)
         self.assertEqual(s.leftovers(), [])
@@ -322,7 +383,7 @@ class Front(unittest.TestCase):
     def test_short_upload_and_disconnect_leave_nothing(self):
         s = self.svc(extractor=self.stub_env)
         raw = socket.create_connection(("127.0.0.1", s.port), timeout=10)
-        raw.sendall(b"POST /extract?kind=pdf HTTP/1.0\r\nContent-Length: 100000\r\n\r\n" + b"x" * 10_000)
+        raw.sendall(raw_head("POST", "/extract?kind=pdf", 100000, extra=b"") + b"x" * 10_000)
         raw.shutdown(socket.SHUT_WR)                  # promised 100,000, sent 10,000
         resp = raw.recv(4096)
         raw.close()
@@ -334,7 +395,7 @@ class Front(unittest.TestCase):
     def test_slow_sender_is_cut_off_and_frees_the_slot(self):
         s = self.svc(extractor=self.stub_env)
         raw = socket.create_connection(("127.0.0.1", s.port), timeout=40)
-        raw.sendall(b"POST /extract?kind=pdf HTTP/1.0\r\nContent-Length: 1000\r\n\r\nabc")     # then silence
+        raw.sendall(raw_head("POST", "/extract?kind=pdf", 1000) + b"abc")     # then silence
         t = time.monotonic()
         data = raw.recv(4096)                           # the idle timeout (15 s) closes it
         self.assertLess(time.monotonic() - t, 25)
@@ -390,7 +451,7 @@ class Front(unittest.TestCase):
         """review #2: one byte every second, forever, is cut at the total deadline and frees the single slot."""
         s = self.svc(extractor=self.stub_env, extra={"DOCS_RECEIVE_DEADLINE_S": "3"})
         raw = socket.create_connection(("127.0.0.1", s.port), timeout=30)
-        raw.sendall(b"POST /extract?kind=pdf HTTP/1.0\r\nContent-Length: 1000000\r\n\r\n")
+        raw.sendall(raw_head("POST", "/extract?kind=pdf", 1000000))
         t = time.monotonic()
         closed = None
         try:
@@ -470,17 +531,17 @@ class Front(unittest.TestCase):
         """review #9: a caller that goes away does not keep the extraction slot for the extractor's full deadline."""
         s = self.svc(extractor=self.stub_long)
         raw = socket.create_connection(("127.0.0.1", s.port), timeout=10)
-        raw.sendall(b"POST /extract?kind=pdf HTTP/1.0\r\nContent-Length: 1\r\n\r\nx")
+        raw.sendall(raw_head("POST", "/extract?kind=pdf", 1, sha=hashlib.sha256(b"x").hexdigest()) + b"x")
         time.sleep(1.5)
         raw.close()
         self.assertEqual(s.leftovers(6), [], "request dir (and slot) released within seconds, well before the 12 s the extractor would take")
         self.assertIn("outcome=peer_gone", s.logtext())
 
-    @unittest.skipUnless(os.environ.get("BASHT_DOCS_TEST_REAP") == "1",
-                         "kills same-uid orphans: only in a throwaway container/uid (never on a CI runner or a developer host)")
-    def test_orphans_of_a_request_are_reaped(self):
-        """review #8 (mitigation): code that daemonised out of the process group does not outlive its request (container mode)."""
-        s = self.svc(extractor=self.stub_daemon, extra={"DOCS_REAP_STRAYS": "1"})
+    @unittest.skipIf(SPLIT_SKIP, SPLIT_SKIP or "")
+    def test_orphans_of_a_request_are_killed_by_uid(self):
+        """review #8, solved properly: the parse uid is dedicated, so after EVERY job all of its processes are killed (kill(-1) as that uid), including code
+        that daemonised out of the process group. Nothing else on the host is touched (the launcher only ever signals its own parse uid)."""
+        s = self.svc(extractor=self.stub_daemon)
         st, _, _ = post(s, "?kind=pdf", b"x")
         self.assertEqual(st, 200)
         pid = int(open(self.strayfile).read())
@@ -491,19 +552,10 @@ class Front(unittest.TestCase):
                 with open("/proc/%d/stat" % pid) as fh:
                     f = fh.read().rsplit(")", 1)[1].split()
                 alive = f[0] != "Z"
-                if alive and f[1] != "1":
-                    self.skipTest("this host has a subreaper: the orphan is not a child of init")
             except OSError:
                 alive = False
             time.sleep(0.2)
         self.assertFalse(alive, "the stray process was killed")
-        # and without the switch nothing outside the process group is touched (a shared host / CI runner)
-        s2 = self.svc(extractor=self.stub_daemon)
-        post(s2, "?kind=pdf", b"x")
-        pid2 = int(open(self.strayfile).read())
-        time.sleep(1.5)
-        os.kill(pid2, 0)
-        os.kill(pid2, 9)
 
     def test_a_stray_holding_the_output_pipe_cannot_wedge_the_slot(self):
         s = self.svc(extractor=self.stub_holds_pipe, extra={"DOCS_KILL_AFTER_S": "3"})
@@ -618,14 +670,40 @@ class FakeDocs(http.server.BaseHTTPRequestHandler):
     frame = b""
     status = 200
     ctype = "application/x-basht-docs"
+    mac_mode = "good"                  # good | bad | none | other-nonce | other-token
+    seen = []
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        m = re.fullmatch(r"v1:([0-9]{10}):([0-9a-f]{32}):([0-9a-f]{64})", self.headers.get("X-Docs-Auth", ""))
+        sha = self.headers.get("X-Docs-Body-Sha256", "")
+        want = None
+        if m:
+            ts, nonce, mac = m.groups()
+            want = hmac.new(TOKEN.encode(), "\n".join(("basht-docs-v1", "POST", self.path, ts, nonce, str(len(body)), sha)).encode(), hashlib.sha256).hexdigest()
+        ok = bool(m) and hmac.compare_digest(want, m.group(3)) and sha == hashlib.sha256(body).hexdigest() and abs(time.time() - int(m.group(1))) < 120
+        FakeDocs.seen.append({"path": self.path, "ok": ok, "len": len(body)})
+        if not ok:
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        payload = self.frame
+        if self.ctype.startswith("application/x-basht-docs") and self.status == 200:
+            nonce = m.group(2)
+            if self.mac_mode == "good":
+                payload += resp_mac(nonce, hashlib.sha256(self.frame).hexdigest())
+            elif self.mac_mode == "bad":
+                payload += b"\x01" * 32
+            elif self.mac_mode == "other-nonce":
+                payload += resp_mac("0" * 32, hashlib.sha256(self.frame).hexdigest())
+            elif self.mac_mode == "other-token":
+                payload += resp_mac(nonce, hashlib.sha256(self.frame).hexdigest(), token="x" * 40)
         self.send_response(self.status)
         self.send_header("Content-Type", self.ctype)
-        self.send_header("Content-Length", str(len(self.frame)))
+        self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(self.frame)
+        self.wfile.write(payload)
 
     def log_message(self, *a):
         pass
@@ -781,7 +859,7 @@ class Client(unittest.TestCase):
 
 
 # ====================================================================== the real extractor behind the service
-@unittest.skipIf(OFFICE_SKIP or ROOT_SKIP, OFFICE_SKIP or ROOT_SKIP or "")
+@unittest.skipIf(OFFICE_SKIP, OFFICE_SKIP or "")
 class RealExtractor(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -868,11 +946,9 @@ class RealExtractor(unittest.TestCase):
         self.assertGreaterEqual(len(rep["extract"]), 4)
 
     def test_probe_reports_the_real_level_and_an_unprivileged_worker(self):
-        c = http.client.HTTPConnection("127.0.0.1", self.svc.port, timeout=60)
-        c.request("GET", "/probe")
-        r = c.getresponse()
-        d = json.loads(r.read())
-        self.assertEqual(r.status, 200)
+        status, _, raw = get(self.svc, "/probe", timeout=60)
+        d = json.loads(raw)
+        self.assertEqual(status, 200)
         self.assertTrue(d["python"] and d["imports"])
         self.assertIn(d["sandbox"]["level"], ("seccomp", "kernel"))
         self.assertTrue(d["sandbox"]["noNewPrivs"] and d["sandbox"]["seccomp"])

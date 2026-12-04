@@ -99,6 +99,9 @@ def extractor_env():
     env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"}
     if DOCS_URL:                                   # the service decides the isolation level, not this process
         env["BASHT_DOCS_URL"] = DOCS_URL
+        tok = os.environ.get("BASHT_DOCS_TOKEN", "").strip()     # the client signs its requests with it; absent = the client refuses to send (fail closed)
+        if tok:
+            env["BASHT_DOCS_TOKEN"] = tok
         return env
     v = os.environ.get("OFFICE_REQUIRE_SANDBOX", "").strip()
     if v in ("kernel", "seccomp", "audit-hook-only"):

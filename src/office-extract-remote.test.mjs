@@ -7,6 +7,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { createOfficeExtractor, DEFAULT_REMOTE_SCRIPT } from "./office-extract.js";
 import { createFilesDeps, requiredSandbox } from "./files-wiring.js";
@@ -22,12 +23,29 @@ function frame(header, body = Buffer.alloc(0)) {
   const len = Buffer.alloc(4); len.writeUInt32BE(hb.length);
   return Buffer.concat([len, hb, body]);
 }
+const TOKEN = "t0ken-for-the-fake-service-0123456789abcdefgh";      // 32-256 printable characters, as the real service requires
 let handler = (req, res) => { res.statusCode = 500; res.end(); };
 const seen = [];
+// The fake service verifies the client's request signature the way the real one does (HMAC-SHA256 over method, target, time, nonce, length, body hash)
+// and answers 401 otherwise; its answers are signed with the request's nonce (frame trailer / X-Docs-Mac header).
+const hmac = (data) => crypto.createHmac("sha256", TOKEN).update(data).digest();
 const server = http.createServer((req, res) => {
   const chunks = [];
   req.on("data", (c) => chunks.push(c));
-  req.on("end", () => { seen.push({ method: req.method, url: req.url, bytes: Buffer.concat(chunks).length }); handler(req, res); });
+  req.on("end", () => {
+    const body = Buffer.concat(chunks);
+    const m = /^v1:(\d{10}):([0-9a-f]{32}):([0-9a-f]{64})$/.exec(String(req.headers["x-docs-auth"] ?? ""));
+    const sha = String(req.headers["x-docs-body-sha256"] ?? "");
+    let authOk = false;
+    if (m) {
+      const want = hmac(["basht-docs-v1", req.method, req.url, m[1], m[2], req.method === "POST" ? String(body.length) : "0", req.method === "POST" ? sha : ""].join("\n")).toString("hex");
+      authOk = want === m[3] && (req.method !== "POST" || sha === crypto.createHash("sha256").update(body).digest("hex")) && Math.abs(Date.now() / 1000 - Number(m[1])) < 120;
+    }
+    req.docsNonce = m ? m[2] : "";
+    seen.push({ method: req.method, url: req.url, bytes: body.length, authOk });
+    if (!authOk && !req.headers["x-test-skip-auth"]) { res.statusCode = 401; res.end(); return; }
+    handler(req, res);
+  });
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const url = `http://127.0.0.1:${server.address().port}`;
@@ -36,8 +54,11 @@ test.after(() => server.close());
 const goodHeader = (extra = {}) => ({ ok: true, meta: { kind: "pdf", truncated: false, warnings: ["ocr_used", "evil"], pages: 2 }, derivativePath: "derivative.md",
   csvPaths: [], profilePath: null, rendered: [], files: [{ name: "derivative.md", size: 5 }], sha256: null,
   sandbox: { level: "seccomp", seccomp: true, landlock: null, noNewPrivs: true, dlopenClosed: true, auditHook: true, uid: 10001 }, stats: { elapsed_s: 0.2 }, ...extra });
-const send = (header, body) => (req, res) => { const f = frame(header, body); res.setHeader("Content-Type", "application/x-basht-docs"); res.setHeader("Content-Length", f.length); res.end(f); };
-const ex = (extra = {}) => createOfficeExtractor({ python: py, docsUrl: url, stateDir: tmp, ...extra });
+const signed = (req, f) => Buffer.concat([f, hmac(`basht-docs-v1-resp\n${req.docsNonce}\n${crypto.createHash("sha256").update(f).digest("hex")}`)]);
+const send = (header, body, mangle = (b) => b) => (req, res) => { const f = mangle(signed(req, frame(header, body))); res.setHeader("Content-Type", "application/x-basht-docs"); res.setHeader("Content-Length", f.length); res.end(f); };
+const sendJson = (obj, goodMac = true) => (req, res) => { const b = Buffer.from(JSON.stringify(obj)); res.setHeader("Content-Type", "application/json");
+  res.setHeader("X-Docs-Mac", goodMac ? hmac(`basht-docs-v1-resp\n${req.docsNonce}\n${crypto.createHash("sha256").update(b).digest("hex")}`).toString("hex") : "00".repeat(32)); res.end(b); };
+const ex = (extra = {}) => createOfficeExtractor({ python: py, docsUrl: url, docsToken: TOKEN, stateDir: tmp, ...extra });
 
 test("remote mode: officeAvailable needs no local worker; the result is the service's, reduced to the contract", async () => {
   const e = ex();
@@ -52,6 +73,41 @@ test("remote mode: officeAvailable needs no local worker; the result is the serv
   assert.equal(r.sandbox.level, "seccomp");
   assert.match(seen.at(-1).url, /^\/extract\?kind=pdf/);
   assert.equal(seen.at(-1).bytes, 13, "the raw file bytes are what is sent");
+  assert.equal(seen.at(-1).authOk, true, "every request carries a valid signature");
+});
+
+test("remote mode: no usable token = the extractor is unavailable and NOTHING is sent (fail closed)", async () => {
+  const before = seen.length;
+  for (const tok of ["", "short", "has space in it ".repeat(4)]) {
+    const e = createOfficeExtractor({ python: py, docsUrl: url, docsToken: tok, stateDir: tmp });
+    assert.equal(e.officeAvailable(), false, JSON.stringify(tok));
+    const r = await e.extractFile({ path: input, kind: "pdf", outDir: path.join(tmp, "nt", "out") });
+    assert.deepEqual([r.ok, r.error], [false, "engine_unavailable"]);
+  }
+  assert.equal(seen.length, before, "not one request left this process");
+});
+
+test("remote mode: an answer without the service's signature is refused and commits nothing", async () => {
+  const e = ex();
+  const run = (n) => e.extractFile({ path: input, kind: "pdf", outDir: path.join(tmp, n, "out") });
+  handler = send(goodHeader(), Buffer.from("hello"), (b) => Buffer.concat([b.subarray(0, b.length - 32), Buffer.alloc(32, 1)]));   // wrong trailer
+  let r = await run("m1");
+  assert.deepEqual([r.ok, r.error], [false, "engine_unavailable"]);
+  assert.equal(fs.existsSync(path.join(tmp, "m1", "out")), false);
+  handler = send(goodHeader(), Buffer.from("hello"), (b) => b.subarray(0, b.length - 32));                                         // no trailer
+  r = await run("m2");
+  assert.deepEqual([r.ok, r.error], [false, "engine_unavailable"]);
+  assert.equal(fs.existsSync(path.join(tmp, "m2", "out")), false);
+  handler = send(goodHeader(), Buffer.from("hello"), (b) => { const c = Buffer.from(b); c[c.length - 40] ^= 1; return c; });          // a bit flipped in the body
+  r = await run("m3");
+  assert.deepEqual([r.ok, r.error], [false, "engine_unavailable"]);
+  assert.equal(fs.existsSync(path.join(tmp, "m3", "out")), false);
+  const wrong = createOfficeExtractor({ python: py, docsUrl: url, docsToken: "x".repeat(40), stateDir: tmp });                       // 401 from the service
+  r = await wrong.extractFile({ path: input, kind: "pdf", outDir: path.join(tmp, "m4", "out") });
+  assert.deepEqual([r.ok, r.error], [false, "engine_unavailable"]);
+  const p = await (async () => { handler = sendJson({ python: true, imports: true, ocr: true, langs: [], sandbox: { level: "seccomp" } }, false); return e.probeOffice(); })();
+  assert.notEqual(p.imports, true, "an unsigned probe answer is not believed");
+  assert.equal(e.sandboxLevel(), null);
 });
 
 test("remote mode: busy (503), a refusal, an unreachable service, a malformed frame: closed codes, nothing committed", async () => {
@@ -68,7 +124,7 @@ test("remote mode: busy (503), a refusal, an unreachable service, a malformed fr
   assert.deepEqual([r.ok, r.error], [false, "engine_unavailable"]);
   assert.equal(fs.existsSync(path.join(tmp, "b3", "out")), false);
   assert.equal(fs.existsSync(path.join(tmp, "escape.md")), false);
-  const dead = createOfficeExtractor({ python: py, docsUrl: "http://127.0.0.1:1", stateDir: tmp });
+  const dead = createOfficeExtractor({ python: py, docsUrl: "http://127.0.0.1:1", docsToken: TOKEN, stateDir: tmp });
   r = await dead.extractFile({ path: input, kind: "pdf", outDir: path.join(tmp, "b4", "out") });
   assert.deepEqual([r.ok, r.error], [false, "engine_unavailable"]);
 });
@@ -77,8 +133,8 @@ test("remote mode: the probe reads the SERVICE's level and OCR; until then the c
   const e = ex();
   assert.equal(e.sandboxLevel(), null);
   assert.equal(e.ocrAvailable(), false);
-  handler = (req, res) => { res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify({ version: "1.0.0", python: true, imports: true, ocr: true, langs: ["ara", "eng"],
-    sandbox: { level: "seccomp", seccomp: true, landlock: null, noNewPrivs: true, dlopenClosed: true, auditHook: true, uid: 10001 } })); };
+  handler = sendJson({ version: "1.0.0", python: true, imports: true, ocr: true, langs: ["ara", "eng"],
+    sandbox: { level: "seccomp", seccomp: true, landlock: null, noNewPrivs: true, dlopenClosed: true, auditHook: true, uid: 10001 } });
   const p = await e.probeOffice();
   assert.equal(p.imports, true);
   assert.equal(e.sandboxLevel().level, "seccomp");
@@ -110,10 +166,10 @@ test("required level in the remote layout: seccomp by default, kernel if asked, 
 });
 
 test("wiring: with BASHT_FILES on and a service URL, documents are on only after the SERVICE's probe proves the level", async () => {
-  handler = (req, res) => { res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify({ python: true, imports: true, ocr: false, langs: [],
-    sandbox: { level: "seccomp", seccomp: true, landlock: null, noNewPrivs: true, dlopenClosed: true, uid: 10001 } })); };
+  handler = sendJson({ python: true, imports: true, ocr: false, langs: [],
+    sandbox: { level: "seccomp", seccomp: true, landlock: null, noNewPrivs: true, dlopenClosed: true, uid: 10001 } });
   const state = fs.mkdtempSync(path.join(tmp, "state-"));
-  const deps = createFilesDeps({ env: { BASHT_FILES: "on", BASHT_DOCS_URL: url, OFFICE_PYTHON: py }, stateDir: state, workspaceDir: path.join(tmp, "ws") });
+  const deps = createFilesDeps({ env: { BASHT_FILES: "on", BASHT_DOCS_URL: url, BASHT_DOCS_TOKEN: TOKEN, OFFICE_PYTHON: py }, stateDir: state, workspaceDir: path.join(tmp, "ws") });
   assert.equal(deps.extractor.capabilities().office, false, "off until the probe has reported");
   const t = Date.now() + 10_000;
   while (!deps.extractor.capabilities().office && Date.now() < t) await new Promise((r) => setTimeout(r, 100));

@@ -121,6 +121,9 @@ export function createOfficeExtractor(opts = {}) {
   // Remote mode is decided by the variable being SET (any non-empty value), never by it being valid: a malformed URL (a typo such as a missing
   // scheme) must leave the extractor unavailable, not silently fall back to a local parser at a lower isolation level.
   const remote = () => String(opts.docsUrl ?? process.env.BASHT_DOCS_URL ?? "").trim() !== "";
+  /** The shared secret of the private service (HMAC request signing, docs/BASHT_DOCS_SERVICE.md). Without a usable one no request can succeed, so the
+   *  extractor is unavailable (fail closed) instead of sending anything unauthenticated. 32-256 printable characters, as the service requires. */
+  const docsToken = () => { const t = String(opts.docsToken ?? process.env.BASHT_DOCS_TOKEN ?? "").trim(); return /^[\x21-\x7e]{32,256}$/.test(t) ? t : ""; };
   const script = () => opts.script ?? (remote() ? DEFAULT_REMOTE_SCRIPT : DEFAULT_EXTRACTOR_SCRIPT);
   let lastProbe = null;
   const stateDir = () => opts.stateDir ?? (process.env.OPENCLAW_STATE_DIR?.trim() || path.join(os.homedir(), ".openclaw"));
@@ -132,7 +135,7 @@ export function createOfficeExtractor(opts = {}) {
   function officeAvailable() {
     try {
       fs.accessSync(python(), fs.constants.X_OK);
-      if (remote()) return docsUrl() !== "" && fs.statSync(script()).isFile();   // no worker, no parser here: the service holds them; a malformed URL = unavailable
+      if (remote()) return docsUrl() !== "" && docsToken() !== "" && fs.statSync(script()).isFile();   // no worker, no parser here: the service holds them; a malformed URL = unavailable
       const dir = path.dirname(script());
       return fs.statSync(script()).isFile() && fs.statSync(path.join(dir, "worker.py")).isFile();
     } catch { return false; }
@@ -200,12 +203,12 @@ export function createOfficeExtractor(opts = {}) {
   /** The parent's environment is otherwise empty; the isolation level the OWNER required is passed explicitly (validated), so the worker enforces the
    *  same level the bridge accepted after its probe (Codex P2, PR #3). The parsing worker itself keeps an empty environment. */
   function probeEnv() {
-    return remote() ? { LANG: "C.UTF-8", PATH: "/usr/bin:/bin", BASHT_DOCS_URL: docsUrl() } : { LANG: "C.UTF-8", PATH: "/usr/bin:/bin" };
+    return remote() ? { LANG: "C.UTF-8", PATH: "/usr/bin:/bin", BASHT_DOCS_URL: docsUrl(), BASHT_DOCS_TOKEN: docsToken() } : { LANG: "C.UTF-8", PATH: "/usr/bin:/bin" };
   }
 
   function extractorEnv() {
     const env = { LANG: "C.UTF-8", LC_ALL: "C.UTF-8", PATH: "/usr/bin:/bin" };
-    if (remote()) { env.BASHT_DOCS_URL = docsUrl(); return env; }       // the service decides the isolation level, not this process
+    if (remote()) { env.BASHT_DOCS_URL = docsUrl(); env.BASHT_DOCS_TOKEN = docsToken(); return env; }       // the service decides the isolation level, not this process
     if (["kernel", "seccomp", "audit-hook-only"].includes(opts.requireSandbox)) env.OFFICE_REQUIRE_SANDBOX = opts.requireSandbox;
     return env;
   }

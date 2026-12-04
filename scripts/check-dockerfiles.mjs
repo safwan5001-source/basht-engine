@@ -299,26 +299,29 @@ test('office documents skill v3: synced fail-soft and only while BASHT_FILES=on,
 });
 
 // ---------------------------------------------------------------- basht-docs image (private document-reading service)
-test('Dockerfile.docs: separate secret-less machine, unprivileged user, the unchanged extractor, build gate at the required level', () => {
+test('Dockerfile.docs: separate machine without production data, three identities, the unchanged extractor, build gate at the required level', () => {
   const t = dockerfileLines('Dockerfile.docs').join('\n');
   assert.match(t, /^FROM debian:bookworm-slim$/m);
-  assert.match(t, /^USER docs$/m, 'the front and the extractor run unprivileged');
-  assert.ok(!/^USER root$/m.test(t), 'no root at runtime');
-  assert.match(t, /useradd --system --uid 10001 --gid docs .*--shell \/usr\/sbin\/nologin docs/);
+  assert.ok(!/^USER\b/m.test(t), 'the launcher starts as root and drops the front and every job to their own uids itself: no USER directive, and never a runtime shell');
+  assert.match(t, /useradd --system --uid 10001 --gid docs .*--shell \/usr\/sbin\/nologin docs\b/, 'the HTTP front (holds the token)');
+  assert.match(t, /useradd --system --uid 10002 --gid docsparse .*--shell \/usr\/sbin\/nologin docsparse\b/, 'the parser: another uid, another group');
   assert.ok(!/\bVOLUME\b/.test(t), 'no volume: nothing persists and no production data is reachable');
-  assert.ok(!/^(ENV|ARG)\b.*(KEY|SECRET|TOKEN|PASSWORD|DATABASE|URL)/mi.test(t), 'no secret-like ENV/ARG');
+  assert.ok(!/^(ENV|ARG)\b.*(KEY|SECRET|TOKEN|PASSWORD|DATABASE|URL)/mi.test(t), 'no secret-like ENV/ARG: the token is a Railway variable the owner sets, never in the image');
   assert.ok(!SECRETISH.test(code('Dockerfile.docs')), 'no secret-like name anywhere outside comments');
   assert.deepEqual([...t.matchAll(/^COPY (?:--chmod=\d+ )?(\S+)/gm)].map((m) => m[1]).sort(),
-    ['tools/docs-service/server.py', 'tools/office', 'tools/office/requirements.txt'].sort(), 'only the extractor, its pins and the front are copied');
+    ['skills/basht-office-documents/scripts/office_common.py', 'skills/basht-office-documents/scripts/validate_output.py', 'tools/docs-service/executor.py',
+      'tools/docs-service/launcher.py', 'tools/docs-service/server.py', 'tools/office', 'tools/office/requirements.txt'].sort(),
+    'only the extractor, its pins, the three service files and the two files validate_output needs are copied');
   assert.match(t, /DOCS_REQUIRE_SANDBOX=seccomp/, 'the isolation requirement is explicit (kernel/Landlock does not exist on Railway)');
-  assert.match(t, /DOCS_REAP_STRAYS=1/, 'orphans of a request are reaped in the container');
-  assert.match(t, /OFFICE_REQUIRE_SANDBOX=seccomp \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/safe_extract\.py --selftest/, 'build gate = the extractor self-test');
+  assert.match(t, /DOCS_VALIDATE_SCRIPT=\/app\/skills\/basht-office-documents\/scripts\/validate_output\.py/, 'validate_output runs through the same isolated service');
+  assert.ok(!/DOCS_REAP_STRAYS|DOCS_ALLOW_UNPRIVILEGED|DOCS_ALLOW_NO_AUTH|DOCS_ALLOW_ROOT/.test(t.replace(/#.*$/gm, '')), 'no lab-only switch in the image');
+  assert.match(t, /runuser -u docsparse -- env TMPDIR=\/tmp\/gate OFFICE_REQUIRE_SANDBOX=seccomp \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/safe_extract\.py --selftest/, 'build gate = the extractor self-test, as the PARSER uid');
   assert.match(t, /echo "\$rep"; exit 1/, 'the report is printed when the gate fails');
   assert.match(t, /--require-hashes/); assert.match(t, /--only-binary=:all:/); assert.match(t, /pip uninstall -y -q pip setuptools/);
   assert.ok(!/libreoffice|openclaw|node\b|npm|gosu|sudo/i.test(t.replace(/#.*$/gm, '')), 'no OpenClaw, Node, LibreOffice or privilege tooling in this image');
   assert.match(t, /^EXPOSE 8080$/m);
   assert.match(t, /^HEALTHCHECK .*\/healthz/m);
-  assert.match(t, /^ENTRYPOINT \["tini", "--", "python3", "-I", "-S", "\/app\/tools\/docs-service\/server\.py"\]$/m);
+  assert.match(t, /^ENTRYPOINT \["tini", "--", "python3", "-I", "-S", "\/app\/tools\/docs-service\/launcher\.py"\]$/m);
 });
 
 test('railway.docs.toml is an optional reference with no variables or secrets; the repo-root healthcheck path is answered by the service', () => {

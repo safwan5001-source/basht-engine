@@ -56,9 +56,20 @@ if [ -n "${OFFICE_PYTHON:-}" ] && [ -x "${OFFICE_PYTHON}" ]; then
   # The Node half (src/office-extract.test.mjs) ran above with the same OFFICE_PYTHON.
   step "office extractor: generated hostile corpus, basht-extract, skill scripts (python, office venv)" \
     env OFFICE_PYTHON="$OFFICE_PYTHON" "$OFFICE_PYTHON" -m unittest tools/office/tests/test_*.py
-  # basht-docs: the private document service and its client (real extractor behind the real HTTP front; skips itself when run as root)
-  step "basht-docs service + client: isolation, limits, cleanup, hostile corpus through the service (python, office venv)" \
-    env OFFICE_PYTHON="$OFFICE_PYTHON" "$OFFICE_PYTHON" -m unittest tools/docs-service/tests/test_docs_service.py
+  # basht-docs: the private document service and its client (real extractor behind the real HTTP front). Unprivileged = the single-process lab mode
+  # (auth, protocol, limits, cleanup, validate-in-service, hostile corpus); the root-only separation tests run in the split layout below when this
+  # runner can do it, and always on a real Railway machine before a release (docs/BASHT_DOCS_SERVICE.md).
+  step "basht-docs service + client: auth, limits, cleanup, validate, hostile corpus through the service (python, office venv; unprivileged lab mode)" \
+    bash -c 'cd tools/docs-service/tests && OFFICE_PYTHON="$1" "$1" -m unittest test_docs_service test_docs_hardening' _ "$OFFICE_PYTHON"
+  if [ "$(id -u)" != 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null \
+     && sudo -n -u nobody test -r "$PWD/tools/docs-service/executor.py" && sudo -n -u nobody test -x "$OFFICE_PYTHON"; then
+    step "basht-docs service: SPLIT layout as root (uid separation: front 10001 / parser 10002, no sockets, no reach to the front, supervisor chain)" \
+      sudo -n env OFFICE_PYTHON="$OFFICE_PYTHON" PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp bash -c 'cd tools/docs-service/tests && "$OFFICE_PYTHON" -m unittest test_docs_service test_docs_hardening'
+  elif [ "$(id -u)" = 0 ]; then
+    step "basht-docs service: SPLIT layout as root" bash -c 'cd tools/docs-service/tests && OFFICE_PYTHON="$1" "$1" -m unittest test_docs_service test_docs_hardening' _ "$OFFICE_PYTHON"
+  else
+    skip "basht-docs split-layout tests" "need root (sudo -n) and a repo/venv readable by other users: run them in a container or on Railway (tools/docs-service/run-tests-on-railway.sh)"
+  fi
 else
   skip "office extractor python tests" "set OFFICE_PYTHON to a venv built from tools/office/requirements.txt (docs/BASHT_OFFICE.md)"
 fi

@@ -10,10 +10,12 @@ Standard library only; stdout of the CLI is one JSON object, as before.
 """
 import argparse
 import hashlib
+import hmac
 import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import struct
@@ -22,13 +24,16 @@ import tempfile
 import time
 import urllib.parse
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 KINDS = ("pdf", "docx", "xlsx", "pptx", "xls", "txt", "md", "csv", "json")
 MAX_INPUT = 15_000_000
 MAX_HEADER = 1 << 20
 MAX_RESPONSE = 96 * 1024 * 1024
 CONNECT_TIMEOUT_S = 10.0
 CALL_TIMEOUT_S = 135.0                    # the service kills a stuck extraction at 120 s and answers
+VALIDATE_TIMEOUT_S = 190.0                # a validation includes its own extraction (the service stops it at 170 s)
+MAX_SPEC = 256 * 1024
+TOKEN_RE = re.compile(r"[\x21-\x7e]{32,256}")
 NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,80}(/[A-Za-z0-9._-]{1,80}){0,2}")      # always used with fullmatch (a trailing newline never passes)
 MAX_FILES = 400                                  # the extractor allows 200 sheets: one csv each + derivative + profile + page renders
 
@@ -57,6 +62,35 @@ def base_url():
     if p.scheme not in ("http", "https") or not p.hostname or p.path not in ("", "/") or p.query or p.fragment or p.username:
         return None
     return p
+
+
+def token_key():
+    """The shared secret (env BASHT_DOCS_TOKEN). Without a usable one NOTHING is sent: the service would refuse it anyway and a request must never
+    go out unauthenticated."""
+    t = (os.environ.get("BASHT_DOCS_TOKEN") or "").strip()
+    return t.encode("utf-8") if TOKEN_RE.fullmatch(t) else None
+
+
+def sign(key, method, target, length, body_sha):
+    """-> (X-Docs-Auth value, nonce). HMAC-SHA256 over method, target, time, nonce, length and body hash (docs/BASHT_DOCS_SERVICE.md)."""
+    ts, nonce = str(int(time.time())), secrets.token_hex(16)
+    mac = hmac.new(key, "\n".join(("basht-docs-v1", method, target, ts, nonce, str(length), body_sha)).encode("utf-8"), hashlib.sha256)
+    return "v1:%s:%s:%s" % (ts, nonce, mac.hexdigest()), nonce
+
+
+def response_mac(key, nonce, sha_hex):
+    return hmac.new(key, ("basht-docs-v1-resp\n%s\n%s" % (nonce, sha_hex)).encode("utf-8"), hashlib.sha256).digest()
+
+
+class Hashing:
+    """Reads from a response and hashes everything it returns (the trailer is read from the raw response, so it is not part of the hash)."""
+    def __init__(self, resp):
+        self.resp, self.sha = resp, hashlib.sha256()
+
+    def read(self, n=-1):
+        b = self.resp.read(n)
+        self.sha.update(b)
+        return b
 
 
 def connect(p, timeout):
@@ -170,19 +204,21 @@ def build_query(a):
     return urllib.parse.urlencode(q, quote_via=urllib.parse.quote)
 
 
-def receive(resp, out, kind):
-    """Read the framed response; write the files into a staging dir; return (header, stage). Everything is validated."""
-    (hlen,) = struct.unpack(">I", read_exact(resp, 4))
+def receive(resp, out, key, nonce):
+    """Read the framed response; write the files into a staging dir; return (header, out, stage). Everything is validated, and the response MAC
+    (the service proves it holds the token, for THIS request) is checked BEFORE anything is committed. out=None: a frame without files."""
+    hr = Hashing(resp)
+    (hlen,) = struct.unpack(">I", read_exact(hr, 4))
     if hlen == 0 or hlen > MAX_HEADER:
         raise Fail("engine_unavailable", "bad_response")
     try:
-        header = json.loads(read_exact(resp, hlen).decode("utf-8"))
+        header = json.loads(read_exact(hr, hlen).decode("utf-8"))
     except Exception:
         raise Fail("engine_unavailable", "bad_response")
     if not isinstance(header, dict):
         raise Fail("engine_unavailable", "bad_response")
-    files = header.get("files") if header.get("ok") is True else []
-    if not isinstance(files, list) or len(files) > MAX_FILES:
+    files = header.get("files") if header.get("ok") is True or out is None else []
+    if not isinstance(files, list) or len(files) > MAX_FILES or (out is None and files):
         raise Fail("engine_unavailable", "bad_response")
     total, names = 0, set()
     for f in files:
@@ -193,7 +229,9 @@ def receive(resp, out, kind):
         total += f["size"]
         if total > MAX_RESPONSE:
             raise Fail("engine_unavailable", "bad_response")
-    out, stage = stage_dir(out)
+    stage = None
+    if out is not None:
+        out, stage = stage_dir(out)
     try:
         for f in files:
             dst = os.path.join(stage, f["name"])
@@ -202,19 +240,68 @@ def receive(resp, out, kind):
             try:
                 left = f["size"]
                 while left > 0:
-                    b = resp.read(min(1 << 16, left))
+                    b = hr.read(min(1 << 16, left))
                     if not b:
                         raise Fail("engine_unavailable", "short_response")
                     os.write(fd, b)
                     left -= len(b)
             finally:
                 os.close(fd)
+        trailer = read_exact(resp, 32)
         if resp.read(1):
             raise Fail("engine_unavailable", "bad_response")        # trailing bytes: the frame lied
+        if not hmac.compare_digest(trailer, response_mac(key, nonce, hr.sha.hexdigest())):
+            raise Fail("engine_unavailable", "docs_response_unauthenticated")
     except BaseException:
-        shutil.rmtree(stage, ignore_errors=True)
+        if stage:
+            shutil.rmtree(stage, ignore_errors=True)
         raise
     return header, out, stage
+
+
+def post_body(conn, size, chunks):
+    try:
+        for b in chunks:
+            conn.sock.sendall(b)
+    except OSError:
+        pass                           # the service may refuse (busy / 401) and close before it has read the body: its answer is still readable
+
+
+def fd_chunks(fd, size):
+    body = FdBody(fd, size)
+    while True:
+        b = body.read(1 << 16)
+        if not b:
+            return
+        yield b
+
+
+def call(p, key, target, size, body_sha, chunks, timeout):
+    """One signed POST. -> (conn, resp, nonce). Raises Fail('engine_unavailable', ...) when the service cannot be reached."""
+    auth, nonce = sign(key, "POST", target, size, body_sha)
+    try:
+        conn = connect(p, CONNECT_TIMEOUT_S)
+        conn.connect()
+        conn.sock.settimeout(timeout)
+        conn.putrequest("POST", target, skip_accept_encoding=True)
+        conn.putheader("Content-Type", "application/octet-stream")
+        conn.putheader("Content-Length", str(size))
+        conn.putheader("X-Docs-Body-Sha256", body_sha)
+        conn.putheader("X-Docs-Auth", auth)
+        conn.endheaders()
+        post_body(conn, size, chunks)
+        return conn, conn.getresponse(), nonce
+    except (OSError, http.client.HTTPException):
+        raise Fail("engine_unavailable", "docs_unreachable")
+
+
+def check_status(resp):
+    if resp.status == 503:
+        raise Fail("busy", "busy")
+    if resp.status == 401:
+        raise Fail("engine_unavailable", "docs_auth_failed")
+    if resp.status != 200 or not (resp.getheader("Content-Type") or "").startswith("application/x-basht-docs"):
+        raise Fail("engine_unavailable", "docs_error")
 
 
 def extract(a):
@@ -241,35 +328,16 @@ def extract_once(a):
         p = base_url()
         if p is None:
             raise Fail("engine_unavailable", "docs_service_not_configured")
-        fd, size = open_input(a.input)
+        fd, size = open_input(a.input)                      # a bad INPUT is reported as safe_extract would, before anything about the service
         res["sha256"] = sha256_fd(fd)
+        key = token_key()
+        if key is None:
+            raise Fail("engine_unavailable", "docs_auth_not_configured")
+        conn, resp, nonce = call(p, key, "/extract?" + build_query(a), size, res["sha256"], fd_chunks(fd, size), CALL_TIMEOUT_S)
         try:
-            conn = connect(p, CONNECT_TIMEOUT_S)
-            conn.connect()
-            conn.sock.settimeout(CALL_TIMEOUT_S)
-            conn.putrequest("POST", "/extract?" + build_query(a), skip_accept_encoding=True)
-            conn.putheader("Content-Type", "application/octet-stream")
-            conn.putheader("Content-Length", str(size))
-            conn.endheaders()
-            body = FdBody(fd, size)
+            check_status(resp)
             try:
-                while True:
-                    b = body.read(1 << 16)
-                    if not b:
-                        break
-                    conn.sock.sendall(b)
-            except OSError:
-                pass                       # the service may refuse (busy) and close before it has read the body: its answer is still readable
-            resp = conn.getresponse()
-        except (OSError, http.client.HTTPException):
-            raise Fail("engine_unavailable", "docs_unreachable")
-        try:
-            if resp.status == 503:
-                raise Fail("busy", "busy")
-            if resp.status != 200 or not (resp.getheader("Content-Type") or "").startswith("application/x-basht-docs"):
-                raise Fail("engine_unavailable", "docs_error")
-            try:
-                header, out, stage = receive(resp, a.out or tempfile.mkdtemp(prefix="basht-office-"), kind)
+                header, out, stage = receive(resp, a.out or tempfile.mkdtemp(prefix="basht-office-"), key, nonce)
             except (OSError, http.client.HTTPException):
                 raise Fail("engine_unavailable", "docs_unreachable")
         finally:
@@ -337,28 +405,115 @@ def extract_once(a):
 
 
 def probe():
-    info = {"version": VERSION, "python": False, "imports": False, "ocr": False, "langs": [], "remote": True}
-    p = base_url()
+    info = {"version": VERSION, "python": False, "imports": False, "ocr": False, "langs": [], "remote": True, "auth": False}
+    p, key = base_url(), token_key()
     if p is None:
         return info
+    if key is None:
+        info["reason"] = "docs_auth_not_configured"
+        return info
+    auth, nonce = sign(key, "GET", "/probe", 0, "")
     try:
         conn = connect(p, CONNECT_TIMEOUT_S)
         try:
             conn.connect()
             conn.sock.settimeout(100.0)
-            conn.request("GET", "/probe")
+            conn.putrequest("GET", "/probe", skip_accept_encoding=True)
+            conn.putheader("X-Docs-Auth", auth)
+            conn.endheaders()
             r = conn.getresponse()
             raw = r.read(MAX_HEADER + 1)
         finally:
             conn.close()
         if r.status != 200 or len(raw) > MAX_HEADER:
+            info["reason"] = "docs_auth_failed" if r.status == 401 else "docs_error"
+            return info
+        mac = (r.getheader("X-Docs-Mac") or "").strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", mac) or not hmac.compare_digest(bytes.fromhex(mac), response_mac(key, nonce, hashlib.sha256(raw).hexdigest())):
+            info["reason"] = "docs_response_unauthenticated"
             return info
         d = json.loads(raw.decode("utf-8"))
     except (OSError, http.client.HTTPException, ValueError):
         return info
     if isinstance(d, dict):
-        info.update({k: d.get(k) for k in ("python", "imports", "ocr", "langs", "sandbox") if k in d})
+        info["auth"] = True
+        info.update({k: d.get(k) for k in ("python", "imports", "ocr", "langs", "sandbox", "separation") if k in d})
     return info
+
+
+def validate(a):
+    """validate_output.py's content checks, run INSIDE the service on a copy of the file (same script, --in-service). -> {ok, checks[]} or a refusal.
+    Never validated locally: the reading of the file (zip, openpyxl, python-docx, the extractor) is parsing and happens only there."""
+    wait = max(0.0, min(60.0, float(getattr(a, "wait_lock", 0.0) or 0.0)))
+    t_end = time.monotonic() + wait
+    while True:
+        r = validate_once(a)
+        if r.get("error") != "busy" or time.monotonic() + 2.0 >= t_end:
+            return r
+        time.sleep(2.0)
+
+
+def validate_once(a):
+    fd = None
+    try:
+        if a.kind not in ("xlsx", "docx", "pptx", "pdf", "csv", "md"):
+            raise Fail("unsupported_type", "kind_not_allowed")
+        p = base_url()
+        if p is None:
+            raise Fail("engine_unavailable", "docs_service_not_configured")
+        spec = b""
+        if a.spec:
+            try:
+                with open(a.spec, "rb") as fh:
+                    spec = fh.read(MAX_SPEC + 1)
+            except OSError:
+                raise Fail("unsupported_type", "spec_unreadable")
+            if len(spec) > MAX_SPEC:
+                raise Fail("too_large", "spec_too_large")
+        fd, size = open_input(a.input)
+        h = hashlib.sha256(spec)
+        os.lseek(fd, 0, os.SEEK_SET)
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            h.update(b)
+        os.lseek(fd, 0, os.SEEK_SET)
+        key = token_key()
+        if key is None:
+            raise Fail("engine_unavailable", "docs_auth_not_configured")
+        total = len(spec) + size
+        if total > MAX_INPUT:
+            raise Fail("too_large", "file_too_large")
+
+        def chunks():
+            if spec:
+                yield spec
+            yield from fd_chunks(fd, size)
+        target = "/validate?" + urllib.parse.urlencode([("kind", a.kind), ("spec_len", str(len(spec)))])
+        conn, resp, nonce = call(p, key, target, total, h.hexdigest(), chunks(), VALIDATE_TIMEOUT_S)
+        try:
+            check_status(resp)
+            try:
+                header, _out, _stage = receive(resp, None, key, nonce)
+            except (OSError, http.client.HTTPException):
+                raise Fail("engine_unavailable", "docs_unreachable")
+        finally:
+            conn.close()
+        checks = header.get("checks")
+        if isinstance(checks, list) and all(isinstance(c, dict) and isinstance(c.get("check"), str) and isinstance(c.get("ok"), bool) for c in checks) \
+                and header.get("ok") in (True, False):
+            return {"ok": header["ok"] and all(c["ok"] for c in checks), "checks": [
+                {"check": c["check"][:60], "ok": c["ok"], "detail": str(c.get("detail", ""))[:300]} for c in checks[:60]]}
+        err = header.get("error")
+        return {"ok": False, "error": err if err in CODES else "engine_unavailable", "reason": header.get("reason") if isinstance(header.get("reason"), str) else "internal_error"}
+    except Fail as e:
+        return {"ok": False, "error": e.error, "reason": e.reason}
+    except Exception:
+        return {"ok": False, "error": "engine_unavailable", "reason": "internal_error"}
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def main(argv):
@@ -378,6 +533,8 @@ def main(argv):
     ap.add_argument("--lock", default="")                   # ignored: the service serialises extractions
     ap.add_argument("--wait-lock", type=float, default=0.0)
     ap.add_argument("--probe", action="store_true")
+    ap.add_argument("--validate", action="store_true")      # run validate_output's content checks inside the service (with --spec for the spec file)
+    ap.add_argument("--spec", default="")
     a = ap.parse_args(argv)
     if a.probe:
         print(json.dumps(probe()))
@@ -385,6 +542,10 @@ def main(argv):
     if not a.input or not a.kind:
         ap.print_usage(sys.stderr)
         return 2
+    if a.validate:
+        r = validate(a)
+        print(json.dumps(r, ensure_ascii=False))
+        return 0 if r.get("ok") else 1
     print(json.dumps(extract(a), ensure_ascii=False))
     return 0
 

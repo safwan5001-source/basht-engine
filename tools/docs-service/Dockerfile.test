@@ -12,11 +12,15 @@ RUN apt-get update \
     --only-binary=:all: -r /tmp/basht-office-requirements.txt \
   && /opt/basht-office/bin/python -m pip uninstall -y -q pip setuptools \
   && rm -f /tmp/basht-office-requirements.txt
+# The SAME identities as Dockerfile.docs. The suite runs as ROOT (like the real container: the launcher is root, the front is 10001, every job is 10002),
+# so the split layout, the uid separation and the capability probes are exercised on a real Railway kernel.
 RUN groupadd --system --gid 10001 docs \
   && useradd --system --uid 10001 --gid docs --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin docs \
-  && mkdir -p /tmp/t && chown docs:docs /tmp/t
+  && groupadd --system --gid 10002 docsparse \
+  && useradd --system --uid 10002 --gid docsparse --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin docsparse \
+  && mkdir -p /tmp/t && chmod 1777 /tmp/t
 WORKDIR /app
 COPY tools ./tools
-ENV BASHT_DOCS_TEST_REAP=1 OFFICE_PYTHON=/opt/basht-office/bin/python TMPDIR=/tmp/t HOME=/tmp/t PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore
-USER docs
+COPY skills/basht-office-documents ./skills/basht-office-documents
+ENV OFFICE_PYTHON=/opt/basht-office/bin/python TMPDIR=/tmp/t HOME=/tmp/t PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore
 CMD ["sh", "/app/tools/docs-service/run-tests-on-railway.sh"]

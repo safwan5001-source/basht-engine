@@ -55,7 +55,8 @@ export function createFilesDeps({ env = process.env, stateDir, workspaceDir, ext
   if (ex === undefined) {
     const required = requiredSandbox(env);
     const office = officeFactory({ stateDir, requireSandbox: required, ...(env?.OFFICE_PYTHON?.trim() ? { python: env.OFFICE_PYTHON.trim() } : {}),
-      ...(env?.BASHT_DOCS_URL?.trim() ? { docsUrl: env.BASHT_DOCS_URL.trim() } : {}) });
+      ...(env?.BASHT_DOCS_URL?.trim() ? { docsUrl: env.BASHT_DOCS_URL.trim() } : {}),
+      ...(env?.BASHT_DOCS_TOKEN?.trim() ? { docsToken: env.BASHT_DOCS_TOKEN.trim() } : {}) });
     let probing = null, probedAt = 0;
     const levelOk = () => (SANDBOX_RANK[office.sandboxLevel?.()?.level] ?? -1) >= SANDBOX_RANK[required];
     // the worker's confinement is READ from the extractor (a probe in this environment), never assumed; until it reports the level the
