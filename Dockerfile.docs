@@ -1,0 +1,88 @@
+# BASHT document-reading service (`basht-docs`) — a SEPARATE Railway service, not the OpenClaw container.
+#
+# Purpose: a PDF / Word / Excel / PowerPoint file is hostile input. It is parsed HERE, on its own machine, by the UNCHANGED extractor
+# (tools/office/safe_extract.py + worker.py), behind a small HTTP front (tools/docs-service/server.py). This machine holds NO secret,
+# NO volume and NO production data, and has NO public domain: it is reached only over Railway's private network
+# (http://basht-docs.railway.internal:8080). The OpenClaw service sends the bytes and gets text back; it never runs a parser.
+#
+# Railway wiring (no shell needed): on the NEW service set the variable  RAILWAY_DOCKERFILE_PATH=Dockerfile.docs  (the repo-root
+# railway.toml has no dockerfilePath) and set the service's memory/CPU limits. Do NOT add a volume, a public domain or any secret/token.
+# Building/deploying it is an explicit owner action: docs/BASHT_DOCS_SERVICE.md.
+#
+# Isolation here replaces the `kernel` level the OpenClaw container could not prove on Railway (no Landlock in Railway's kernel):
+# the machine is separate and holds no production data, every extraction runs in a worker that has installed seccomp + no_new_privs + an empty
+# environment + rlimits, and the build FAILS unless the extractor's self-test shows the worker blocked from sockets, subprocesses, fork,
+# dlopen and writes outside its directory (DOCS_REQUIRE_SANDBOX=seccomp; a host below that parses nothing).
+#
+# Three identities (tools/docs-service/launcher.py): a tiny root launcher (no parser, no HTTP; reduced capabilities), the HTTP FRONT as `docs` (uid 10001;
+# the only process that holds the authentication token, received over a private socket, never from an environment or a file) and the PARSER as
+# `docsparse` (uid 10002; the extractor, its worker and validate_output.py): no network of any kind, no unix socket, no ptrace, no way to see or signal
+# the front, a request root it cannot list. The launcher PROVES this at every start and refuses to run otherwise. The token is DOCS_TOKEN, set as a
+# Railway variable ON THE SERVICE by the owner (never baked into the image; the service does not start without it).
+FROM debian:bookworm-slim
+
+# Same OCR layer and private venv as before (docs/BASHT_OFFICE.md): installed ONLY from tools/office/requirements.txt (exact pins, every
+# wheel SHA-256 checked, binary wheels only); pip/setuptools are removed afterwards. Nothing is installed at runtime. No LibreOffice.
+COPY tools/office/requirements.txt /tmp/basht-office-requirements.txt
+RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    tini \
+    python3 \
+    python3-venv \
+    tesseract-ocr \
+    tesseract-ocr-ara \
+    tesseract-ocr-eng \
+    fontconfig \
+    fonts-noto-core \
+  && rm -rf /var/lib/apt/lists/* \
+  && tesseract --list-langs 2>&1 | grep -qx ara \
+  && tesseract --list-langs 2>&1 | grep -qx eng \
+  && python3 -m venv /opt/basht-office \
+  && /opt/basht-office/bin/pip install --no-cache-dir --disable-pip-version-check --no-deps --require-hashes \
+    --only-binary=:all: -r /tmp/basht-office-requirements.txt \
+  && /opt/basht-office/bin/python -I -c "import openpyxl, docx, pptx, xlsxwriter, pypdf, pypdfium2, defusedxml, xlrd, lxml, PIL" \
+  && /opt/basht-office/bin/python -m pip uninstall -y -q pip setuptools \
+  && rm -f /tmp/basht-office-requirements.txt
+
+# Two unprivileged identities with no shared group: the HTTP front and the parser (the launcher is the only root process).
+RUN groupadd --system --gid 10001 docs \
+  && useradd --system --uid 10001 --gid docs --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin docs \
+  && groupadd --system --gid 10002 docsparse \
+  && useradd --system --uid 10002 --gid docsparse --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin docsparse
+
+WORKDIR /app
+# Only the extractor, the three service files and the two skill files validate_output.py needs (tests and the lock tool are excluded by .dockerignore).
+# The engine, the broker, the other skills and every secret-bearing file stay out of this image. Everything is root-owned and not writable by either user.
+COPY tools/office ./tools/office
+COPY tools/docs-service/server.py ./tools/docs-service/server.py
+COPY tools/docs-service/launcher.py ./tools/docs-service/launcher.py
+COPY tools/docs-service/executor.py ./tools/docs-service/executor.py
+COPY skills/basht-office-documents/scripts/validate_output.py ./skills/basht-office-documents/scripts/validate_output.py
+COPY skills/basht-office-documents/scripts/office_common.py ./skills/basht-office-documents/scripts/office_common.py
+
+ENV PORT=8080 \
+    DOCS_EXTRACTOR=/app/tools/office/safe_extract.py \
+    OFFICE_PYTHON=/opt/basht-office/bin/python \
+    DOCS_VALIDATE_SCRIPT=/app/skills/basht-office-documents/scripts/validate_output.py \
+    DOCS_REQUIRE_SANDBOX=seccomp \
+    DOCS_TMP_ROOT=/tmp/basht-docs \
+    PYTHONDONTWRITEBYTECODE=1
+
+# Build gate, offline, as the PARSER's uid: the sandbox must block sockets, subprocesses, fork, dlopen and writes outside its
+# directories, and a generated XLSX/DOCX/PPTX/PDF must extract end to end at the REQUIRED level. The full report is printed on failure.
+# (The separation itself is proved by the launcher at every start: a build machine may not allow setuid.)
+RUN set -eu; \
+    /opt/basht-office/bin/python -I -S -c "import sys; [compile(open(f).read(), f, 'exec') for f in sys.argv[1:]]" \
+      /app/tools/docs-service/server.py /app/tools/docs-service/launcher.py /app/tools/docs-service/executor.py \
+      /app/skills/basht-office-documents/scripts/validate_output.py /app/skills/basht-office-documents/scripts/office_common.py; \
+    mkdir -p /tmp/gate && chown docsparse:docsparse /tmp/gate; \
+    rep="$(runuser -u docsparse -- env TMPDIR=/tmp/gate OFFICE_REQUIRE_SANDBOX=seccomp /opt/basht-office/bin/python -I -S /app/tools/office/safe_extract.py --selftest --python /opt/basht-office/bin/python || true)"; \
+    rm -rf /tmp/gate; \
+    echo "$rep" | grep -q '"ok": true}$' || { echo "extractor self-test FAILED:"; echo "$rep"; exit 1; }
+
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
+  CMD ["python3", "-I", "-S", "-c", "import urllib.request,os,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8080')+'/healthz', timeout=4).status==200 else 1)"]
+
+# Root only for the launcher (it drops the front to uid 10001 and runs every job as uid 10002); there is no other root process and no shell.
+ENTRYPOINT ["tini", "--", "python3", "-I", "-S", "/app/tools/docs-service/launcher.py"]

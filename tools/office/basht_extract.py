@@ -23,8 +23,16 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-import safe_extract  # noqa: E402
+if os.environ.get("BASHT_DOCS_URL", "").strip():
+    # production layout: this process never parses; the private basht-docs service does (docs/BASHT_DOCS_SERVICE.md). Same extract(ns) contract.
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "docs-client"))
+    import remote_extract as safe_extract  # noqa: E402
+else:
+    sys.path.insert(0, HERE)
+    try:
+        import safe_extract  # noqa: E402  (labs only: the production engine image carries no parser)
+    except ImportError:
+        safe_extract = None
 
 ID_RE = re.compile(r"^[0-9a-f]{32}$")
 EXT = {"pdf": "pdf", "txt": "txt", "md": "md", "csv": "csv", "json": "json", "docx": "docx", "xlsx": "xlsx",
@@ -129,6 +137,8 @@ def main(argv):
     os.umask(0o077)
     tmp = None
     try:
+        if safe_extract is None:                  # no BASHT_DOCS_URL and no local parser: nothing is read, fail closed
+            raise Fail("engine_unavailable")
         path, kind = resolve(a.id)
         cursor = norm_cursor(kind, a.cursor, a.sheet)
         if cursor is None:                        # bare row number with --sheet: keep the sheet, ignore the row

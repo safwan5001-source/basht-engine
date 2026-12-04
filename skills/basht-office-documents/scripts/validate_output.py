@@ -1,6 +1,7 @@
 """MANDATORY check before a deliverable is announced. Reopens the file with an independent reader and the safe extractor.
 
     /opt/basht-office/bin/python -I {baseDir}/scripts/validate_output.py <outbox file> [--spec spec.json]
+    ... --in-service   (only the basht-docs service passes this: the content checks run THERE, on a copy of the file; see below)
 
 Checks: the file is in workspace/outbox/<yyyy-mm>/<ascii-id>.<ext>; ZIP integrity (CRC of every part); no VBA,
 ActiveX, embedded OLE objects, macro content types, DTDs or external relationships (hyperlinks excepted); RTL where
@@ -8,6 +9,10 @@ the content is Arabic; XLSX: every formula has a cached value and, with --spec, 
 recomputed here independently; DOCX: Arabic paragraphs/tables are RTL; PPTX: 16:9; finally the safe extractor reads
 it (ok, no hidden content / uncached formulas / external links / DDE) and the spec's key strings are found in it.
 Prints {ok, file, checks:[{check, ok, detail}]} and exits 1 when any check fails: then fix and re-run; never deliver.
+
+Where it runs: with BASHT_DOCS_URL set (production) this machine parses NOTHING: the two checks that need THIS filesystem (in_outbox, not_a_symlink) run
+here, and every other check runs inside the private basht-docs service — the same script, started there by the service with --in-service on a copy of
+the file (tools/docs-client/remote_extract.py --validate does the signed call). If the service cannot be reached the validation FAILS (never a local fallback).
 """
 import json
 import os
@@ -19,7 +24,11 @@ import zipfile
 from decimal import ROUND_HALF_UP, Decimal
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from office_common import EXTRACTOR, OFFICE_PYTHON, extractor_env, has_arabic, is_outbox_path  # noqa: E402
+from office_common import DOCS_URL, EXTRACTOR, EXTS, OFFICE_PYTHON, extractor_env, has_arabic, is_outbox_path  # noqa: E402
+
+# The signed client is the SAME one the reader uses: with BASHT_DOCS_URL, office_common.EXTRACTOR is BASHT_OFFICE_EXTRACTOR or the installed
+# /app/tools/docs-client/remote_extract.py. Never derived from this file's location: the skill is synced into the workspace (/data/workspace/skills/...).
+DOCS_CLIENT = EXTRACTOR
 
 CHECKS = []
 
@@ -161,18 +170,8 @@ def extractor_check(path, ext, spec):
         check("content_round_trip", not miss, "; ".join(m[:30] for m in miss))
 
 
-def main(argv):
-    if not argv or argv[0].startswith("-"):
-        print(__doc__)
-        return 2
-    path = os.path.abspath(argv[0])
-    spec = None
-    if "--spec" in argv:
-        with open(argv[argv.index("--spec") + 1], encoding="utf-8") as fh:
-            spec = json.load(fh)
-    ext = os.path.splitext(path)[1].lower().lstrip(".")
-    check("in_outbox", is_outbox_path(path), "must be workspace/outbox/<yyyy-mm>/<ascii-id>.<ext>")
-    check("not_a_symlink", not os.path.islink(path))
+def content_checks(path, ext, spec):
+    """Everything that READS the file (zip, the independent readers, the safe extractor): runs wherever the parser is allowed to run."""
     if ext in ("xlsx", "docx", "pptx") and zip_checks(path):
         try:
             {"xlsx": lambda: xlsx_checks(path, spec), "docx": lambda: docx_checks(path),
@@ -181,6 +180,60 @@ def main(argv):
             check("independent_reader", False, type(e).__name__ + ": " + str(e)[:120])
     if ext in ("xlsx", "docx", "pptx", "pdf", "csv", "md"):
         extractor_check(path, ext, spec)
+
+
+def remote_checks(path, ext, spec_path):
+    """The content checks inside the basht-docs service. Fails closed: no answer = a failed check, never a local parse."""
+    argv = [OFFICE_PYTHON, "-I", "-S", DOCS_CLIENT, path, "--kind", ext, "--validate", "--wait-lock", "60"]
+    if spec_path:
+        argv += ["--spec", spec_path]
+    try:
+        p = subprocess.run(argv, capture_output=True, timeout=260, env=extractor_env())
+        r = json.loads(p.stdout)
+        got = r["checks"] if isinstance(r, dict) and isinstance(r.get("checks"), list) else None
+    except Exception as e:
+        return check("validated_in_service", False, type(e).__name__)
+    if got is None:
+        return check("validated_in_service", False, str((r or {}).get("reason") or (r or {}).get("error") or "no_answer")[:80])
+    for c in got:
+        check(c["check"], c["ok"], c.get("detail", ""))
+
+
+def option(argv, name):
+    for i, a in enumerate(argv):
+        if a == name and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith(name + "="):
+            return a[len(name) + 1:]
+    return None
+
+
+def main(argv):
+    if not argv or argv[0].startswith("-"):
+        print(__doc__)
+        return 2
+    # --in-service is honoured ONLY inside the basht-docs job (the service sets BASHT_DOCS_IN_SERVICE=1 for validate jobs and nowhere else), so an
+    # agent on the engine cannot add the flag to make this machine parse the file itself.
+    in_service = "--in-service" in argv and os.environ.get("BASHT_DOCS_IN_SERVICE") == "1"
+    path = os.path.abspath(argv[0])
+    spec_path = option(argv, "--spec")
+    spec = None
+    if spec_path:
+        with open(spec_path, encoding="utf-8") as fh:
+            spec = json.load(fh)
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    if in_service:
+        ext = (option(argv, "--kind") or ext)
+    if not in_service:                      # these two need the real outbox on the machine that owns it; the service holds a scratch copy
+        check("in_outbox", is_outbox_path(path), "must be workspace/outbox/<yyyy-mm>/<ascii-id>.<ext>")
+        check("not_a_symlink", not os.path.islink(path))
+    if DOCS_URL and not in_service:
+        if ext in EXTS and all(c["ok"] for c in CHECKS):
+            remote_checks(path, ext, spec_path)
+    elif in_service or os.path.isfile(EXTRACTOR):
+        content_checks(path, ext, spec)
+    else:                                   # an engine without the service and without a local parser: nothing may parse the file here
+        check("no_parser_here", False, "set BASHT_DOCS_URL (validation runs in the isolated service); this machine has no parser")
     ok = all(c["ok"] for c in CHECKS)
     print(json.dumps({"ok": ok, "file": path, "checks": CHECKS}, ensure_ascii=False))
     return 0 if ok else 1

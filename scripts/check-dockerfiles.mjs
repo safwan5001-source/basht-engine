@@ -259,9 +259,10 @@ test('Claude CLI is pinned and uses private persistent configuration without cha
   assert.ok(!/claude auth login|--set-default/.test(code('entrypoint.sh')));
 });
 
-test('office layer: OCR + a hash-locked venv, nothing resolved at runtime, no LibreOffice, extractor self-test at build', () => {
+test('office layer: a hash-locked venv for the WRITERS only; no OCR, no extractor, no worker, no self-test in the OpenClaw image (reading is the basht-docs service)', () => {
   const t = dockerfileLines('Dockerfile').join('\n');
-  for (const pkg of ['python3-venv', 'tesseract-ocr', 'tesseract-ocr-ara', 'tesseract-ocr-eng']) assert.match(t, new RegExp(`\\b${pkg}\\b`));
+  assert.match(t, /\bpython3-venv\b/);
+  assert.ok(!/tesseract/i.test(t), 'no OCR engine in the OpenClaw image: reading documents happens in basht-docs');
   assert.ok(!/libreoffice|soffice|unoconv/i.test(t), 'no LibreOffice (docs/BASHT_OFFICE.md, O-D2)');
   assert.match(t, /^COPY tools\/office\/requirements\.txt /m);
   assert.match(t, /python3 -m venv \/opt\/basht-office/);
@@ -271,10 +272,12 @@ test('office layer: OCR + a hash-locked venv, nothing resolved at runtime, no Li
   assert.equal((t.match(/pip install/g) ?? []).length, 1, 'exactly one pip install in the image');
   assert.match(t, /pip uninstall -y -q pip setuptools/, 'the venv cannot install anything later');
   assert.match(t, /import openpyxl, docx, pptx, xlsxwriter, pypdf, pypdfium2, defusedxml, xlrd, lxml, PIL/, 'build-time import check');
-  assert.match(t, /^COPY tools\/office \.\/tools\/office$/m);
+  assert.match(t, /^COPY tools\/docs-client \.\/tools\/docs-client$/m, 'the service client ships');
+  assert.match(t, /^COPY tools\/office\/basht_extract\.py \.\/tools\/office\/basht_extract\.py$/m);
+  assert.ok(!/^COPY tools\/office \.\/tools\/office$/m.test(t), 'the whole extractor directory is NOT copied');
+  assert.ok(!/safe_extract|worker\.py|--selftest/.test(t), 'no extractor, worker or self-test in this image');
   assert.match(t, /^COPY --chmod=755 tools\/office\/basht-extract \/usr\/local\/bin\/basht-extract$/m, 'basht-extract on PATH');
   assert.match(read('tools/office/basht-extract'), /^exec \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/basht_extract\.py "\$@"$/m);
-  assert.match(t, /USER openclaw\n(?:RUN .*\n)*RUN \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/safe_extract\.py --selftest/, 'self-test runs as the runtime user');
   const ig = read('.dockerignore').split('\n').map((l) => l.trim());
   assert.ok(ig.includes('tools/office/tests'), 'extractor tests never ship');
   // every requirement line is pinned with at least one sha256
@@ -293,4 +296,43 @@ test('office documents skill v3: synced fail-soft and only while BASHT_FILES=on,
   assert.match(skill, /^name: basht-office-documents$/m);
   assert.match(skill, /^description: "v3\./m, 'skill-sync recognises v3 by this description prefix (backup of older copies)');
   assert.match(skill, /basht-extract <id>/);
+});
+
+// ---------------------------------------------------------------- basht-docs image (private document-reading service)
+test('Dockerfile.docs: separate machine without production data, three identities, the unchanged extractor, build gate at the required level', () => {
+  const t = dockerfileLines('Dockerfile.docs').join('\n');
+  assert.match(t, /^FROM debian:bookworm-slim$/m);
+  assert.ok(!/^USER\b/m.test(t), 'the launcher starts as root and drops the front and every job to their own uids itself: no USER directive, and never a runtime shell');
+  assert.match(t, /useradd --system --uid 10001 --gid docs .*--shell \/usr\/sbin\/nologin docs\b/, 'the HTTP front (holds the token)');
+  assert.match(t, /useradd --system --uid 10002 --gid docsparse .*--shell \/usr\/sbin\/nologin docsparse\b/, 'the parser: another uid, another group');
+  assert.ok(!/\bVOLUME\b/.test(t), 'no volume: nothing persists and no production data is reachable');
+  assert.ok(!/^(ENV|ARG)\b.*(KEY|SECRET|TOKEN|PASSWORD|DATABASE|URL)/mi.test(t), 'no secret-like ENV/ARG: the token is a Railway variable the owner sets, never in the image');
+  assert.ok(!SECRETISH.test(code('Dockerfile.docs')), 'no secret-like name anywhere outside comments');
+  assert.deepEqual([...t.matchAll(/^COPY (?:--chmod=\d+ )?(\S+)/gm)].map((m) => m[1]).sort(),
+    ['skills/basht-office-documents/scripts/office_common.py', 'skills/basht-office-documents/scripts/validate_output.py', 'tools/docs-service/executor.py',
+      'tools/docs-service/launcher.py', 'tools/docs-service/server.py', 'tools/office', 'tools/office/requirements.txt'].sort(),
+    'only the extractor, its pins, the three service files and the two files validate_output needs are copied');
+  assert.match(t, /DOCS_REQUIRE_SANDBOX=seccomp/, 'the isolation requirement is explicit (kernel/Landlock does not exist on Railway)');
+  assert.match(t, /DOCS_VALIDATE_SCRIPT=\/app\/skills\/basht-office-documents\/scripts\/validate_output\.py/, 'validate_output runs through the same isolated service');
+  assert.ok(!/DOCS_REAP_STRAYS|DOCS_ALLOW_UNPRIVILEGED|DOCS_ALLOW_NO_AUTH|DOCS_ALLOW_ROOT/.test(t.replace(/#.*$/gm, '')), 'no lab-only switch in the image');
+  assert.match(t, /runuser -u docsparse -- env TMPDIR=\/tmp\/gate OFFICE_REQUIRE_SANDBOX=seccomp \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/safe_extract\.py --selftest/, 'build gate = the extractor self-test, as the PARSER uid');
+  assert.match(t, /echo "\$rep"; exit 1/, 'the report is printed when the gate fails');
+  assert.match(t, /--require-hashes/); assert.match(t, /--only-binary=:all:/); assert.match(t, /pip uninstall -y -q pip setuptools/);
+  assert.ok(!/libreoffice|openclaw|node\b|npm|gosu|sudo/i.test(t.replace(/#.*$/gm, '')), 'no OpenClaw, Node, LibreOffice or privilege tooling in this image');
+  assert.match(t, /^EXPOSE 8080$/m);
+  assert.match(t, /^HEALTHCHECK .*\/healthz/m);
+  assert.match(t, /^ENTRYPOINT \["tini", "--", "python3", "-I", "-S", "\/app\/tools\/docs-service\/launcher\.py"\]$/m);
+});
+
+test('railway.docs.toml is an optional reference with no variables or secrets; the repo-root healthcheck path is answered by the service', () => {
+  const c = parseToml(read('railway.docs.toml'));
+  assert.equal(c.build.dockerfilePath, 'Dockerfile.docs');
+  assert.equal(c.deploy.healthcheckPath, '/healthz');
+  assert.ok(!('variables' in c), 'no variables in the reference file');
+  assert.ok(!SECRETISH.test(code('railway.docs.toml')));
+  assert.match(read('tools/docs-service/server.py'), /"\/healthz", "\/setup\/healthz"/, 'root railway.toml healthcheck (/setup/healthz) works on this service too');
+});
+
+test('.dockerignore: the docs service tests never ship', () => {
+  assert.match(read('.dockerignore'), /^tools\/docs-service\/tests$/m);
 });

@@ -23,3 +23,6 @@ tools/office/lock_requirements.py
 
 # basht-hq plugin tests never ship
 plugins/basht-hq/test
+
+# basht-docs service: its tests never ship (only server.py is copied)
+tools/docs-service/tests
