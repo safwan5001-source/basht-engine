@@ -1067,19 +1067,52 @@ def selftest(python):
                 except OSError:
                     pass
         report["extract"] = {}
-        for kind, (path, needle) in sorted(r.get("fixtures", {}).items()):
-            ns = argparse.Namespace(input=path, kind=kind, out=os.path.join(tmp, "o-" + kind), cursor="",
+        # Two separate questions, never mixed (Railway build, 2026-12-04: landlock is absent there, so every extraction was refused
+        # and the whole self-test failed although every blocking check had passed):
+        #  1) does parsing WORK end to end?  Asked at the level THIS host really gives (the real, observed level; nothing is claimed
+        #     beyond it, and the report says which level it was). The host's capability is not what is being tested.
+        #  2) is the requirement ENFORCED?  Asked with the product's own requirement (OFFICE_REQUIRE_SANDBOX, default "kernel"):
+        #     a host below it must refuse every document (engine_unavailable), a host at or above it must parse. Fail-closed is a
+        #     property checked here, not weakened here. The runtime still requires "kernel" before it opens any document.
+        have = (report["level"] or {}).get("level")
+        saved = os.environ.get("OFFICE_REQUIRE_SANDBOX")
+
+        def run_extract(kind, path, tag):
+            ns = argparse.Namespace(input=path, kind=kind, out=os.path.join(tmp, tag + kind), cursor="",
                                     quarantine="", python=python, max_chars=LIMITS["max_chars"], ocr="auto",
                                     render="", lock=os.path.join(tmp, "lock"), wait_lock=0)
             STATS.clear()
-            x = extract(ns)
-            good = bool(x.get("ok"))
-            if good:
-                with open(x["derivativePath"], encoding="utf-8") as fh:
-                    good = needle in fh.read()
-            report["extract"][kind] = {"ok": good, "error": x.get("error"), "s": x["stats"].get("elapsed_s")}
-            ok = ok and good
+            return extract(ns)
+
+        try:
+            if have in SANDBOX_RANK:
+                os.environ["OFFICE_REQUIRE_SANDBOX"] = have
+            for kind, (path, needle) in sorted(r.get("fixtures", {}).items()):
+                x = run_extract(kind, path, "o-")
+                good = bool(x.get("ok"))
+                if good:
+                    with open(x["derivativePath"], encoding="utf-8") as fh:
+                        good = needle in fh.read()
+                report["extract"][kind] = {"ok": good, "error": x.get("error"), "s": x["stats"].get("elapsed_s")}
+                ok = ok and good
+        finally:
+            if saved is None:
+                os.environ.pop("OFFICE_REQUIRE_SANDBOX", None)
+            else:
+                os.environ["OFFICE_REQUIRE_SANDBOX"] = saved
         ok = ok and len(report["extract"]) >= 4
+        need = required_sandbox()
+        should_parse = have in SANDBOX_RANK and SANDBOX_RANK[have] >= SANDBOX_RANK[need]
+        gate = {"required": need, "observed": have, "documents_enabled_here": bool(should_parse)}
+        fixtures = sorted(r.get("fixtures", {}).items())
+        if fixtures:
+            kind, (path, _needle) = fixtures[0]
+            x = run_extract(kind, path, "g-")
+            gate["enforced"] = bool(x.get("ok")) if should_parse else (not x.get("ok") and x.get("error") == "engine_unavailable")
+        else:
+            gate["enforced"] = False
+        report["gate"] = gate
+        ok = ok and gate["enforced"]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     report["ok"] = bool(ok)

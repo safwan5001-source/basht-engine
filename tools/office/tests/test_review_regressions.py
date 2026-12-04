@@ -107,6 +107,25 @@ class ReviewRegressions(unittest.TestCase):
         self.assertFalse([f for f in os.listdir(tempfile.gettempdir()) if f.startswith(os.path.basename(marker))])
         sys.stderr.write("\n[sandbox here] %s\n" % json.dumps(lvl))
 
+    def test_selftest_checks_enforcement_not_the_hosts_capability(self):
+        """Railway build 2026-12-04: no landlock there, so every extraction was refused and the build self-test failed although all the
+        blocking checks passed. The self-test now asks two separate questions: parsing works at the host's REAL level, and the
+        requirement (default "kernel") is ENFORCED (a host below it refuses every document, a host at or above it parses)."""
+        weak = {"BASHT_OFFICE_NO_KERNEL_SANDBOX": "1", "PATH": "/usr/bin:/bin"}
+        for need, enabled in (("kernel", False), ("seccomp", False), ("audit-hook-only", True)):
+            with self.subTest(required=need):
+                p = subprocess.run([PY, "-I", "-S", EXTRACTOR, "--selftest", "--python", PY], capture_output=True, timeout=200,
+                                   env={**weak, "OFFICE_REQUIRE_SANDBOX": need})
+                rep = json.loads(p.stdout)
+                self.assertEqual(rep["level"]["level"], "audit-hook-only")
+                self.assertEqual(rep["gate"], {"required": need, "observed": "audit-hook-only",
+                                               "documents_enabled_here": enabled, "enforced": True})
+                self.assertTrue(all(v["ok"] for v in rep["extract"].values()), "parsing itself works at the real level")
+                self.assertEqual((p.returncode, rep["ok"]), (0, True))
+        p = subprocess.run([PY, "-I", "-S", EXTRACTOR, "--selftest", "--python", PY], capture_output=True, timeout=200)
+        rep = json.loads(p.stdout)
+        self.assertEqual(rep["gate"]["required"], "kernel", "the default requirement is never lowered by the self-test")
+
     def test_unconfined_host_is_reported_never_claimed(self):
         p = subprocess.run([PY, "-I", "-S", EXTRACTOR, "--selftest", "--python", PY], capture_output=True, timeout=200,
                            env={"BASHT_OFFICE_NO_KERNEL_SANDBOX": "1", "PATH": "/usr/bin:/bin"})
