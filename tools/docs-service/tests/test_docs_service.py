@@ -1,0 +1,705 @@
+"""basht-docs: the private document service and its engine-side client.
+
+Proves, with the real extractor and a real worker where the host allows it, that
+  * the service reads documents exactly as the local extractor did (the whole hostile corpus, byte-equal derivatives);
+  * the processing is isolated: scrubbed environment (no secret of the service reaches the extractor), seccomp-level worker that blocks
+    network / subprocess / write-outside (the extractor's own self-test), a host that cannot prove the level parses NOTHING, no root;
+  * limits hold: body size, slow/short uploads, one extraction at a time (busy), a hard kill of the whole process group;
+  * every request directory is gone afterwards (success, refusal, crash, timeout, disconnect), leftovers are swept at start-up;
+  * the client never trusts a frame (traversal, sizes, trailing bytes, wrong type, sha mismatch) and never falls back to local parsing.
+
+    OFFICE_PYTHON=/opt/basht-office/bin/python  python3 -m unittest discover -s tools/docs-service/tests -v
+Run it as an UNPRIVILEGED user (CI does; in a root lab: `setpriv --reuid 65534 --regid 65534 --clear-groups`). The tests that need the
+office venv skip cleanly without OFFICE_PYTHON; the protocol/limit/cleanup/client tests need only python3.
+"""
+import http.client
+import http.server
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SERVICE = os.path.join(os.path.dirname(HERE), "server.py")
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+CLIENT = os.path.join(ROOT, "tools", "docs-client", "remote_extract.py")
+EXTRACTOR = os.path.join(ROOT, "tools", "office", "safe_extract.py")
+OFFICE_TESTS = os.path.join(ROOT, "tools", "office", "tests")
+PY = os.environ.get("OFFICE_PYTHON", "")
+OFFICE_SKIP = None
+if not PY or not os.access(PY, os.X_OK):
+    OFFICE_SKIP = "OFFICE_PYTHON not set or not executable"
+ROOT_SKIP = "run unprivileged (the service refuses to run as root)" if os.geteuid() == 0 else None
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "tools", "docs-client"))
+sys.path.insert(0, OFFICE_TESTS)
+
+CANARY = {"RAILWAY_TOKEN": "canary-railway-token-1f3a", "DATABASE_URL": "postgres://canary:canary@db/canary",
+          "OPENAI_API_KEY": "canary-openai-key-77aa", "BASHT_DOCS_SECRET": "canary-docs-secret"}
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class Service:
+    """The real server.py as a subprocess, with the secrets a careless deployment might leak sitting in its environment."""
+
+    def __init__(self, tmp, extractor=None, python=None, extra=None, name="svc"):
+        self.tmp = tmp
+        self.req_root = os.path.join(tmp, name + "-req")
+        self.port = free_port()
+        self.url = "http://127.0.0.1:%d" % self.port
+        env = {"PATH": "/usr/bin:/bin:/usr/local/bin", "LANG": "C.UTF-8", "PORT": str(self.port), "DOCS_BIND": "127.0.0.1",
+               "DOCS_EXTRACTOR": extractor or EXTRACTOR, "OFFICE_PYTHON": python or PY or sys.executable,
+               "DOCS_TMP_ROOT": self.req_root, "TMPDIR": tmp, **CANARY}
+        env.update(extra or {})
+        self.log = os.path.join(tmp, name + ".log")
+        self.fh = open(self.log, "wb")
+        self.p = subprocess.Popen([sys.executable, SERVICE], env=env, stdout=self.fh, stderr=subprocess.STDOUT)
+        self.wait()
+
+    def wait(self):
+        t = time.monotonic() + 15
+        while time.monotonic() < t:
+            if self.p.poll() is not None:
+                raise RuntimeError("service exited: " + self.logtext())
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+                c.request("GET", "/healthz")
+                r = c.getresponse()
+                r.read()
+                c.close()
+                if r.status in (200, 503):
+                    return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("service did not start: " + self.logtext())
+
+    def logtext(self):
+        self.fh.flush()
+        with open(self.log, "rb") as fh:
+            return fh.read().decode("utf-8", "replace")
+
+    def leftovers(self, wait=5.0):
+        """What is left in the request root. The response is sent before the request dir is removed (`finally`), so look for up to `wait` s."""
+        end = time.monotonic() + wait
+        while True:
+            try:
+                left = sorted(os.listdir(self.req_root))
+            except OSError:
+                left = []
+            if not left or time.monotonic() >= end:
+                return left
+            time.sleep(0.1)
+
+    def stop(self):
+        if self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(5)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+        self.fh.close()
+
+
+def post(svc, query, body, headers=None, timeout=60):
+    c = http.client.HTTPConnection("127.0.0.1", svc.port, timeout=timeout)
+    c.request("POST", "/extract" + query, body=body, headers=headers or {})
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r.status, dict(r.getheaders()), data
+
+
+def parse_frame(data):
+    (n,) = struct.unpack(">I", data[:4])
+    header = json.loads(data[4:4 + n].decode("utf-8"))
+    rest = data[4 + n:]
+    files, off = {}, 0
+    for f in header.get("files", []):
+        files[f["name"]] = rest[off:off + f["size"]]
+        off += f["size"]
+    assert off == len(rest), "frame has trailing bytes"
+    return header, files
+
+
+def write_stub(path, body):
+    with open(path, "w") as fh:
+        fh.write("import json, os, sys, time\n" + body)
+    return path
+
+
+def client_run(url, src, kind, out, *extra, env=None, py=None):
+    e = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"}
+    if url is not None:
+        e["BASHT_DOCS_URL"] = url
+    e.update(env or {})
+    p = subprocess.run([py or sys.executable, "-I", CLIENT, src, "--kind", kind, "--out", out, *extra], capture_output=True, timeout=180, env=e)
+    assert p.returncode == 0, p.stderr.decode()[-2000:]
+    return json.loads(p.stdout)
+
+
+# ====================================================================== protocol, limits, isolation of the front (stub extractors)
+@unittest.skipIf(ROOT_SKIP, ROOT_SKIP or "")
+class Front(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="docs-front-")
+        os.chmod(cls.tmp, 0o755)
+        cls.pidfile = os.path.join(cls.tmp, "grandchild.pid")
+        corrupt = '{"ok": false, "error": "corrupt", "reason": "corrupt_pdf", "meta": {"kind": "pdf", "truncated": false, "warnings": []}, "sha256": null'
+        cls.stub_env = write_stub(os.path.join(cls.tmp, "stub_env.py"), (
+            "open(os.path.join(os.getcwd(), 'residue.txt'), 'w').write(open(sys.argv[1], 'rb').read().decode('latin1'))\n"
+            "d = {'ok': False, 'error': 'corrupt', 'reason': 'corrupt_pdf', 'meta': {'kind': 'pdf', 'truncated': False, 'warnings': []}, 'sha256': None,\n"
+            "     '_env': dict(os.environ), '_argv': sys.argv[1:], '_cwd': os.getcwd(), '_uid': os.getuid(), '_ls': sorted(os.listdir(os.getcwd()))}\n"
+            "print(json.dumps(d))\n"))
+        cls.stub_sleep = write_stub(os.path.join(cls.tmp, "stub_sleep.py"), (
+            "import subprocess\n"
+            "g = subprocess.Popen(['/bin/sleep', '300'])\n"
+            "open(%r, 'w').write(str(g.pid))\n"
+            "time.sleep(300)\n" % cls.pidfile))
+        cls.stub_slow = write_stub(os.path.join(cls.tmp, "stub_slow.py"), (
+            "time.sleep(2.5)\n"
+            "print(%r + '}')\n" % corrupt))
+        cls.stub_crash = write_stub(os.path.join(cls.tmp, "stub_crash.py"), (
+            "open(os.path.join(os.getcwd(), 'half-written.bin'), 'wb').write(b'x' * 1000)\n"
+            "sys.exit(1)\n"))
+        cls.stub_escape = write_stub(os.path.join(cls.tmp, "stub_escape.py"), (
+            "out = sys.argv[sys.argv.index('--out') + 1]\n"
+            "os.makedirs(out, exist_ok=True)\n"
+            "mode = open(%r).read().strip() if os.path.exists(%r) else 'abs'\n"
+            "if mode == 'abs':\n"
+            "    p = '/etc/hostname'\n"
+            "else:\n"
+            "    p = os.path.join(out, 'link.md'); os.symlink('/etc/hostname', p)\n"
+            "print(json.dumps({'ok': True, 'meta': {'kind': 'pdf'}, 'derivativePath': p, 'csvPaths': [], 'profilePath': None, 'rendered': [], 'sha256': None}))\n"
+            % (os.path.join(cls.tmp, "escape-mode"), os.path.join(cls.tmp, "escape-mode"))))
+        cls.services = []
+
+    @classmethod
+    def tearDownClass(cls):
+        for s in cls.services:
+            s.stop()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def svc(self, **kw):
+        s = Service(self.tmp, name="s%d" % len(self.services), **kw)
+        self.services.append(s)
+        return s
+
+    # ---------------------------------------------------------------- environment, uid, residue
+    def test_extractor_gets_a_scrubbed_environment_and_leaves_no_residue(self):
+        s = self.svc(extractor=self.stub_env, extra={"DOCS_REQUIRE_SANDBOX": "seccomp"})
+        marker = b"DOCUMENT-TEXT-MUST-NOT-LEAK-9137"
+        st, _, data = post(s, "?kind=pdf", marker + b" more bytes")
+        self.assertEqual(st, 200)
+        h, _ = parse_frame(data)
+        env = h["_env"]
+        self.assertEqual(sorted(env), sorted(["LANG", "LC_ALL", "PATH", "HOME", "TMPDIR", "OFFICE_REQUIRE_SANDBOX"]))
+        for k, v in CANARY.items():
+            self.assertNotIn(k, env)
+            self.assertNotIn(v, json.dumps(h))
+        self.assertEqual(env["OFFICE_REQUIRE_SANDBOX"], "seccomp")
+        self.assertTrue(env["TMPDIR"].startswith(s.req_root + os.sep), "its temp space is the per-request directory")
+        self.assertTrue(env["HOME"].startswith(s.req_root + os.sep))
+        self.assertEqual(h["_cwd"], env["TMPDIR"])
+        self.assertEqual(h["_uid"], os.geteuid())
+        self.assertIn("residue.txt", h["_ls"])
+        self.assertEqual(s.leftovers(), [], "the request directory (input, residue) is removed after the response")
+        self.assertNotIn("DOCUMENT-TEXT", s.logtext(), "document content is never logged")
+        self.assertNotIn(CANARY["RAILWAY_TOKEN"], s.logtext())
+
+    def test_requirement_cannot_be_set_by_the_request_or_lowered(self):
+        s = self.svc(extractor=self.stub_env, extra={"DOCS_REQUIRE_SANDBOX": "kernel"})
+        st, _, data = post(s, "?kind=pdf", b"x", headers={"X-Require-Sandbox": "audit-hook-only", "OFFICE_REQUIRE_SANDBOX": "audit-hook-only"})
+        h, _ = parse_frame(data)
+        self.assertEqual(h["_env"]["OFFICE_REQUIRE_SANDBOX"], "kernel")
+        st, _, _ = post(s, "?kind=pdf&require_sandbox=audit-hook-only", b"x")
+        self.assertEqual(st, 400, "unknown query parameters are refused, not ignored")
+        for bad in ("audit-hook-only", "none", ""):
+            env = {"PATH": "/usr/bin:/bin", "PORT": str(free_port()), "DOCS_BIND": "127.0.0.1", "DOCS_TMP_ROOT": os.path.join(self.tmp, "x"),
+                   "DOCS_REQUIRE_SANDBOX": bad or "audit-hook-only"}
+            p = subprocess.run([sys.executable, SERVICE], env=env, capture_output=True, timeout=20)
+            self.assertEqual(p.returncode, 2, "the service does not start with a level below seccomp: " + bad)
+
+    def test_service_refuses_to_run_as_root(self):
+        if os.geteuid() == 0:
+            self.skipTest("already root")
+        # the check is a pure function of the euid; assert the guard exists and is on by default
+        src = open(SERVICE).read()
+        self.assertRegex(src, r'os\.geteuid\(\) == 0 and os\.environ\.get\("DOCS_ALLOW_ROOT"\) != "1"')
+
+    def test_service_reads_no_secret_and_no_unlisted_variable(self):
+        src = open(SERVICE).read()
+        names = set(re.findall(r'os\.environ(?:\.get)?\(\s*"([A-Z0-9_]+)"', src)) | set(re.findall(r'os\.environ\[\s*"([A-Z0-9_]+)"', src))
+        self.assertEqual(names, {"DOCS_KILL_AFTER_S", "DOCS_EXTRACTOR", "OFFICE_PYTHON", "DOCS_TMP_ROOT", "DOCS_REQUIRE_SANDBOX",
+                                 "DOCS_ALLOW_TEST_ENV", "DOCS_ALLOW_ROOT", "PORT", "DOCS_BIND"})
+        for n in names:
+            self.assertNotRegex(n, r"(?i)token|secret|key|password|credential|database|url")
+
+    # ---------------------------------------------------------------- request validation and limits
+    def test_request_validation(self):
+        s = self.svc(extractor=self.stub_env)
+        for q in ("", "?kind=exe", "?kind=pdf&kind=pdf", "?kind=pdf&evil=1", "?kind=pdf&cursor=../x", "?kind=pdf&pages=1;2",
+                  "?kind=pdf&render=a-b", "?kind=pdf&ocr=maybe", "?kind=pdf&max_chars=-5", "?kind=xlsx&sheet=" + "x" * 32,
+                  "?kind=xlsx&sheet=a%0Ab", "?kind=pdf&cursor"):
+            st, _, _ = post(s, q, b"x")
+            self.assertEqual(st, 400, q)
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10)
+        c.request("GET", "/extract?kind=pdf")
+        self.assertEqual(c.getresponse().status, 404)
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10)
+        c.request("POST", "/elsewhere", body=b"x")
+        self.assertEqual(c.getresponse().status, 404)
+        self.assertEqual(s.leftovers(), [])
+
+    def test_sheet_name_with_arabic_reaches_the_extractor_intact(self):
+        s = self.svc(extractor=self.stub_env)
+        st, _, data = post(s, "?kind=xlsx&sheet=%D8%A7%D9%84%D9%85%D8%A8%D9%8A%D8%B9%D8%A7%D8%AA", b"x")
+        h, _ = parse_frame(data)
+        self.assertEqual(h["_argv"][h["_argv"].index("--sheet") + 1], "المبيعات")
+
+    def test_size_limit_and_framing(self):
+        s = self.svc(extractor=self.stub_env)
+        st, _, _ = post(s, "?kind=pdf", b"")
+        self.assertEqual(st, 200, "an empty body is passed on: the extractor answers `empty`")
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=20)
+        c.putrequest("POST", "/extract?kind=pdf")
+        c.putheader("Content-Length", "15000001")
+        c.endheaders()
+        r = c.getresponse()
+        self.assertEqual(r.status, 413, "15,000,001 is refused from the header, before any byte is read")
+        r.read()
+        for hdr in ({"Transfer-Encoding": "chunked"}, {}):
+            c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=20)
+            c.putrequest("POST", "/extract?kind=pdf", skip_accept_encoding=True)
+            for k, v in hdr.items():
+                c.putheader(k, v)
+            c.endheaders()
+            self.assertEqual(c.getresponse().status, 411)
+        self.assertEqual(s.leftovers(), [])
+
+    def test_exactly_the_limit_is_accepted(self):
+        s = self.svc(extractor=self.stub_env)
+        st, _, data = post(s, "?kind=pdf", b"\0" * 15_000_000, timeout=120)
+        self.assertEqual(st, 200)
+        self.assertEqual(parse_frame(data)[0]["error"], "corrupt")
+        self.assertEqual(s.leftovers(), [])
+
+    def test_short_upload_and_disconnect_leave_nothing(self):
+        s = self.svc(extractor=self.stub_env)
+        raw = socket.create_connection(("127.0.0.1", s.port), timeout=10)
+        raw.sendall(b"POST /extract?kind=pdf HTTP/1.0\r\nContent-Length: 100000\r\n\r\n" + b"x" * 10_000)
+        raw.shutdown(socket.SHUT_WR)                  # promised 100,000, sent 10,000
+        resp = raw.recv(4096)
+        raw.close()
+        self.assertIn(b" 400 ", resp.split(b"\r\n")[0])
+        self.assertEqual(s.leftovers(10), [])
+        st, _, _ = post(s, "?kind=pdf", b"x")
+        self.assertEqual(st, 200, "the slot was released")
+
+    def test_slow_sender_is_cut_off_and_frees_the_slot(self):
+        s = self.svc(extractor=self.stub_env)
+        raw = socket.create_connection(("127.0.0.1", s.port), timeout=40)
+        raw.sendall(b"POST /extract?kind=pdf HTTP/1.0\r\nContent-Length: 1000\r\n\r\nabc")     # then silence
+        t = time.monotonic()
+        data = raw.recv(4096)                           # the idle timeout (15 s) closes it
+        self.assertLess(time.monotonic() - t, 25)
+        raw.close()
+        self.assertEqual(s.leftovers(10), [])
+        st, _, _ = post(s, "?kind=pdf", b"x")
+        self.assertEqual(st, 200)
+
+    def test_one_extraction_at_a_time(self):
+        s = self.svc(extractor=self.stub_slow)
+        first = {}
+        th = threading.Thread(target=lambda: first.update(r=post(s, "?kind=pdf", b"x")))
+        th.start()
+        time.sleep(0.8)
+        t = time.monotonic()
+        st, hdrs, data = post(s, "?kind=pdf", b"y" * 1_000_000)
+        self.assertEqual(st, 503)
+        self.assertEqual(hdrs.get("Retry-After"), "5")
+        self.assertEqual(json.loads(data), {"ok": False, "error": "busy"})
+        self.assertLess(time.monotonic() - t, 3, "refused after the grace period, its body is not read")
+        th.join(20)
+        self.assertEqual(first["r"][0], 200)
+        self.assertEqual(s.leftovers(), [])
+
+    def test_hard_kill_takes_the_whole_process_group(self):
+        s = self.svc(extractor=self.stub_sleep, extra={"DOCS_KILL_AFTER_S": "3"})
+        t = time.monotonic()
+        st, _, data = post(s, "?kind=pdf", b"x")
+        self.assertEqual(st, 200)
+        h, _ = parse_frame(data)
+        self.assertEqual((h["ok"], h["error"], h["reason"]), (False, "unsafe", "timeout"))
+        self.assertLess(time.monotonic() - t, 15)
+        pid = int(open(self.pidfile).read())
+        t = time.monotonic() + 5
+        alive = True
+        while alive and time.monotonic() < t:
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.2)
+                with open("/proc/%d/stat" % pid) as fh:
+                    alive = fh.read().split(")")[-1].split()[0] != "Z"
+            except (OSError, ProcessLookupError):
+                alive = False
+        self.assertFalse(alive, "a process the extractor left behind is killed with its group")
+        self.assertEqual(s.leftovers(), [])
+
+    def test_crash_and_garbage_output_are_engine_unavailable_and_cleaned(self):
+        s = self.svc(extractor=self.stub_crash)
+        st, _, data = post(s, "?kind=pdf", b"x")
+        h, _ = parse_frame(data)
+        self.assertEqual((st, h["ok"], h["error"]), (200, False, "engine_unavailable"))
+        self.assertEqual(s.leftovers(), [])
+
+    def test_output_outside_the_output_dir_is_never_served(self):
+        s = self.svc(extractor=self.stub_escape)
+        for mode in ("abs", "link"):
+            with open(os.path.join(self.tmp, "escape-mode"), "w") as fh:
+                fh.write(mode)
+            st, _, data = post(s, "?kind=pdf", b"x")
+            h, files = parse_frame(data)
+            self.assertEqual((h["ok"], h["error"]), (False, "engine_unavailable"), mode)
+            self.assertEqual(files, {})
+            self.assertNotIn("derivativePath", h)
+        self.assertEqual(s.leftovers(), [])
+
+    def test_startup_sweep_and_stale_sweep(self):
+        root = os.path.join(self.tmp, "sweep-req")
+        for n in ("r-" + "a" * 16, "r-" + "b" * 16):
+            os.makedirs(os.path.join(root, n, "out"), mode=0o700)
+            open(os.path.join(root, n, "out", "derivative.md"), "w").write("left behind by a crash")
+        open(os.path.join(root, "stray-file"), "w").write("x")
+        s = Service(self.tmp, extractor=self.stub_env, name="sweep", extra={"DOCS_TMP_ROOT": root})
+        self.services.append(s)
+        self.assertEqual(os.listdir(root), [], "start-up removes every leftover (nothing can be running)")
+        import server as srv
+        old = os.path.join(root, "r-" + "c" * 16)
+        os.mkdir(old, 0o700)
+        os.utime(old, (time.time() - 3600, time.time() - 3600))
+        fresh = os.path.join(root, "r-" + "d" * 16)
+        os.mkdir(fresh, 0o700)
+        saved = srv.REQ_ROOT
+        srv.REQ_ROOT = root
+        try:
+            srv.sweep(srv.STALE_AFTER_S)
+        finally:
+            srv.REQ_ROOT = saved
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(fresh), "a recent directory (a request in flight) is left alone")
+
+    def test_healthz_is_cheap_and_probe_is_served(self):
+        s = self.svc(extractor=self.stub_env)
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10)
+        c.request("GET", "/healthz")
+        r = c.getresponse()
+        self.assertEqual((r.status, json.loads(r.read())), (200, {"ok": True}))
+        self.assertEqual(r.getheader("Server"), "basht-docs", "no software or version banner")
+
+
+# ====================================================================== the client trusts no frame
+class FakeDocs(http.server.BaseHTTPRequestHandler):
+    frame = b""
+    status = 200
+    ctype = "application/x-basht-docs"
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.send_response(self.status)
+        self.send_header("Content-Type", self.ctype)
+        self.send_header("Content-Length", str(len(self.frame)))
+        self.end_headers()
+        self.wfile.write(self.frame)
+
+    def log_message(self, *a):
+        pass
+
+
+def frame(header, files=b""):
+    hb = json.dumps(header).encode()
+    return struct.pack(">I", len(hb)) + hb + files
+
+
+class Client(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="docs-client-")
+        cls.src = os.path.join(cls.tmp, "in.pdf")
+        with open(cls.src, "wb") as fh:
+            fh.write(b"%PDF-1.4 not really")
+        import hashlib
+        cls.sha = hashlib.sha256(open(cls.src, "rb").read()).hexdigest()
+        cls.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeDocs)
+        cls.url = "http://127.0.0.1:%d" % cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def call(self, fr, status=200, ctype="application/x-basht-docs"):
+        FakeDocs.frame, FakeDocs.status, FakeDocs.ctype = fr, status, ctype
+        out = os.path.join(self.tmp, "o%d" % time.monotonic_ns(), "out")
+        r = client_run(self.url, self.src, "pdf", out)
+        return r, out
+
+    def good_header(self, **kw):
+        h = {"ok": True, "meta": {"kind": "pdf", "truncated": False, "warnings": []}, "sha256": self.sha, "derivativePath": "derivative.md",
+             "csvPaths": [], "profilePath": None, "rendered": [], "files": [{"name": "derivative.md", "size": 5}],
+             "sandbox": {"level": "seccomp", "seccomp": True, "landlock": None, "noNewPrivs": True, "uid": 10001, "auditHook": True,
+                         "dlopenClosed": True}, "stats": {"elapsed_s": 0.1}}
+        h.update(kw)
+        return h
+
+    def assertRejected(self, r, out):
+        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["error"], "engine_unavailable")
+        parent = os.path.dirname(out)
+        self.assertFalse(os.path.exists(out), "nothing is committed to --out")
+        self.assertEqual(os.listdir(parent) if os.path.isdir(parent) else [], [], "no staging directory is left behind")
+
+    def test_valid_frame_is_written_where_safe_extract_would_have(self):
+        r, out = self.call(frame(self.good_header(), b"hello"))
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["derivativePath"], os.path.join(out, "derivative.md"))
+        self.assertEqual(open(r["derivativePath"], "rb").read(), b"hello")
+        self.assertEqual(r["csvPaths"], [])
+        self.assertIsNone(r["profilePath"])
+        self.assertEqual(r["sha256"], self.sha)
+        self.assertEqual(oct(os.stat(r["derivativePath"]).st_mode & 0o777), "0o600")
+        self.assertTrue(os.path.exists(os.path.join(out, ".basht-extract")))
+
+    def test_hostile_frames_are_all_refused(self):
+        evil_names = ["../escape.md", "/etc/passwd", "a/../../b", "a//b", ".", "..", "x" * 81, "a b", "a\nb", "a/b/c/d"]
+        for n in evil_names:
+            with self.subTest(name=n):
+                r, out = self.call(frame(self.good_header(derivativePath=n, files=[{"name": n, "size": 5}]), b"hello"))
+                self.assertRejected(r, out)
+        cases = {
+            "trailing bytes": frame(self.good_header(), b"hello-and-more"),
+            "short body": frame(self.good_header(), b"hel"),
+            "duplicate name": frame(self.good_header(files=[{"name": "derivative.md", "size": 2}, {"name": "derivative.md", "size": 3}]), b"hello"),
+            "huge size": frame(self.good_header(files=[{"name": "derivative.md", "size": 10 ** 12}]), b"hello"),
+            "negative size": frame(self.good_header(files=[{"name": "derivative.md", "size": -5}]), b"hello"),
+            "bool size": frame(self.good_header(files=[{"name": "derivative.md", "size": True}]), b"h"),
+            "derivative not in files": frame(self.good_header(files=[]), b""),
+            "csv not in files": frame(self.good_header(csvPaths=["csv/sheet001.csv"]), b"hello"),
+            "sha mismatch": frame(self.good_header(sha256="0" * 64), b"hello"),
+            "header not an object": struct.pack(">I", 2) + b"[]",
+            "header too large": struct.pack(">I", 2 << 20) + b"{}",
+            "zero header": struct.pack(">I", 0),
+            "not json": struct.pack(">I", 4) + b"nope",
+            "too many files": frame(self.good_header(files=[{"name": "f%d.md" % i, "size": 0} for i in range(201)]), b""),
+            "empty response": b"",
+        }
+        for name, fr in cases.items():
+            with self.subTest(case=name):
+                r, out = self.call(fr)
+                self.assertRejected(r, out)
+
+    def test_wrong_status_or_content_type_is_engine_unavailable(self):
+        for status, ctype in ((500, "application/x-basht-docs"), (404, "text/html"), (200, "text/html"), (302, "application/x-basht-docs")):
+            with self.subTest(status=status, ctype=ctype):
+                r, out = self.call(frame(self.good_header(), b"hello"), status, ctype)
+                self.assertRejected(r, out)
+
+    def test_busy_and_refusal_codes_pass_through(self):
+        r, _ = self.call(b'{"ok": false, "error": "busy"}', 503, "application/json")
+        self.assertEqual((r["ok"], r["error"]), (False, "busy"))
+        r, out = self.call(frame({"ok": False, "error": "encrypted", "reason": "password_protected", "meta": {"kind": "pdf"}, "sha256": self.sha}))
+        self.assertEqual((r["ok"], r["error"], r["reason"]), (False, "encrypted", "password_protected"))
+        self.assertFalse(os.path.exists(out))
+        r, out = self.call(frame({"ok": False, "error": "<script>", "reason": 5, "meta": "x", "sha256": self.sha}))
+        self.assertEqual((r["error"], r["reason"]), ("engine_unavailable", "internal_error"), "an unknown code is not passed on")
+
+    def test_quarantine_record_is_reason_only_and_written_by_the_client(self):
+        q = os.path.join(self.tmp, "quarantine")
+        FakeDocs.frame = frame({"ok": False, "error": "macro_rejected", "reason": "macro_part", "meta": {"kind": "pdf"}, "sha256": self.sha})
+        FakeDocs.status, FakeDocs.ctype = 200, "application/x-basht-docs"
+        r = client_run(self.url, self.src, "pdf", os.path.join(self.tmp, "qo"), "--quarantine", q)
+        self.assertEqual(r["error"], "macro_rejected")
+        rec = json.load(open(os.path.join(q, self.sha + ".json")))
+        self.assertEqual(sorted(rec), ["at", "error", "kind", "reason", "size", "v"])
+
+    def test_never_falls_back_to_local_parsing(self):
+        out = os.path.join(self.tmp, "nofallback", "out")
+        for url in (None, "", "ftp://x", "http://", "http://user:pw@host:1", "http://127.0.0.1:1/path?x=1"):
+            r = client_run(url, self.src, "pdf", out)
+            self.assertEqual((r["ok"], r["error"]), (False, "engine_unavailable"), url)
+        r = client_run("http://127.0.0.1:%d" % free_port(), self.src, "pdf", out)       # nobody listening
+        self.assertEqual((r["ok"], r["error"], r["reason"]), (False, "engine_unavailable", "docs_unreachable"))
+        self.assertFalse(os.path.exists(out))
+        self.assertNotRegex(open(CLIENT).read(), r"(?m)^\s*(import|from)\s+safe_extract|worker\.py")   # no local parser reachable
+
+    def test_input_checks_match_the_extractor(self):
+        ln = os.path.join(self.tmp, "link.pdf")
+        if not os.path.lexists(ln):
+            os.symlink(self.src, ln)
+        out = os.path.join(self.tmp, "chk", "out")
+        r = client_run(self.url, ln, "pdf", out)
+        self.assertEqual((r["error"], r["reason"]), ("unsupported_type", "unknown_format"), "a symlink is not followed")
+        empty = os.path.join(self.tmp, "empty.pdf")
+        open(empty, "wb").close()
+        self.assertEqual(client_run(self.url, empty, "pdf", out)["error"], "empty")
+        big = os.path.join(self.tmp, "big.pdf")
+        with open(big, "wb") as fh:
+            fh.truncate(15_000_001)
+        self.assertEqual(client_run(self.url, big, "pdf", out)["error"], "too_large")
+        self.assertEqual(client_run(self.url, self.src, "exe", out)["error"], "unsupported_type")
+        self.assertEqual(client_run(self.url, os.path.join(self.tmp, "missing.pdf"), "pdf", out)["error"], "unsupported_type")
+
+
+# ====================================================================== the real extractor behind the service
+@unittest.skipIf(OFFICE_SKIP or ROOT_SKIP, OFFICE_SKIP or ROOT_SKIP or "")
+class RealExtractor(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import openpyxl, docx, pptx, xlsxwriter, pypdf, pypdfium2, PIL  # noqa: E401,F401
+        except ImportError:
+            raise unittest.SkipTest("office libraries not importable: run with the office venv python")
+        import corpus
+        cls.tmp = tempfile.mkdtemp(prefix="docs-real-")
+        os.chmod(cls.tmp, 0o755)
+        cls.cases, cls.truth = corpus.build(os.path.join(cls.tmp, "corpus"))
+        cls.svc = Service(cls.tmp, name="real")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.svc.stop()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def remote(self, c, *extra):
+        out = os.path.join(self.tmp, "o-%s-%d" % (re.sub(r"\W", "_", c.name), time.monotonic_ns()), "out")
+        return client_run(self.svc.url, c.path, c.kind, out, *extra), out
+
+    def local(self, c):
+        out = tempfile.mkdtemp(prefix="l-", dir=self.tmp)
+        p = subprocess.run([PY, "-I", "-S", EXTRACTOR, c.path, "--kind", c.kind, "--out", os.path.join(out, "out"), "--python", PY],
+                           capture_output=True, timeout=180, env={"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "OFFICE_REQUIRE_SANDBOX": "seccomp"})
+        return json.loads(p.stdout), os.path.join(out, "out")
+
+    def test_whole_hostile_corpus_behaves_exactly_as_the_local_extractor(self):
+        self.assertGreaterEqual(len(self.cases), 50)
+        for c in self.cases:
+            with self.subTest(case=c.name):
+                r, out = self.remote(c)
+                l, lout = self.local(c)
+                self.assertEqual((r["ok"], r.get("error")), (l["ok"], l.get("error")), r.get("reason"))
+                if c.expect not in ("ok", "fail"):
+                    self.assertEqual(r.get("error"), c.expect, r.get("reason"))
+                if not r["ok"]:
+                    self.assertEqual(r.get("reason"), l.get("reason"))
+                    self.assertNotIn("derivativePath", r)
+                    self.assertFalse(os.path.exists(out), "a refused document leaves no output")
+                    self.assertRegex(r.get("reason", ""), r"^[a-z_]+$")
+                    continue
+                md = open(r["derivativePath"], encoding="utf-8").read()
+                for n in c.needles:
+                    self.assertIn(n, md)
+                for w in c.warnings:
+                    self.assertIn(w, r["meta"]["warnings"])
+                strip = lambda t: re.sub(r"\b[0-9a-f]{12}\b", "N", t)    # noqa: E731   the per-call nonce is the only difference
+                self.assertEqual(strip(md), strip(open(l["derivativePath"], encoding="utf-8").read()), "byte-equal derivative (nonce aside)")
+                self.assertEqual(r["meta"], l["meta"])
+                self.assertEqual([os.path.relpath(p, out) for p in r["csvPaths"]], [os.path.relpath(p, lout) for p in l["csvPaths"]])
+                if c.kind in ("txt", "md", "csv", "json"):
+                    self.assertIsNone(r["sandbox"], "text kinds start no worker")
+                else:
+                    self.assertEqual(r["sandbox"]["level"], "kernel" if r["sandbox"].get("landlock") else "seccomp")
+                    self.assertTrue(r["sandbox"]["noNewPrivs"] and r["sandbox"]["seccomp"])
+                for root, dirs, files in os.walk(out):
+                    for f in files:
+                        self.assertEqual(os.stat(os.path.join(root, f)).st_mode & 0o077, 0, "output files are private")
+        self.assertEqual(self.svc.leftovers(), [], "every request directory is gone")
+        log = self.svc.logtext()
+        for c in self.cases:
+            self.assertNotIn(os.path.basename(c.path), log, "no file name in the log")
+        for v in CANARY.values():
+            self.assertNotIn(v, log)
+
+    def test_the_worker_is_isolated_network_subprocess_write_outside(self):
+        """The extractor's own self-test, run in the service's environment as the service's user: real worker, real probes."""
+        env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "OFFICE_REQUIRE_SANDBOX": "seccomp", "TMPDIR": self.tmp}
+        p = subprocess.run([PY, "-I", "-S", EXTRACTOR, "--selftest", "--python", PY], capture_output=True, timeout=300, env=env)
+        rep = json.loads(p.stdout)
+        sb = rep["sandbox"]
+        for probe in ("socket", "subprocess", "os_system", "dlopen", "dlopen_null", "fork"):
+            self.assertEqual(sb.get(probe), "blocked", probe)
+        self.assertEqual(sb.get("write_inside"), "allowed")
+        if rep["level"]["seccomp"]:
+            for probe in ("native_socket", "native_exec", "native_fork"):
+                self.assertEqual(sb.get(probe), "blocked", probe)
+        if rep["level"]["landlock"]:
+            self.assertEqual(sb.get("native_write_outside"), "blocked")
+            self.assertEqual(sb.get("write_outside"), "blocked")
+        self.assertTrue(rep["ok"], json.dumps(rep)[:2000])
+        self.assertGreaterEqual(len(rep["extract"]), 4)
+
+    def test_probe_reports_the_real_level_and_an_unprivileged_worker(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.svc.port, timeout=60)
+        c.request("GET", "/probe")
+        r = c.getresponse()
+        d = json.loads(r.read())
+        self.assertEqual(r.status, 200)
+        self.assertTrue(d["python"] and d["imports"])
+        self.assertIn(d["sandbox"]["level"], ("seccomp", "kernel"))
+        self.assertTrue(d["sandbox"]["noNewPrivs"] and d["sandbox"]["seccomp"])
+        self.assertNotEqual(d["sandbox"]["uid"], 0)
+        self.assertEqual(self.svc.leftovers(), [])
+
+    def test_a_host_that_cannot_prove_the_level_parses_nothing(self):
+        weak = Service(self.tmp, name="weak", extra={"DOCS_ALLOW_TEST_ENV": "1", "BASHT_OFFICE_NO_KERNEL_SANDBOX": "1"})
+        try:
+            pdf = next(c for c in self.cases if c.expect == "ok" and c.kind == "pdf")
+            out = os.path.join(self.tmp, "weak-out", "out")
+            r = client_run(weak.url, pdf.path, "pdf", out)
+            self.assertEqual((r["ok"], r["error"], r["reason"]), (False, "engine_unavailable", "sandbox_required"))
+            self.assertFalse(os.path.exists(out))
+            self.assertEqual(weak.leftovers(), [])
+        finally:
+            weak.stop()
+
+    def test_text_kinds_and_cursors_and_sheet_options_pass_through(self):
+        txt = os.path.join(self.tmp, "t.txt")
+        open(txt, "w", encoding="utf-8").write("مرحبا " * 40_000)
+        out = os.path.join(self.tmp, "t-out", "out")
+        r = client_run(self.svc.url, txt, "txt", out)
+        self.assertTrue(r["ok"] and r["meta"]["truncated"] and r["meta"].get("nextCursor"), r)
+        r2 = client_run(self.svc.url, txt, "txt", os.path.join(self.tmp, "t-out2", "out"), "--cursor", r["meta"]["nextCursor"])
+        self.assertTrue(r2["ok"])
+        bad = client_run(self.svc.url, txt, "txt", os.path.join(self.tmp, "t-out3", "out"), "--cursor", "zz")
+        self.assertEqual(bad["error"], "bad_cursor")
+
+    def test_busy_while_a_real_extraction_runs(self):
+        long = next((c for c in self.cases if c.kind == "pdf" and c.expect == "ok"), None)
+        self.assertIsNotNone(long)
+        res = {}
+        th = threading.Thread(target=lambda: res.update(first=client_run(self.svc.url, long.path, "pdf", os.path.join(self.tmp, "b1", "out"))))
+        th.start()
+        time.sleep(0.15)
+        second = client_run(self.svc.url, long.path, "pdf", os.path.join(self.tmp, "b2", "out"))
+        th.join(120)
+        self.assertTrue(res["first"]["ok"])
+        self.assertIn(second.get("error"), ("busy", None), "the second call is either refused (busy) or came after the first finished")
+
+
+if __name__ == "__main__":
+    unittest.main()
