@@ -988,7 +988,7 @@ class RealExtractor(unittest.TestCase):
         shutil.copy(case.path, os.path.join(files, doc_id + ".docx"))
         with open(os.path.join(files, doc_id + ".meta.json"), "w") as fh:
             json.dump({"id": doc_id, "kind": "docx", "state": "sent"}, fh)
-        env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "OPENCLAW_STATE_DIR": state, "BASHT_DOCS_URL": self.svc.url, "OFFICE_PYTHON": PY, "TMPDIR": self.tmp}
+        env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "OPENCLAW_STATE_DIR": state, "BASHT_DOCS_URL": self.svc.url, "BASHT_DOCS_TOKEN": TOKEN, "OFFICE_PYTHON": PY, "TMPDIR": self.tmp}
         p = subprocess.run([PY, "-I", "-S", os.path.join(ROOT, "tools", "office", "basht_extract.py"), doc_id], capture_output=True, timeout=120, env=env)
         lines = p.stdout.decode("utf-8").rstrip("\n").split("\n")
         r = json.loads(lines[-1])

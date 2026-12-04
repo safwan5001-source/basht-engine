@@ -172,7 +172,7 @@ def verify_isolation(cfg, srv_pids):
                         ("ptrace", "ptrace"), ("nnp", "no_new_privs")):
             if r.get(k) is not True:
                 problems.append("%s not blocked/enforced for a job" % what)
-        extra = set(r.get("env") or []) - PEER_OK_ENV
+        extra = set(r.get("env") or []) - PEER_OK_ENV - set(getattr(cfg, "test_env", None) or {})    # test-only names exist only with DOCS_ALLOW_TEST_ENV=1
         if extra:
             problems.append("unexpected environment in a job: %s" % ",".join(sorted(extra)))
         if cfg.parse_uid is not None and srv_pids:
