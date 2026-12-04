@@ -147,8 +147,12 @@ RUN set -eu; \
     test "$(id -un)" = openclaw
 # Extractor self-test as the runtime user, offline: the sandbox must block sockets, subprocesses, fork, dlopen and writes
 # outside its directories, and a generated XLSX/DOCX/PPTX/PDF must extract end to end.
+# The gate is unchanged (the build fails unless the report ends with "ok": true), but a failing build now prints the full report
+# (stderr is already in the log) instead of exiting silently behind `grep -q`.
 RUN /opt/basht-office/bin/python -I -S /app/tools/office/safe_extract.py --selftest --python /opt/basht-office/bin/python \
-    | grep -q '"ok": true}$'
+    | tee /tmp/selftest.json | grep -q '"ok": true}$' \
+    && rm -f /tmp/selftest.json \
+    || { echo "[selftest] FAILED; report follows:" >&2; cat /tmp/selftest.json >&2; exit 1; }
 
 RUN NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 
