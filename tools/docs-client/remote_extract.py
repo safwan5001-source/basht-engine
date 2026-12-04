@@ -218,6 +218,17 @@ def receive(resp, out, kind):
 
 
 def extract(a):
+    """One extraction; when the service is busy, retry for up to --wait-lock seconds (the callers' flag from the local layout, max 60)."""
+    wait = max(0.0, min(60.0, float(getattr(a, "wait_lock", 0.0) or 0.0)))
+    t_end = time.monotonic() + wait
+    while True:
+        r = extract_once(a)
+        if r.get("error") != "busy" or time.monotonic() + 2.0 >= t_end:
+            return r
+        time.sleep(2.0)
+
+
+def extract_once(a):
     t0 = time.monotonic()
     kind = a.kind
     res = {"ok": False, "meta": empty_meta(kind), "sha256": None}
@@ -287,7 +298,11 @@ def extract(a):
         for key in ("derivativePath", "profilePath"):
             if header.get(key) and not good_name(header[key]):
                 raise Fail("engine_unavailable", "bad_response")
-        if not header.get("derivativePath") or not os.path.isfile(os.path.join(stage, header["derivativePath"])):
+        dp = header.get("derivativePath")
+        if dp is None:
+            if not header.get("rendered"):                  # an image-only (--render) result has no text derivative; anything else must
+                raise Fail("engine_unavailable", "bad_response")
+        elif not os.path.isfile(os.path.join(stage, dp)):
             raise Fail("engine_unavailable", "bad_response")
         for key in ("csvPaths", "rendered"):
             for rel in header.get(key) or []:
@@ -296,7 +311,7 @@ def extract(a):
         commit_out(out, stage)
         stage = None
         res.update(ok=True, meta=header.get("meta") if isinstance(header.get("meta"), dict) else empty_meta(kind),
-                   derivativePath=rebase(header["derivativePath"]),
+                   derivativePath=rebase(header.get("derivativePath")),
                    csvPaths=[rebase(x) for x in header.get("csvPaths") or []],
                    profilePath=rebase(header.get("profilePath")),
                    rendered=[rebase(x) for x in header.get("rendered") or []],
@@ -319,17 +334,6 @@ def extract(a):
             os.close(fd)
         res.setdefault("stats", {})
         res["stats"].setdefault("client_s", round(time.monotonic() - t0, 3))
-
-
-def extract_waiting(a):
-    """--wait-lock N (the callers' flag from the local layout): when the service is busy, retry for up to N seconds (at most 60)."""
-    wait = max(0.0, min(60.0, float(getattr(a, "wait_lock", 0.0) or 0.0)))
-    t_end = time.monotonic() + wait
-    while True:
-        r = extract(a)
-        if r.get("error") != "busy" or time.monotonic() + 2.0 >= t_end:
-            return r
-        time.sleep(2.0)
 
 
 def probe():
@@ -381,7 +385,7 @@ def main(argv):
     if not a.input or not a.kind:
         ap.print_usage(sys.stderr)
         return 2
-    print(json.dumps(extract_waiting(a), ensure_ascii=False))
+    print(json.dumps(extract(a), ensure_ascii=False))
     return 0
 
 

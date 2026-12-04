@@ -519,6 +519,17 @@ class Front(unittest.TestCase):
         except (OSError, ValueError):
             pass
 
+    def test_single_page_and_range_syntax(self):
+        """Codex P2: `--pages 3` / `--render 1` (a single page) are valid, exactly as the extractor's parse_range."""
+        s = self.svc(extractor=self.stub_env)
+        for q in ("pages=3", "render=1", "pages=2-5", "render=1-2"):
+            st, _, data = post(s, "?kind=pdf&" + q, b"x")
+            self.assertEqual(st, 200, q)
+        for q in ("pages=", "pages=a", "render=1-", "pages=1-2-3", "pages=%0A1"):
+            st, _, _ = post(s, "?kind=pdf&" + q, b"x")
+            self.assertIn(st, (200, 400), q)
+        self.assertEqual(post(s, "?kind=pdf&pages=1-2-3", b"x")[0], 400)
+
     def test_default_bind_starts(self):
         """review #11: no DOCS_BIND = dual-stack `::`, falling back to IPv4 where IPv6 does not exist."""
         s = self.svc(extractor=self.stub_env, extra={"DOCS_BIND": ""})
@@ -706,6 +717,16 @@ class Client(unittest.TestCase):
             with self.subTest(case=name):
                 r, out = self.call(fr)
                 self.assertRejected(r, out)
+
+    def test_image_only_result_has_no_text_derivative(self):
+        """Codex P2: `--render` results carry derivativePath null + rendered pages: accepted; a text-less result without pages is not."""
+        h = self.good_header(derivativePath=None, files=[{"name": "pages/p1.png", "size": 5}], rendered=["pages/p1.png"])
+        r, out = self.call(frame(h, b"hello"))
+        self.assertTrue(r["ok"], r)
+        self.assertIsNone(r["derivativePath"])
+        self.assertTrue(os.path.isfile(os.path.join(out, "pages", "p1.png")))
+        r, out = self.call(frame(self.good_header(derivativePath=None, files=[]), b""))
+        self.assertRejected(r, out)
 
     def test_wrong_status_or_content_type_is_engine_unavailable(self):
         for status, ctype in ((500, "application/x-basht-docs"), (404, "text/html"), (200, "text/html"), (302, "application/x-basht-docs")):
@@ -909,6 +930,24 @@ class RealExtractor(unittest.TestCase):
         p = subprocess.run([PY, "-I", "-S", os.path.join(self.tmp, "noparser", "basht_extract.py"), doc_id], capture_output=True, timeout=60, env=env2)
         r = json.loads(p.stdout.decode().strip().split("\n")[-1])
         self.assertEqual((r["ok"], r["error"]), (False, "engine_unavailable"))
+
+    def test_render_only_result_through_the_service(self):
+        """Codex P2: a real PDF read with --render returns page images and no text derivative, and the client accepts it."""
+        c = next((c for c in self.cases if c.kind == "pdf" and c.expect == "ok"), None)
+        self.assertIsNotNone(c)
+        r, out = self.remote(c, "--render", "1")
+        l, _ = self.local_render(c)
+        self.assertEqual(r["ok"], l["ok"], json.dumps(r)[:1500])
+        if r["ok"]:
+            self.assertEqual(len(r.get("rendered") or []), len(l.get("rendered") or []))
+            for p in r["rendered"]:
+                self.assertTrue(os.path.isfile(p))
+
+    def local_render(self, c):
+        out = tempfile.mkdtemp(prefix="lr-", dir=self.tmp)
+        p = subprocess.run([PY, "-I", "-S", EXTRACTOR, c.path, "--kind", c.kind, "--out", os.path.join(out, "out"), "--python", PY, "--render", "1"],
+                           capture_output=True, timeout=180, env={"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "OFFICE_REQUIRE_SANDBOX": "seccomp"})
+        return json.loads(p.stdout), os.path.join(out, "out")
 
     def test_many_sheets_and_dash_sheet_names_through_the_service(self):
         """review #5/#6: a 199-sheet workbook (201 output files) and a sheet named `-Summary` read exactly as the unchanged extractor reads them."""

@@ -90,7 +90,7 @@ REQUIRED = (os.environ.get("DOCS_REQUIRE_SANDBOX") or "seccomp").strip()
 TEST_ENV = ("BASHT_OFFICE_NO_KERNEL_SANDBOX", "BASHT_OFFICE_DEADLINE_S", "BASHT_OFFICE_DEBUG")   # forwarded ONLY when DOCS_ALLOW_TEST_ENV=1
 
 CURSOR_RE = re.compile(r"[A-Za-z0-9:._-]{0,40}")
-RANGE_RE = re.compile(r"[0-9]{1,6}-[0-9]{1,6}")
+RANGE_RE = re.compile(r"[0-9]{1,6}(-[0-9]{1,6})?")          # N or N-M, as the extractor's own parse_range accepts
 NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,80}(/[A-Za-z0-9._-]{1,80}){0,2}")
 MAX_FILES = 400
 REQ_DIR_RE = re.compile(r"^r-[0-9a-f]{16}$")
