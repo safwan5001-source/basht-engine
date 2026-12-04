@@ -1,0 +1,22 @@
+# TEST-ONLY image: runs the basht-docs test suite on a real Railway machine (same kernel/seccomp as the service) and prints the result.
+# NOT a deployable service: no port, no healthcheck, no secret. Used for a throwaway Railway service that is deleted afterwards
+# (RAILWAY_DOCKERFILE_PATH=tools/docs-service/Dockerfile.test). Its ignore rules: Dockerfile.test.dockerignore next to it.
+FROM debian:bookworm-slim
+COPY tools/office/requirements.txt /tmp/basht-office-requirements.txt
+RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    tini python3 python3-venv tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng fontconfig fonts-noto-core \
+  && rm -rf /var/lib/apt/lists/* \
+  && python3 -m venv /opt/basht-office \
+  && /opt/basht-office/bin/pip install --no-cache-dir --disable-pip-version-check --no-deps --require-hashes \
+    --only-binary=:all: -r /tmp/basht-office-requirements.txt \
+  && /opt/basht-office/bin/python -m pip uninstall -y -q pip setuptools \
+  && rm -f /tmp/basht-office-requirements.txt
+RUN groupadd --system --gid 10001 docs \
+  && useradd --system --uid 10001 --gid docs --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin docs \
+  && mkdir -p /tmp/t && chown docs:docs /tmp/t
+WORKDIR /app
+COPY tools ./tools
+ENV OFFICE_PYTHON=/opt/basht-office/bin/python TMPDIR=/tmp/t HOME=/tmp/t PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore
+USER docs
+CMD ["sh", "-c", "uname -r; id; grep -E 'Seccomp|NoNewPrivs' /proc/self/status; /opt/basht-office/bin/python -m unittest -v tools/docs-service/tests/test_docs_service.py > /tmp/t/out.log 2>&1; rc=$?; grep -vE '^(test_|  )' /tmp/t/out.log | tail -80; grep -cE ' ok$' /tmp/t/out.log | sed 's/^/passed tests: /'; echo DOCS_TEST_EXIT=$rc; sleep 7200"]
