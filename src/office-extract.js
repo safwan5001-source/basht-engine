@@ -9,6 +9,11 @@
 // that does the same. It never throws and never logs: no file name, path, content or extract text leaves this module
 // except in the returned object. Rejected files are recorded by the parent as <stateDir>/app-quarantine/<sha256>.json
 // (reason only). Design, limits and codes: docs/BASHT_OFFICE.md.
+//
+// REMOTE MODE (BASHT_DOCS_URL set, the production layout): this process never parses a document. The same call runs
+// tools/docs-client/remote_extract.py (same command line, same JSON) which sends the bytes to the private basht-docs service
+// (docs/BASHT_DOCS_SERVICE.md) and writes the returned derivative/CSV/profile into outDir. There is no fallback to a local parser:
+// no URL, no answer or a malformed answer = engine_unavailable. The sandbox level this module reports is the SERVICE's, read by its probe.
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -34,6 +39,8 @@ export const CURSOR_RE = /^(?:p\d{1,6}|b\d{1,7}|s\d{1,5}|x\d{1,4}:\d{1,7}|c\d{1,
 const STDOUT_MAX = 1024 * 1024;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_EXTRACTOR_SCRIPT = path.resolve(HERE, "../tools/office/safe_extract.py");
+export const DEFAULT_REMOTE_SCRIPT = path.resolve(HERE, "../tools/docs-client/remote_extract.py");
+export const REMOTE_EXTRACT_TIMEOUT_MS = 150_000;     // 120 s service-side kill + upload and download
 const TESSDATA_DIRS = ["/usr/share/tesseract-ocr/5/tessdata", "/usr/share/tesseract-ocr/4.00/tessdata", "/usr/share/tessdata"];
 
 /** The worker's confinement as the extractor reported it (never assumed): level "kernel" (seccomp + landlock), "seccomp", or
@@ -106,16 +113,24 @@ function writeQuarantine(qdir, sha, kind, error, reason) {
  */
 export function createOfficeExtractor(opts = {}) {
   const python = () => opts.python ?? (process.env.OFFICE_PYTHON?.trim() || DEFAULT_OFFICE_PYTHON);
-  const script = () => opts.script ?? DEFAULT_EXTRACTOR_SCRIPT;
+  /** The private service's base URL (http/https, no credentials, no path) or "" when this process is not in remote mode. */
+  const docsUrl = () => {
+    const v = String(opts.docsUrl ?? process.env.BASHT_DOCS_URL ?? "").trim();
+    try { const u = new URL(v); return (u.protocol === "http:" || u.protocol === "https:") && u.hostname && !u.username && !u.password && (u.pathname === "/" || u.pathname === "") && !u.search && !u.hash ? v : ""; } catch { return ""; }
+  };
+  const remote = () => docsUrl() !== "";
+  const script = () => opts.script ?? (remote() ? DEFAULT_REMOTE_SCRIPT : DEFAULT_EXTRACTOR_SCRIPT);
+  let lastProbe = null;
   const stateDir = () => opts.stateDir ?? (process.env.OPENCLAW_STATE_DIR?.trim() || path.join(os.homedir(), ".openclaw"));
   const quarantineDir = () => opts.quarantineDir ?? path.join(stateDir(), "app-quarantine");
-  const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : EXTRACT_TIMEOUT_MS;
+  const timeoutMs = () => (Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : (remote() ? REMOTE_EXTRACT_TIMEOUT_MS : EXTRACT_TIMEOUT_MS));
   let running = false;
   let lastSandbox = null;
 
   function officeAvailable() {
     try {
       fs.accessSync(python(), fs.constants.X_OK);
+      if (remote()) return fs.statSync(script()).isFile();             // no worker, no parser here: the service holds them
       const dir = path.dirname(script());
       return fs.statSync(script()).isFile() && fs.statSync(path.join(dir, "worker.py")).isFile();
     } catch { return false; }
@@ -123,6 +138,7 @@ export function createOfficeExtractor(opts = {}) {
 
   function ocrAvailable() {
     if (!officeAvailable()) return false;
+    if (remote()) return lastProbe?.ocr === true;                      // the service's own report (tesseract + Arabic + English there)
     try { fs.accessSync("/usr/bin/tesseract", fs.constants.X_OK); } catch { return false; }
     return TESSDATA_DIRS.some((d) => ["ara", "eng"].every((l) => { try { return fs.statSync(path.join(d, `${l}.traineddata`)).size > 0; } catch { return false; } }));
   }
@@ -135,7 +151,7 @@ export function createOfficeExtractor(opts = {}) {
       let out = "";
       let child;
       try {
-        child = spawn(python(), ["-I", "-S", script(), "--probe", "--python", python()], { detached: true, stdio: ["ignore", "pipe", "ignore"], env: { LANG: "C.UTF-8", PATH: "/usr/bin:/bin" } });
+        child = spawn(python(), ["-I", "-S", script(), "--probe", "--python", python()], { detached: true, stdio: ["ignore", "pipe", "ignore"], env: probeEnv() });
       } catch { resolve(fail); return; }
       const t = setTimeout(() => killGroup(child), 60_000);
       child.stdout.on("data", (b) => { if (out.length < 65536) out += b; });
@@ -146,6 +162,7 @@ export function createOfficeExtractor(opts = {}) {
           const r = JSON.parse(out);
           const sandbox = sanitizeSandbox(r.sandbox);
           if (sandbox && r.imports === true) lastSandbox = sandbox;
+          if (remote()) lastProbe = { ocr: r.ocr === true && r.imports === true };
           resolve({ python: r.python === true, imports: r.imports === true, ocr: r.ocr === true, langs: Array.isArray(r.langs) ? r.langs.filter((l) => l === "ara" || l === "eng") : [], sandbox });
         } catch { resolve(fail); }
       });
@@ -180,8 +197,13 @@ export function createOfficeExtractor(opts = {}) {
 
   /** The parent's environment is otherwise empty; the isolation level the OWNER required is passed explicitly (validated), so the worker enforces the
    *  same level the bridge accepted after its probe (Codex P2, PR #3). The parsing worker itself keeps an empty environment. */
+  function probeEnv() {
+    return remote() ? { LANG: "C.UTF-8", PATH: "/usr/bin:/bin", BASHT_DOCS_URL: docsUrl() } : { LANG: "C.UTF-8", PATH: "/usr/bin:/bin" };
+  }
+
   function extractorEnv() {
     const env = { LANG: "C.UTF-8", LC_ALL: "C.UTF-8", PATH: "/usr/bin:/bin" };
+    if (remote()) { env.BASHT_DOCS_URL = docsUrl(); return env; }       // the service decides the isolation level, not this process
     if (["kernel", "seccomp", "audit-hook-only"].includes(opts.requireSandbox)) env.OFFICE_REQUIRE_SANDBOX = opts.requireSandbox;
     return env;
   }
@@ -202,7 +224,7 @@ export function createOfficeExtractor(opts = {}) {
       let ended = null;                       // "timeout" | "aborted" when we killed it
       let settled = false;
       const finish = (r) => { if (!settled) { settled = true; clearTimeout(timer); signal?.removeEventListener?.("abort", onAbort); resolve(r); } };
-      const timer = setTimeout(() => { ended = "timeout"; killGroup(child); }, timeoutMs);
+      const timer = setTimeout(() => { ended = "timeout"; killGroup(child); }, timeoutMs());
       const onAbort = () => { ended = "aborted"; killGroup(child); };
       signal?.addEventListener?.("abort", onAbort, { once: true });
       child.stdout.on("data", (b) => {

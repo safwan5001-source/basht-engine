@@ -38,7 +38,11 @@ const SANDBOX_RANK = { "audit-hook-only": 0, seccomp: 1, kernel: 2 };
 /** Owner decision (2026-12-02): documents are parsed ONLY under real isolation. Required level: OFFICE_REQUIRE_SANDBOX (default "kernel";
  *  "seccomp" or "audit-hook-only" are explicit, documented downgrades). Anything unknown or lower than required: the extractor is OFF. */
 export function requiredSandbox(env = process.env) {
-  const v = String(env?.OFFICE_REQUIRE_SANDBOX ?? "kernel").trim();
+  // Remote layout (BASHT_DOCS_URL set): documents are parsed by the private basht-docs service on its own secret-less machine; Railway's kernel
+  // has no Landlock, so the level the service must PROVE (its own probe) is `seccomp` by default, `kernel` if asked, never lower.
+  const remote = String(env?.BASHT_DOCS_URL ?? "").trim() !== "";
+  const v = String(env?.OFFICE_REQUIRE_SANDBOX ?? (remote ? "seccomp" : "kernel")).trim();
+  if (remote) return v === "kernel" ? "kernel" : "seccomp";
   return Object.hasOwn(SANDBOX_RANK, v) ? v : "kernel";   // own names only: "toString" / "__proto__" are not levels
 }
 
@@ -50,7 +54,8 @@ export function createFilesDeps({ env = process.env, stateDir, workspaceDir, ext
   let ex = extractor;
   if (ex === undefined) {
     const required = requiredSandbox(env);
-    const office = officeFactory({ stateDir, requireSandbox: required, ...(env?.OFFICE_PYTHON?.trim() ? { python: env.OFFICE_PYTHON.trim() } : {}) });
+    const office = officeFactory({ stateDir, requireSandbox: required, ...(env?.OFFICE_PYTHON?.trim() ? { python: env.OFFICE_PYTHON.trim() } : {}),
+      ...(env?.BASHT_DOCS_URL?.trim() ? { docsUrl: env.BASHT_DOCS_URL.trim() } : {}) });
     let probing = null, probedAt = 0;
     const levelOk = () => (SANDBOX_RANK[office.sandboxLevel?.()?.level] ?? -1) >= SANDBOX_RANK[required];
     // the worker's confinement is READ from the extractor (a probe in this environment), never assumed; until it reports the level the

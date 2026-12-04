@@ -14,7 +14,11 @@ import sys
 # The line the owner's app/bridge picks up to deliver a file. Scripts print it; the agent copies it verbatim.
 FILE_MARKER = "[[file: {relpath}]]"
 OFFICE_PYTHON = os.environ.get("OFFICE_PYTHON") or "/opt/basht-office/bin/python"
-EXTRACTOR = os.environ.get("BASHT_OFFICE_EXTRACTOR") or "/app/tools/office/safe_extract.py"
+# Production layout: BASHT_DOCS_URL names the private basht-docs service and the reader is its client (same command line and JSON as
+# safe_extract.py); this machine parses nothing. Without it (labs) the local extractor is used.
+DOCS_URL = os.environ.get("BASHT_DOCS_URL", "").strip()
+EXTRACTOR = (os.environ.get("BASHT_OFFICE_EXTRACTOR")
+             or ("/app/tools/docs-client/remote_extract.py" if DOCS_URL else "/app/tools/office/safe_extract.py"))
 OUTBOX_DIRNAME = "outbox"
 EXTS = ("xlsx", "docx", "pptx", "pdf", "csv", "md")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
@@ -93,6 +97,9 @@ def extractor_env():
     """The environment of the extractor's PARENT process (otherwise empty). The isolation level the owner required (OFFICE_REQUIRE_SANDBOX) is passed
     on, validated, so an owner-approved downgrade is honoured by the same extractor the upload path uses; the parsing worker keeps an empty environment."""
     env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"}
+    if DOCS_URL:                                   # the service decides the isolation level, not this process
+        env["BASHT_DOCS_URL"] = DOCS_URL
+        return env
     v = os.environ.get("OFFICE_REQUIRE_SANDBOX", "").strip()
     if v in ("kernel", "seccomp", "audit-hook-only"):
         env["OFFICE_REQUIRE_SANDBOX"] = v

@@ -691,6 +691,35 @@ class RealExtractor(unittest.TestCase):
         bad = client_run(self.svc.url, txt, "txt", os.path.join(self.tmp, "t-out3", "out"), "--cursor", "zz")
         self.assertEqual(bad["error"], "bad_cursor")
 
+    def test_agent_paths_use_the_service_too(self):
+        """`basht-extract <id>` (re-read) and the office skill's reader switch to the service with BASHT_DOCS_URL and parse nothing locally."""
+        case = next(c for c in self.cases if c.kind == "docx" and c.expect == "ok")
+        state = os.path.join(self.tmp, "state")
+        files = os.path.join(state, "app-files")
+        os.makedirs(files, mode=0o700, exist_ok=True)
+        doc_id = "%032x" % 7
+        shutil.copy(case.path, os.path.join(files, doc_id + ".docx"))
+        with open(os.path.join(files, doc_id + ".meta.json"), "w") as fh:
+            json.dump({"id": doc_id, "kind": "docx", "state": "sent"}, fh)
+        env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "OPENCLAW_STATE_DIR": state, "BASHT_DOCS_URL": self.svc.url, "OFFICE_PYTHON": PY, "TMPDIR": self.tmp}
+        p = subprocess.run([PY, "-I", "-S", os.path.join(ROOT, "tools", "office", "basht_extract.py"), doc_id], capture_output=True, timeout=120, env=env)
+        lines = p.stdout.decode("utf-8").rstrip("\n").split("\n")
+        r = json.loads(lines[-1])
+        self.assertTrue(r["ok"], lines[-1])
+        self.assertTrue(any(n in "\n".join(lines[:-1]) for n in case.needles))
+        env.update(OPENCLAW_WORKSPACE_DIR=os.path.join(self.tmp, "ws"), BASHT_OFFICE_EXTRACTOR=CLIENT)    # in the image the default is /app/tools/docs-client/remote_extract.py
+        p = subprocess.run([PY, "-I", os.path.join(ROOT, "skills", "basht-office-documents", "scripts", "office_read.py"), case.path], capture_output=True,
+                           timeout=120, env=env)
+        r = json.loads(p.stdout)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["kind"], "docx")
+        # without the URL and without a local parser the re-read fails closed (the production engine image has no parser)
+        env2 = {k: v for k, v in env.items() if k != "BASHT_DOCS_URL"}
+        shutil.copytree(os.path.join(ROOT, "tools", "office"), os.path.join(self.tmp, "noparser"), ignore=shutil.ignore_patterns("tests", "safe_extract.py", "worker.py", "__pycache__"))
+        p = subprocess.run([PY, "-I", "-S", os.path.join(self.tmp, "noparser", "basht_extract.py"), doc_id], capture_output=True, timeout=60, env=env2)
+        r = json.loads(p.stdout.decode().strip().split("\n")[-1])
+        self.assertEqual((r["ok"], r["error"]), (False, "engine_unavailable"))
+
     def test_busy_while_a_real_extraction_runs(self):
         long = next((c for c in self.cases if c.kind == "pdf" and c.expect == "ok"), None)
         self.assertIsNotNone(long)

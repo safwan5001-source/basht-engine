@@ -259,9 +259,10 @@ test('Claude CLI is pinned and uses private persistent configuration without cha
   assert.ok(!/claude auth login|--set-default/.test(code('entrypoint.sh')));
 });
 
-test('office layer: OCR + a hash-locked venv, nothing resolved at runtime, no LibreOffice, extractor self-test at build', () => {
+test('office layer: a hash-locked venv for the WRITERS only; no OCR, no extractor, no worker, no self-test in the OpenClaw image (reading is the basht-docs service)', () => {
   const t = dockerfileLines('Dockerfile').join('\n');
-  for (const pkg of ['python3-venv', 'tesseract-ocr', 'tesseract-ocr-ara', 'tesseract-ocr-eng']) assert.match(t, new RegExp(`\\b${pkg}\\b`));
+  assert.match(t, /\bpython3-venv\b/);
+  assert.ok(!/tesseract/i.test(t), 'no OCR engine in the OpenClaw image: reading documents happens in basht-docs');
   assert.ok(!/libreoffice|soffice|unoconv/i.test(t), 'no LibreOffice (docs/BASHT_OFFICE.md, O-D2)');
   assert.match(t, /^COPY tools\/office\/requirements\.txt /m);
   assert.match(t, /python3 -m venv \/opt\/basht-office/);
@@ -271,10 +272,12 @@ test('office layer: OCR + a hash-locked venv, nothing resolved at runtime, no Li
   assert.equal((t.match(/pip install/g) ?? []).length, 1, 'exactly one pip install in the image');
   assert.match(t, /pip uninstall -y -q pip setuptools/, 'the venv cannot install anything later');
   assert.match(t, /import openpyxl, docx, pptx, xlsxwriter, pypdf, pypdfium2, defusedxml, xlrd, lxml, PIL/, 'build-time import check');
-  assert.match(t, /^COPY tools\/office \.\/tools\/office$/m);
+  assert.match(t, /^COPY tools\/docs-client \.\/tools\/docs-client$/m, 'the service client ships');
+  assert.match(t, /^COPY tools\/office\/basht_extract\.py \.\/tools\/office\/basht_extract\.py$/m);
+  assert.ok(!/^COPY tools\/office \.\/tools\/office$/m.test(t), 'the whole extractor directory is NOT copied');
+  assert.ok(!/safe_extract|worker\.py|--selftest/.test(t), 'no extractor, worker or self-test in this image');
   assert.match(t, /^COPY --chmod=755 tools\/office\/basht-extract \/usr\/local\/bin\/basht-extract$/m, 'basht-extract on PATH');
   assert.match(read('tools/office/basht-extract'), /^exec \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/basht_extract\.py "\$@"$/m);
-  assert.match(t, /USER openclaw\n(?:RUN .*\n)*RUN \/opt\/basht-office\/bin\/python -I -S \/app\/tools\/office\/safe_extract\.py --selftest/, 'self-test runs as the runtime user');
   const ig = read('.dockerignore').split('\n').map((l) => l.trim());
   assert.ok(ig.includes('tools/office/tests'), 'extractor tests never ship');
   // every requirement line is pinned with at least one sha256

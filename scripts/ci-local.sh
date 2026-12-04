@@ -56,6 +56,9 @@ if [ -n "${OFFICE_PYTHON:-}" ] && [ -x "${OFFICE_PYTHON}" ]; then
   # The Node half (src/office-extract.test.mjs) ran above with the same OFFICE_PYTHON.
   step "office extractor: generated hostile corpus, basht-extract, skill scripts (python, office venv)" \
     env OFFICE_PYTHON="$OFFICE_PYTHON" "$OFFICE_PYTHON" -m unittest tools/office/tests/test_*.py
+  # basht-docs: the private document service and its client (real extractor behind the real HTTP front; skips itself when run as root)
+  step "basht-docs service + client: isolation, limits, cleanup, hostile corpus through the service (python, office venv)" \
+    env OFFICE_PYTHON="$OFFICE_PYTHON" "$OFFICE_PYTHON" -m unittest tools/docs-service/tests/test_docs_service.py
 else
   skip "office extractor python tests" "set OFFICE_PYTHON to a venv built from tools/office/requirements.txt (docs/BASHT_OFFICE.md)"
 fi

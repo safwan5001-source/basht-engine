@@ -180,3 +180,13 @@ Record: engine commit, image digest, times of the DB snapshot and volume backup,
    production (the lab's one-anchor-per-turn pattern did not reproduce). Keep watching the gateway RSS (2.88 GB at 7.8 h) at the canary.
 8. **Upload deadlines (verified across layers):** browser XHR 360 s > BFF 330 s > API (120 s body + 180 s engine answer = 300 s) > engine worst case
    (15 s slot + 130 s extractor = 145 s; the PDF pre-check worker is gone). A layer timing out never loses data: the same `Idempotency-Key` returns the same file.
+
+
+## Owner decision, 2026-12-04 — documents are parsed by the private `basht-docs` service (supersedes the `kernel` requirement above for the engine)
+
+Railway's kernel has no Landlock, so `kernel` can never be proven in the engine container (diagnosed on an isolated project; the 3d4049a image build failed its
+self-test for that reason). The owner approved a separate, secret-less, volume-less, non-public service that runs the **unchanged** extractor with seccomp +
+no_new_privs + empty environment + rlimits (`docs/BASHT_DOCS_SERVICE.md`). Consequences for this checklist: step "isolation is required" is satisfied by the
+**service's probe** (`seccomp`); the engine image has no OCR/extractor/worker/self-test; `BASHT_DOCS_URL` (not a secret) is set on the OpenClaw service in the
+gateway AND the exec environment; release order = deploy `basht-docs` (already built and tested on a real Railway machine) → engine with `BASHT_FILES` off →
+canary → gradual enablement, all only after the owner's final approval. The B7 design as of `3d4049a` stays as the reference (`b7-reference`).
