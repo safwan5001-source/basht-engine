@@ -14,5 +14,8 @@ class H(h.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.send_header('Content-Length','2'); self.end_headers(); self.wfile.write(b'ok')
     def log_message(self, *a): pass
-h.HTTPServer(('::', 8080), H).serve_forever()
+import socket
+class S(h.HTTPServer):
+    address_family = socket.AF_INET6
+S(('::', 8080), H).serve_forever()
 "
