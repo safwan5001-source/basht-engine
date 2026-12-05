@@ -28,7 +28,7 @@ import { createFilesDeps, startFilesSweepers } from "./files-wiring.js";
 import { createTaintMarker, ensureTaintDir } from "./app-taint.js";
 import { createGatewayLink } from "./gateway-link.js";
 import { connectVoiceLink } from "./gateway-voice-link.js";
-import { voiceCallEnabled } from "./app-bridge-voice-call.js";
+import { voiceCallEnabled, voiceTokenIssue } from "./app-bridge-voice-call.js";
 import { auditLedgerConfigFromEnv, createAuditLedgerEndpoint, startAuditLedgerServer } from "./audit-ledger-endpoint.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
 import { applyAgentAdminTools } from "./agent-admin-tools.js";
@@ -821,12 +821,14 @@ const threadsGateCandidate = BASHT_THREADS_ON && appTokenOk ? createThreadsProte
 const pendingWriteLink = BASHT_THREADS_ON ? createGatewayWriteLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log }) : null;
 let gatewayWriteLink = null;
 // B8-3 (BASHT_VOICE_CALL=on only): the realtime voice call opens its OWN short-lived read+talk connection per call (src/gateway-voice-link.js),
-// never the admin or the write link. It uses the same loopback gateway token unless HQ provisions BASHT_VOICE_GATEWAY_TOKEN. Flag off: nothing is created.
+// never the admin or the write link. It needs its OWN credential, BASHT_VOICE_GATEWAY_TOKEN (read + talk only, provisioned by HQ): there is NO
+// fallback to the shared gateway token. Unset, blank, or equal to the shared token => the feature is closed with reason `no_voice_token`
+// (/status, start 404). Read once, then removed from the environment, never logged. Flag off: nothing is created.
 const VOICE_CALL_ON = voiceCallEnabled(process.env);
-const VOICE_GATEWAY_TOKEN = VOICE_CALL_ON ? (String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim() || OPENCLAW_GATEWAY_TOKEN) : null;
+const VOICE_GATEWAY_TOKEN = VOICE_CALL_ON ? String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim() : null;
+const VOICE_TOKEN_ISSUE = VOICE_CALL_ON ? voiceTokenIssue(VOICE_GATEWAY_TOKEN, OPENCLAW_GATEWAY_TOKEN) : null;
 if (VOICE_CALL_ON) {
   try { ensureTaintDir(STATE_DIR); } catch { /* the guard reads a missing taint dir as tainted (fail closed); a call is refused while no mark can be written */ }
-  if (!String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim()) log.warn("voice-call", "BASHT_VOICE_GATEWAY_TOKEN is not set: the call uses the shared gateway token. Provision a read+talk-only credential (docs/B8-3-VOICE-CALL.md §5.3)");
 }
 delete process.env.BASHT_VOICE_GATEWAY_TOKEN; // like the other secrets: never inherited by the gateway, its tools or CLI children
 const appBridge = createAppBridge({
@@ -849,8 +851,9 @@ const appBridge = createAppBridge({
   filesDeps: createFilesDeps({ env: process.env, stateDir: STATE_DIR, workspaceDir: WORKSPACE_DIR, log: { info: (t, m) => console.log(`[${t}] ${m}`) } }),
   // B8-3 (BASHT_VOICE_CALL=on only): the call's own read+talk connection factory (see above); {} = the voice routes do not exist
   voiceCallDeps: VOICE_CALL_ON ? {
-    connect: ({ onClose }) => connectVoiceLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: VOICE_GATEWAY_TOKEN, onClose }),
-    markTainted: createTaintMarker(STATE_DIR), taintSticky: String(process.env.BASHT_VOICE_CALL_TAINT_STICKY ?? "").trim() === "on",
+    ...(VOICE_TOKEN_ISSUE ? { tokenIssue: VOICE_TOKEN_ISSUE } : { connect: ({ onClose }) => connectVoiceLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: VOICE_GATEWAY_TOKEN, onClose }) }),
+    // a call always leaves the owner app session tainted (sticky) unless the owner explicitly sets BASHT_VOICE_CALL_TAINT_STICKY=off (discouraged)
+    markTainted: createTaintMarker(STATE_DIR), taintSticky: String(process.env.BASHT_VOICE_CALL_TAINT_STICKY ?? "").trim().toLowerCase() !== "off",
   } : {},
 });
 // B7 (BASHT_FILES=on and the bridge on only): the sweeper of the engine's openclaw-staged-* copies, per BASHT_STAGED_SWEEP (default

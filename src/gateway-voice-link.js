@@ -16,8 +16,8 @@
 // socket is the last-resort release if `talk.client.close` cannot be sent.
 //
 // Connection (verified against OpenClaw 2026.11.10, same trusted loopback backend path as the other two links): gateway protocol v4,
-// `connect.challenge` -> `connect` -> `hello-ok`; `client { id: "gateway-client", mode: "backend" }`; the shared gateway token (or
-// BASHT_VOICE_GATEWAY_TOKEN when HQ provisions a dedicated one); the gateway grants exactly the requested scopes (B8-1 lab).
+// `connect.challenge` -> `connect` -> `hello-ok`; `client { id: "gateway-client", mode: "backend" }`; BASHT_VOICE_GATEWAY_TOKEN (the
+// dedicated read+talk-only credential; never the shared gateway token: the bridge closes the feature with `no_voice_token` otherwise); the gateway grants exactly the requested scopes (B8-1 lab).
 //
 // Nothing secret is kept or logged here: the ephemeral client secret only passes through `request()`'s promise to the caller.
 import { APP_SESSION_KEY } from "./gateway-link.js";

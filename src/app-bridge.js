@@ -368,7 +368,7 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
     config: voiceCallConfigFromEnv(env, (m) => log?.warn?.("voice-call", m)), connect: typeof voiceCallDeps.connect === "function" ? voiceCallDeps.connect : null,
     now, log, stateDir, ...(voiceCallDeps.setTimer ? { setTimer: voiceCallDeps.setTimer, clearTimer: voiceCallDeps.clearTimer } : {}),
     // review I2: the owner's app session is TAINTED for the call (the resume guard then asks the owner before any acting tool call)
-    markTainted: typeof voiceCallDeps.markTainted === "function" ? voiceCallDeps.markTainted : null, taintSticky: voiceCallDeps.taintSticky === true,
+    markTainted: typeof voiceCallDeps.markTainted === "function" ? voiceCallDeps.markTainted : null, taintSticky: voiceCallDeps.taintSticky !== false, tokenIssue: typeof voiceCallDeps.tokenIssue === "string" && voiceCallDeps.tokenIssue ? voiceCallDeps.tokenIssue : null,
     // review I3: guards read fresh on every status/start: the resume guard plugin is configured, and `commands.ownerAllowFrom` has no gateway-client
     preflight: () => {
       const guard = typeof voiceCallDeps.guardConfigured === "function" ? voiceCallDeps.guardConfigured() : resumeGuardConfigured(configPath);

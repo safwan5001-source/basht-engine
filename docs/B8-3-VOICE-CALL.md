@@ -87,6 +87,7 @@ token only.
 
 | Guard | Closed with | Why |
 |---|---|---|
+| `BASHT_VOICE_GATEWAY_TOKEN` is unset, blank, or **equal to the shared gateway token** (compared in memory, never logged) | `no_voice_token` | owner decision: voice needs its OWN read+talk-only credential; there is **no fallback** to the shared token (checked first) |
 | `commands.ownerAllowFrom` of the gateway config lists `gateway-client` (any case, also inside a longer entry or an object entry such as `{"id":"gateway-client"}`) or has any glob entry (an entry containing `*`: `*`, `gateway-*`, `*:*`) | `owner_allow_from` | the voice client would be an owner client: the consult would run with owner tools whatever scopes it asked for |
 | the config cannot be read or is not plain JSON (comments, JSON5 or trailing commas are not parsed) | `config_unreadable` | cannot tell: fail closed |
 | the taint dir (`<state dir>/app-taint`) is not a writable directory | `taint_failed` | every start would be refused; shown in `/status` before the app offers a call |
@@ -94,14 +95,15 @@ token only.
 | no taint writer is wired | `taint_unavailable` | same |
 
 While any of them holds, `/status` says `open:false` with the reason, `features` has no `voice.call.v1`, nothing connects, and
-`start`/`tool`/`end` answer `404 voice_call_unavailable` + reason. The check reads the config file the engine already reads for its
+`start` answers `404 voice_call_unavailable` + reason (`tool` / `end` find no session: 404 `unknown_session`). The check reads the config file the engine already reads for its
 owner policy (`OPENCLAW_CONFIG_PATH`); it costs one small file read.
 
-**Recommended production setup: a dedicated credential.** Provision `BASHT_VOICE_GATEWAY_TOKEN` as a gateway credential that can only
-ever hold read + talk. The fallback (the shared loopback gateway token `OPENCLAW_GATEWAY_TOKEN`) works because the gateway grants
-exactly the scopes requested on this trusted path, but it is the same secret that opens the owner links, so a gateway-side change in
-how the shared token is scoped would silently widen voice. The engine logs a warning at start when the dedicated token is not set. The
-engine removes the variable from its environment after reading it.
+**The dedicated credential is mandatory (owner decision).** `BASHT_VOICE_GATEWAY_TOKEN` must hold a gateway credential that can only ever
+carry read + talk. The engine never falls back to the shared loopback gateway token (`OPENCLAW_GATEWAY_TOKEN`): if the variable is
+unset or blank, or its value equals the shared token, the feature is closed with reason **`no_voice_token`** (`/status`
+`voiceCall.open:false`, no `voice.call.v1`, `start` answers `404 voice_call_unavailable` with that reason, nothing connects). The token is
+read once at start, removed from the engine's environment, and never logged or audited; the old start-up warning is replaced by this
+status reason. HQ must provision that credential on the gateway (5.2).
 
 ### 2.7 Taint: the owner's app session is untrusted during and after a call (review I2)
 
@@ -119,13 +121,23 @@ So the same guard that protects file turns is applied:
   an unexpected answer) shortens it the same way, so a call that never ran leaves 15 min of taint, not the whole reserved length.
   A mark that cannot be refreshed leaves the longer one in place (fail safe).
 
-**What the taint does, by the code of the resume guard (`src/plugins/basht-resume-guard.mjs`) — EXPECTED, NOT VERIFIED OFFLINE.**
+**Sticky by default (owner decision).** The mark is written **sticky** whenever `BASHT_VOICE_CALL` is on, so a voice call always leaves the
+owner app session tainted: the end-of-call refresh keeps it sticky (a refresh never clears stickiness) and the engine never collects it.
+`BASHT_VOICE_CALL_TAINT_STICKY=off` (exactly `off`, any case) writes a plain window (call + 15 min) instead: **discouraged**; any other
+value, or unset, means sticky. Consequences of sticky: after the first call started, in that session live owner turns behave as untainted
+but non-owner runs stay blocked, and the guard keeps gating as documented in `docs/BASHT_FILES_SECURITY.md` (sticky marks). The mark is
+**sticky once any call started** and stays until an operator clears it by the existing mechanism: remove the mark file under
+`<state dir>/app-taint/` (one file per session, named by the sha256 of the key; the same operator action as for the files taint,
+`docs/BASHT_FILES_SECURITY.md`). There is no route or command for it and none is added here. With `BASHT_FILES=on` a **missing** taint dir
+reads as tainted, so remove the single mark file, not the directory.
+
+**What the taint does to the consult, by the code of the resume guard (`src/plugins/basht-resume-guard.mjs`) — EXPECTED, NOT VERIFIED OFFLINE.**
 In a tainted session the guard lets only its closed `TAINT_FREE` list through: `read`, `ls`, `grep`, `memory_search` / `memory_get`
 (plugin `memory-core`) and similar read-only tools. **`web_fetch`, `web_search` and `x_search` are NOT on that list**, so they are
 gated: in an owner turn (`ctx.trigger === "user"`) the call becomes an owner approval card, in any other run it is hard-blocked. The
 guard reads the session from `before_tool_call`'s `ctx.sessionKey`. Whether the consult's tool calls carry
-`agent:main:app:owner` and which trigger they carry **cannot be established without a live gateway** and is **to be confirmed on the
-live canary** (see 5.3c). If the context does carry the key, the expected behaviour during a call is:
+`agent:main:app:owner` and which trigger they carry **cannot be established without a live gateway**: it is **to be proven on the live
+canary** (5.7). If the context does carry the key, the expected behaviour during a call is:
 
 * the consult **loses web search and web fetch** (the voice agent cannot browse) unless the owner approves a card;
 * the card's wording is the attachment one (`الطلب جاء ومعه مرفق (محتوى غير موثوق)`), which is **misleading for voice** (no attachment was sent);
@@ -134,24 +146,18 @@ live canary** (see 5.3c). If the context does carry the key, the expected behavi
 * in a non-`user` run the call is blocked and the guard's block message is returned to the consult; **it may be spoken to the caller**;
 * `read` and `memory_*` stay free, and acting tools (exec, writes, channel sends) are gated as for attachments.
 
-If the context does **not** carry the key (or a trigger the guard does not recognise), the taint has no effect on the consult itself
-and the consult can still call `web_fetch` during the call; the read-only tool set, the call caps (10 min, 30 min/day) and the
-absence of write/exec remain the only limits. Either way the mark also taints **later owner turns** in the app session.
+If the context does **not** carry the key (or a trigger the guard does not recognise), the taint has no effect on the consult itself:
+`web_fetch` stays available during the call. That is the case the canary must rule out.
 
-**Owner decisions (not made here).**
+**Owner decision (taken): keep `web_fetch` / `web_search` / `x_search` gated by the taint.** The protection is kept; they must be
+blocked or approval-gated during calls **unless the approval guard is proven working on the live canary**. Until the canary proves the
+gating, the residual risk is the one described above: a read-only consult could read workspace/memory data and send it out in a
+fetched URL, and the engine cannot rule that out offline. If the canary shows the guard does not see the consult's session, the
+fallback options are unchanged and remain a gateway-side configuration: drop `web_fetch` (and, if wanted, `web_search` / `x_search`)
+from the consult's safe read-only tool set in the gateway tool policy, at the price of a consult that cannot browse.
 
-1. *Sticky vs non-sticky taint* (`BASHT_VOICE_CALL_TAINT_STICKY`, default off = non-sticky).
-   * Non-sticky (default): the session is tainted for the call + 15 min and then ungated. Trade-off: whatever an injected consult
-     put into the legacy session history stays there, and acting tools **ungate 15 min after the call**, so an injection planted during
-     a call can still influence a later owner turn once the window has passed.
-   * Sticky (`on`): the mark is never cleared by the engine; the owner's main app session stays tainted for good (every acting tool
-     asks), which for a daily voice user means the app session never returns to ungated.
-2. *Residual `web_fetch` exfiltration*: **accept** the risk (read-only consult, capped call, no write or exec reachable, later turns
-   tainted for 15 min), or **drop `web_fetch`** (and, if wanted, `web_search` / `x_search`) from the consult's safe read-only tool set
-   in the gateway's tool policy, at the price of a consult that cannot browse. This is a gateway configuration, outside this repo.
-   The guard's gating of those tools during the call, if confirmed on the canary, is a partial mitigation, not a substitute.
-3. *A separate voice session key* was considered and not used: the consult authority and the app's history are keyed to the owner
-   session, and a separate key changes what the agent knows and where answers appear. Revisit if the canary shows the taint hurts voice.
+*A separate voice session key* was considered and not used: the consult authority and the app's history are keyed to the owner
+session, and a separate key changes what the agent knows and where answers appear. Revisit if the canary shows the taint hurts voice.
 
 ## 3. Routes
 
@@ -231,8 +237,8 @@ limits: { maxDurationSec, toolTimeoutSec, maxArgsChars, maxResultChars, concurre
 
 `voiceCall` is always present: flag off => `{ "enabled": false, "open": false, "reason": "disabled" }`. Flag on =>
 `{ enabled: true, open, reason?, busy, maxDurationSec, dailyMaxSec, dailyRemainingSec }` (no session id, no secret).
-`features` gains `"voice.call.v1"` only while `open` is true, i.e. only while a call could really start (a start would not be answered 429/404). `open` is false when, in this order: no gateway link wired (`no_voice_link`), signing
-not active (`signing_required`), no taint writer (`taint_unavailable`), an activation guard (`resume_guard_missing`, `owner_allow_from`,
+`features` gains `"voice.call.v1"` only while `open` is true, i.e. only while a call could really start (a start would not be answered 429/404). `open` is false when, in this order: `no_voice_token`, no gateway link wired (`no_voice_link`), signing
+not active (`signing_required`), no taint writer (`taint_unavailable`), a missing voice credential (`no_voice_token`, first), an activation guard (`resume_guard_missing`, `owner_allow_from`,
 `config_unreadable`, `taint_failed`, 2.6), the last connection attempt saw a wrong grant (`scopes_too_broad` / `scopes_not_granted`), or the
 daily budget is below the minimum for a call (`daily_budget_exhausted`).
 
@@ -262,34 +268,54 @@ Flag off (unset, or any value other than exactly `on`): the four routes are **no
 | Tool result size | 4000 chars (200–16000) | `BASHT_VOICE_CALL_MAX_RESULT_CHARS` |
 | Consults in flight / per call | 2 / 40 | — |
 | Flag | off | `BASHT_VOICE_CALL=on` |
-| Dedicated gateway token (**recommended**: a read+talk-only credential; fallback: the shared gateway token, with a start-up warning) | falls back to the existing gateway token | `BASHT_VOICE_GATEWAY_TOKEN` |
-| Sticky taint mark (see 2.7; default not sticky) | off | `BASHT_VOICE_CALL_TAINT_STICKY=on` |
+| Dedicated gateway token (**mandatory**: a read+talk-only credential; no fallback to the shared token, otherwise `no_voice_token`) | none: closed | `BASHT_VOICE_GATEWAY_TOKEN` |
+| Sticky taint mark (see 2.7; sticky unless explicitly `off`, which is discouraged) | sticky | `BASHT_VOICE_CALL_TAINT_STICKY=off` |
 
 A value that is not a whole number is ignored (default) with a warning naming the variable; one outside its range is clamped.
 The slot is released on `end`, when the maximum duration (or the remaining daily budget) elapses, and when the gateway connection
 drops. Release closes the session on the gateway, then the socket.
 
-## 5. HQ prerequisites (nothing is provisioned by this change)
+## 5. HQ prerequisites (nothing is provisioned by this change) — in this order
 
-1. **Signing active**: `BASHT_BRIDGE_SIGNING_SECRET` (>= 32 chars) with mode `optional` or `required` (voice routes need verified signatures).
-2. **Gateway Talk config** (`talk.realtime.*`): provider `openai` with a Platform API key available to the gateway (the browser session
-   is created with an ephemeral secret minted by the gateway); `instructions` carrying BASHT's persona and Arabic; `consultRouting`
-   (`force-agent-consult` per B8-1 §9, owner decision pending); `silenceDurationMs` / `vadThreshold` tuning. `talk.client.create`
-   takes none of these from the engine.
-3. **Connection**: **provision `BASHT_VOICE_GATEWAY_TOKEN`** (a gateway credential that can only hold read + talk; the engine removes it
-   from its environment after reading it). Without it the voice link falls back to the shared loopback gateway token (it asks for
-   read + talk only and the gateway grants exactly that on this trusted path), with a warning in the log. The gateway must **not** be
-   configured to grant `gateway-client` more than requested, nor list it (or `*`, or any glob entry) in `commands.ownerAllowFrom` — the engine refuses to
-   open the feature if it does (2.6). The config must be plain JSON (a config the engine cannot parse closes the feature: `config_unreadable`).
-3b. **Resume guard**: the `basht-resume-guard` plugin must be configured (the same prerequisite as `BASHT_FILES`), otherwise the taint
-   mark (2.7) protects nothing and the feature stays closed (`resume_guard_missing`).
-3c. **Live canary, to be confirmed (2.7)**: during a call, does the consult's `before_tool_call` context carry `agent:main:app:owner` and a
-   trigger, i.e. is `web_fetch` / `web_search` gated by the taint (card or block), and what is spoken when it is blocked? **Owner decisions**
-   (2.7): sticky vs non-sticky taint (`BASHT_VOICE_CALL_TAINT_STICKY`), and accepting the residual `web_fetch` exfiltration risk vs dropping
-   `web_fetch` from the consult's tools in the gateway tool policy.
-4. **Web/BFF** (outside this repo): CSP `connect-src` to `https://api.openai.com` on the call page only; microphone permission;
-   the page enforces `endsAt` and calls `end` on hang-up/`pagehide`.
-5. **Env**: `BASHT_VOICE_CALL=on` only after acceptance (security review, the approvals end-to-end test from B8-1 §9, canary).
+Read-only checks first (nothing changes), then provisioning, then the flag, then verification. Every closed state below shows in
+`GET /status` `voiceCall.reason` (the exact strings the BFF maps: `no_voice_token`, `no_voice_link`, `signing_required`,
+`taint_unavailable`, `resume_guard_missing`, `owner_allow_from`, `config_unreadable`, `taint_failed`, `scopes_too_broad`,
+`scopes_not_granted`, `daily_budget_exhausted`).
+
+**A. Read-only checks (no change)**
+
+1. **Gateway version/protocol**: OpenClaw 2026.11.10 (protocol v4, `talk.client.*` methods present).
+2. **`commands.ownerAllowFrom`** in the gateway config does **not** contain `gateway-client` (any case, any object entry) nor any
+   glob entry (`*`, `gateway-*`, `*:*`), and the config is **plain JSON** (else `config_unreadable` / `owner_allow_from`).
+3. **Resume guard**: the `basht-resume-guard` plugin is configured (same prerequisite as `BASHT_FILES`), else `resume_guard_missing`.
+4. **State dir** is writable by the engine (`<state dir>/app-taint` creatable), else `taint_failed`.
+5. **Signing active**: `BASHT_BRIDGE_SIGNING_SECRET` (>= 32 chars) with mode `optional` or `required`, else `signing_required`.
+
+**B. Provision**
+
+6. **Voice credential (hard prerequisite)**: create a gateway credential that can only hold `operator.read` + `operator.talk` (never
+   write, admin or approvals) and give it to the engine as `BASHT_VOICE_GATEWAY_TOKEN`. It must **differ** from `OPENCLAW_GATEWAY_TOKEN`.
+   Unset, blank or equal => `no_voice_token`, closed, no fallback. The gateway must not grant `gateway-client` more than requested.
+7. **Gateway Talk config** (`talk.realtime.*`): provider `openai` with a Platform API key available to the gateway (the browser session is
+   created with an ephemeral secret minted by the gateway); `instructions` carrying BASHT's persona and Arabic; **`consultRouting:
+   force-agent-consult`** (owner-approved; B8-1 §9; HQ applies it, no engine code change); `silenceDurationMs` / `vadThreshold` tuning.
+   `talk.client.create` takes none of these from the engine.
+8. **Web/BFF** (outside this repo): CSP `connect-src` to `https://api.openai.com` on the call page only; microphone permission; the page
+   enforces `endsAt` and calls `end` on hang-up/`pagehide`; maps the reason strings above.
+
+**C. Switch on**
+
+9. `BASHT_VOICE_CALL=on` (leave `BASHT_VOICE_CALL_TAINT_STICKY` unset: sticky is the approved default) and redeploy.
+
+**D. Verify (live canary, before any user relies on it)**
+
+10. `GET /status`: `voiceCall.open:true`, no `reason`, `voice.call.v1` in `features`. A reason means a step above is missing.
+11. **Taint gating proof (owner decision 3, 2.7)**: during a call, ask for a web search / page fetch. Confirm the guard sees the
+    consult (`agent:main:app:owner` + trigger): `web_fetch` / `web_search` / `x_search` must be approval-gated or blocked, and record what
+    is spoken when blocked. If they are **not** gated, the owner decision stands as "keep gated": do not switch on for users until the
+    gating works or the tools are dropped from the consult's tool policy.
+12. **Approvals end-to-end test** from B8-1 §9 (no approval is possible by voice), and an `exec`-style request by voice must be refused.
+13. After the first call confirm the mark exists (sticky) under `<state dir>/app-taint/` and that `/status` still shows `open:true`.
 
 ## 6. Rollback
 
@@ -307,7 +333,7 @@ with the process (the gateway drops a session whose connection closed).
 * No `language`/`ttl` in `talk.client.create`: Arabic and tone come from gateway config; the secret's own lifetime is the provider's.
 * The consult runs in the owner session `agent:main:app:owner`: it queues with the app's own turns in that session (and the legacy
   one-run rule), and its prompts/answers are written to it by the gateway. That session is tainted during and 15 min after a call (2.7);
-  how the taint affects the consult's own `web_fetch` / `web_search` is unverified offline and the exfiltration risk is the owner's decision (2.7).
+  the taint is sticky by default (owner decision) and keeps `web_fetch` / `web_search` / `x_search` gated for the consult: **to be proven on the live canary** (5.11); until then the residual exfiltration risk of a read-only consult stands (2.7).
 * A tool timeout stops waiting; the gateway run is not cancelled (cancelling needs write scope, deliberately not held). Closing the
   voice session at `end` may abort registered voice consults (unverified).
 * Transcript, steer and say routes (`talk.client.transcript|steer|say`) are not relayed in this step.

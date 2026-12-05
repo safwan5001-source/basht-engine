@@ -49,6 +49,17 @@ export const MAX_TOOL_CALLS_PER_CALL = 40;
 export const MAX_TOOLS_IN_FLIGHT = 2;
 export const TAINT_AFTER_MS = 15 * 60_000; // the same window after the end as a file turn (src/app-bridge-threads.js TAINT_AFTER_MS)
 const TAINT_REASON = "voice";
+/**
+ * Owner decision: the voice call needs its OWN gateway credential (BASHT_VOICE_GATEWAY_TOKEN, read + talk only) and NEVER falls back to the
+ * shared gateway token. Returns "no_voice_token" when it is unset/blank, or equal to the shared token (compared, never logged); else null.
+ */
+export function voiceTokenIssue(voiceToken, sharedToken) {
+  const v = String(voiceToken ?? "").trim();
+  if (!v) return "no_voice_token";
+  const sh = String(sharedToken ?? "").trim();
+  if (sh && v === sh) return "no_voice_token";
+  return null;
+}
 export const REPROBE_EVERY_MS = 60_000; // a standing scope problem is re-checked (connect + hello only, then close) at most this often
 const CREATE_TIMEOUT_MS = 30_000;
 const CLOSE_TIMEOUT_MS = 5_000;
@@ -170,10 +181,11 @@ export function summarizeVoiceCall(service, signingActive) {
  *           now?: () => number, log?: any, stateDir?: string, setTimer?: typeof setTimeout, clearTimer?: typeof clearTimeout }} o
  *   connect: opens the voice link (src/gateway-voice-link.js); null = no gateway link configured (the feature is closed).
  *   markTainted: (sessionKey, {reason, untilMs, sticky}) => Promise, the resume guard's taint mark (src/app-taint.js createTaintMarker); absent = closed.
+ *   tokenIssue: a reason code ("no_voice_token") when the dedicated voice credential is missing or is the shared gateway token: closed, first.
  *   preflight: () => reason code | null, the activation guards read fresh (resume guard configured, ownerAllowFrom); a code closes the feature.
  *   stateDir: where the daily usage counter lives (<stateDir>/voice-call-usage.json: a day and a number of seconds, nothing else).
  */
-export function createVoiceCallService({ config, connect, now = Date.now, log, stateDir, setTimer = setTimeout, clearTimer = clearTimeout, markTainted = null, preflight = null, taintSticky = false }) {
+export function createVoiceCallService({ config, connect, now = Date.now, log, stateDir, setTimer = setTimeout, clearTimer = clearTimeout, markTainted = null, preflight = null, taintSticky = true, tokenIssue = null }) {
   let active = null; // the one call: { sessionId, link, startedAt, endsAt, reservedSec, reservedDay, timer, closing, tools: Map, inflight, finishing }
   let starting = false;
   let lastConnectIssue = null; // the reason the last connection attempt failed (sticky until one succeeds), e.g. scopes_too_broad
@@ -257,7 +269,8 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
     status({ signingActive = true } = {}) {
       let reason = null;
       const pre = connect && signingActive ? safePreflight() : null;
-      if (!connect) reason = "no_voice_link";
+      if (tokenIssue) reason = tokenIssue;
+      else if (!connect) reason = "no_voice_link";
       else if (!signingActive) reason = "signing_required";
       else if (!markTainted) reason = "taint_unavailable";
       else if (pre) reason = pre;
@@ -275,6 +288,7 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
     },
 
     async start({ signingActive = true } = {}) {
+      if (tokenIssue) throw voiceError(404, "voice_call_unavailable", { reason: tokenIssue });
       if (!connect) throw voiceError(404, "voice_call_unavailable", { reason: "no_voice_link" });
       if (!signingActive) throw voiceError(404, "voice_call_unavailable", { reason: "signing_required" });
       if (!markTainted) throw voiceError(404, "voice_call_unavailable", { reason: "taint_unavailable" });

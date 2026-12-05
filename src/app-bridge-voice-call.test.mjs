@@ -11,7 +11,7 @@ import { createAppBridge } from "./app-bridge.js";
 import { canonicalString, sha256Hex, signCanonical } from "./app-bridge-signing.js";
 import {
   MAX_TOOLS_IN_FLIGHT, MAX_TOOL_CALLS_PER_CALL, REPROBE_EVERY_MS, STARTS_PER_MINUTE, TAINT_AFTER_MS, VOICE_CALL_DEFAULTS, VOICE_CALL_FEATURE, cleanConsultText, createVoiceCallService,
-  normalizeConsultArgs, ownerAllowFromIssue, readOwnerAllowFrom, voiceCallConfigFromEnv, voiceCallEnabled,
+  normalizeConsultArgs, ownerAllowFromIssue, readOwnerAllowFrom, voiceCallConfigFromEnv, voiceCallEnabled, voiceTokenIssue,
 } from "./app-bridge-voice-call.js";
 import { TAINT_AFTER_MS as THREADS_TAINT_AFTER_MS } from "./app-bridge-threads.js";
 import { APP_SESSION_KEY } from "./gateway-link.js";
@@ -39,7 +39,7 @@ function fakeTime(start = Date.UTC(2026, 11, 5, 10, 0, 0)) {
 }
 
 /** The bridge on a real http server, with the voice link wired to the fake gateway. */
-async function harness({ env = {}, gw = fakeVoiceGateway(), signing = { secret: SIGN, mode: "optional" }, withConnect = true, time = fakeTime(), stateDir, taint = true, guardConfigured = true, ownerAllowFrom = () => [], taintSticky } = {}) {
+async function harness({ env = {}, gw = fakeVoiceGateway(), signing = { secret: SIGN, mode: "optional" }, withConnect = true, time = fakeTime(), stateDir, taint = true, guardConfigured = true, ownerAllowFrom = () => [], taintSticky = "unset", tokenIssue } = {}) {
   const logs = [];
   const taints = []; // every taint mark the call wrote: {key, reason, untilMs, sticky}
   const log = { info: (t, m) => logs.push(`${t}: ${m}`), warn: (t, m) => logs.push(`${t}: ${m}`), error: (t, m) => logs.push(`${t}: ${m}`) };
@@ -48,7 +48,7 @@ async function harness({ env = {}, gw = fakeVoiceGateway(), signing = { secret: 
     token: APP_TOKEN, gatewayUrl: "http://127.0.0.1:1", gatewayToken: GW_TOKEN, configPath: "/nonexistent/openclaw.json", log, now: time.now, stateDir, signing,
     env: { BASHT_VOICE_CALL: "on", ...env },
     voiceCallDeps: {
-      setTimer: time.setTimer, clearTimer: time.clearTimer, guardConfigured: () => guardConfigured, ownerAllowFrom, ...(taintSticky ? { taintSticky } : {}),
+      setTimer: time.setTimer, clearTimer: time.clearTimer, guardConfigured: () => guardConfigured, ownerAllowFrom, ...(taintSticky === "unset" ? {} : { taintSticky }), ...(tokenIssue ? { tokenIssue } : {}),
       ...(taint ? { markTainted: typeof taint === "function" ? async (k, o) => { taints.push({ key: k, ...o }); return taint(k, o); } : async (k, o) => { taints.push({ key: k, ...o }); } } : {}),
       ...(withConnect ? { connect: ({ onClose }) => { connects.push(1); return connectVoiceLink({ url: "ws://127.0.0.1:1", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }); } } : {}),
     },
@@ -563,7 +563,7 @@ test("GET /voice/call/status: bearer only, the fixed identity of the call and th
 test("wiring (source): server.js gives the voice call its OWN connection factory, only with the flag on, and scrubs the optional token from the environment", () => {
   const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
   assert.match(src, /import \{ connectVoiceLink \} from "\.\/gateway-voice-link\.js"/);
-  assert.match(src, /voiceCallDeps: VOICE_CALL_ON \? \{\s*connect: \(\{ onClose \}\) => connectVoiceLink\(\{ url: .*token: VOICE_GATEWAY_TOKEN, onClose \}\),\s*markTainted: createTaintMarker\(STATE_DIR\)/);
+  assert.match(src, /voiceCallDeps: VOICE_CALL_ON \? \{\s*\.\.\.\(VOICE_TOKEN_ISSUE \? \{ tokenIssue: VOICE_TOKEN_ISSUE \} : \{ connect: \(\{ onClose \}\) => connectVoiceLink\(\{ url: .*token: VOICE_GATEWAY_TOKEN, onClose \}\) \}\),[\s\S]*?markTainted: createTaintMarker\(STATE_DIR\)/);
   assert.match(src, /delete process\.env\.BASHT_VOICE_GATEWAY_TOKEN/);
   assert.ok(!/connectVoiceLink\([^)]*pendingLink|pendingLink[^;\n]*voice/i.test(src), "the voice call never rides on the admin link");
   const bridge = fs.readFileSync(new URL("./app-bridge.js", import.meta.url), "utf8");
@@ -665,26 +665,28 @@ test("I2: the owner's app session is TAINTED before the provider session exists 
     const r = await h.start();
     assert.equal(r.status, 200, r.text);
     assert.equal(h.taints.length, 1);
-    assert.deepEqual(h.taints[0], { key: APP_SESSION_KEY, reason: "voice", untilMs: t0 + 600_000 + TAINT_AFTER_MS, sticky: false });
+    assert.deepEqual(h.taints[0], { key: APP_SESSION_KEY, reason: "voice", untilMs: t0 + 600_000 + TAINT_AFTER_MS, sticky: true });
     assert.equal(order[0], "mark@1", "written after connect, BEFORE talk.client.create");
     assert.deepEqual(h.frames(), ["connect", "talk.client.create"]);
     assert.equal(r.json.endsAt, t0 + 600_000, "start returns endsAt (epoch ms)");
     h.time.advance(90_000);
     assert.equal((await h.end(SYNTHETIC_SESSION)).status, 200);
     assert.equal(h.taints.length, 2);
-    assert.deepEqual(h.taints[1], { key: APP_SESSION_KEY, reason: "voice", untilMs: t0 + 90_000 + TAINT_AFTER_MS, sticky: false });
+    assert.deepEqual(h.taints[1], { key: APP_SESSION_KEY, reason: "voice", untilMs: t0 + 90_000 + TAINT_AFTER_MS, sticky: true });
   } finally { await h.close(); }
 });
 
-test("I2: the max-duration hang-up also refreshes the mark; BASHT_VOICE_CALL_TAINT_STICKY is the owner's opt-in (sticky mark)", async () => {
-  const h = await harness({ taintSticky: true });
+test("I2: the max-duration hang-up also refreshes the mark; the mark is STICKY by default (owner decision), only an explicit off writes a plain window", async () => {
+  const h = await harness({});
   try {
     await h.start();
-    assert.equal(h.taints[0].sticky, true);
+    assert.equal(h.taints[0].sticky, true, "sticky when nothing says otherwise");
     h.time.advance(600_000);
     await h.time.fire(600_000);
-    assert.equal(h.taints.length, 2); assert.equal(h.taints[1].untilMs, h.time.now() + TAINT_AFTER_MS);
+    assert.equal(h.taints.length, 2); assert.equal(h.taints[1].untilMs, h.time.now() + TAINT_AFTER_MS); assert.equal(h.taints[1].sticky, true);
   } finally { await h.close(); }
+  const off = await harness({ taintSticky: false });
+  try { await off.start(); assert.equal(off.taints[0].sticky, false, "BASHT_VOICE_CALL_TAINT_STICKY=off (discouraged) is honoured"); } finally { await off.close(); }
 });
 
 test("I2 NEGATIVE: a taint mark that cannot be written REFUSES the call (503 taint_failed): no talk.client.create, the socket is closed, slot and budget untouched", async () => {
@@ -845,11 +847,10 @@ test("Codex P2: the link cap is above the longest configurable tool deadline (30
   link.close();
 });
 
-test("wiring (source): server.js writes the taint mark through createTaintMarker, ensures the taint dir, and warns when the voice token is the shared one", () => {
+test("wiring (source): server.js writes the taint mark through createTaintMarker, ensures the taint dir", () => {
   const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
   assert.match(src, /import \{ createTaintMarker, ensureTaintDir \} from "\.\/app-taint\.js"/);
   assert.match(src, /ensureTaintDir\(STATE_DIR\)/);
-  assert.match(src, /BASHT_VOICE_GATEWAY_TOKEN is not set/);
   const bridge = fs.readFileSync(new URL("./app-bridge.js", import.meta.url), "utf8");
   assert.ok(!/reason:\s*["'](owner_allow_from|resume_guard_missing|taint_failed|taint_unavailable)/.test(bridge), "voice-call reason literals live in app-bridge-voice-call.js");
 });
@@ -866,7 +867,7 @@ test("review 2: a start that wrote the taint mark but then fails talk.client.cre
       assert.ok(r.status >= 502, `${name} ${r.status}`);
       assert.equal(h.taints.length, 2, name);
       assert.equal(h.taints[0].untilMs, t0 + 600_000 + TAINT_AFTER_MS);
-      assert.deepEqual(h.taints[1], { key: APP_SESSION_KEY, reason: "voice", untilMs: t0 + TAINT_AFTER_MS, sticky: false }, "shortened: no call ran");
+      assert.deepEqual(h.taints[1], { key: APP_SESSION_KEY, reason: "voice", untilMs: t0 + TAINT_AFTER_MS, sticky: true }, "shortened: no call ran");
     } finally { await h.close(); }
   }
 });
@@ -964,4 +965,49 @@ test("review 5: a stale re-probe FAILURE does not re-close a capability a newer 
   failProbe(); await sleep(20);
   assert.equal(svc.status().reason, undefined, "no stale failure resurrects the issue");
   await svc.shutdown();
+});
+
+// ---------------------------------------------------------------- owner decisions: mandatory dedicated token, sticky by default ----------------------------------------------------
+
+test("owner decision 1: voiceTokenIssue — unset, blank or equal to the shared gateway token is no_voice_token; a different token is fine", () => {
+  const SHARED = "synthetic-shared-gateway-token-0123456789";
+  for (const v of [undefined, null, "", "   ", SHARED, `  ${SHARED}  `]) assert.equal(voiceTokenIssue(v, SHARED), "no_voice_token", JSON.stringify(v));
+  assert.equal(voiceTokenIssue("synthetic-voice-token-0123456789abcdef", SHARED), null);
+  assert.equal(voiceTokenIssue("synthetic-voice-token-0123456789abcdef", ""), null, "no shared token known: only the blank case closes");
+  assert.equal(voiceTokenIssue("synthetic-voice-token-0123456789abcdef", undefined), null);
+});
+
+test("owner decision 1 NEGATIVE: no usable voice token => closed with no_voice_token: /status open:false, no voice.call.v1, start 404, nothing connects, no fallback", async () => {
+  const h = await harness({ withConnect: false, tokenIssue: "no_voice_token" });
+  try {
+    const st = await h.call("GET", "/status", undefined, { signed: false });
+    assert.deepEqual(st.json.voiceCall.reason, "no_voice_token"); assert.equal(st.json.voiceCall.open, false); assert.equal(st.json.voiceCall.enabled, true);
+    assert.ok(!st.json.features.includes(VOICE_CALL_FEATURE));
+    const r = await h.start(); assert.equal(r.status, 404); assert.deepEqual(r.json, { ok: false, error: "voice_call_unavailable", reason: "no_voice_token" });
+    for (const x of [await h.tool({}), await h.end(SYNTHETIC_SESSION)]) assert.equal(x.status, 404, "no call can exist: tool / end find no session");
+    assert.equal((await h.call("GET", "/voice/call/status")).json.reason, "no_voice_token");
+    assert.equal(h.gw.sockets.length, 0); assert.equal(h.taints.length, 0);
+  } finally { await h.close(); }
+  // even with a connection factory wired, the token issue wins (it is checked first): the shared token is never tried
+  const h2 = await harness({ tokenIssue: "no_voice_token" });
+  try { const r = await h2.start(); assert.equal(r.status, 404); assert.equal(r.json.reason, "no_voice_token"); assert.equal(h2.connects.length, 0); } finally { await h2.close(); }
+});
+
+test("owner decision 1: wiring (source) — server.js has NO fallback to the shared gateway token for voice, closes on no_voice_token, and never logs the token", () => {
+  const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
+  const line = src.split("\n").find((l) => l.startsWith("const VOICE_GATEWAY_TOKEN"));
+  assert.ok(line, "the voice token line exists");
+  assert.ok(!/OPENCLAW_GATEWAY_TOKEN/.test(line), "no fallback to the shared token");
+  assert.match(src, /const VOICE_TOKEN_ISSUE = VOICE_CALL_ON \? voiceTokenIssue\(VOICE_GATEWAY_TOKEN, OPENCLAW_GATEWAY_TOKEN\) : null;/);
+  assert.ok(!/BASHT_VOICE_GATEWAY_TOKEN is not set/.test(src), "the start-up warning is replaced by the status reason");
+  assert.ok(!/log\.(info|warn|error)\([^)]*VOICE_GATEWAY_TOKEN/.test(src), "the token is never logged");
+  assert.match(src, /delete process\.env\.BASHT_VOICE_GATEWAY_TOKEN/);
+  assert.match(src, /taintSticky: String\(process\.env\.BASHT_VOICE_CALL_TAINT_STICKY \?\? ""\)\.trim\(\)\.toLowerCase\(\) !== "off"/);
+});
+
+test("owner decision 2: sticky is the default at every layer (bridge without the option, service default), off only when explicitly passed", async () => {
+  const svcMarks = [];
+  const svc = createVoiceCallService({ markTainted: async (k, o) => { svcMarks.push(o); }, config: voiceCallConfigFromEnv({}), connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: fakeVoiceGateway().FakeWS, onClose }) });
+  await svc.start(); await svc.end({ sessionId: SYNTHETIC_SESSION });
+  assert.deepEqual(svcMarks.map((m) => m.sticky), [true, true]);
 });
