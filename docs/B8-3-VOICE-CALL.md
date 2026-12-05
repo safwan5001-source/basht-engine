@@ -124,7 +124,7 @@ Request (exactly these keys):
 total length <= `BASHT_VOICE_CALL_MAX_ARGS_CHARS` (`413 args_too_large`); no question = `400 bad_args`.
 `toolCallId`: `[A-Za-z0-9_.:-]{1,128}`.
 
-`200` (waits up to the tool timeout for the agent's final text):
+`200` (waits for the agent's final text; ONE deadline of `BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC` — never past the call's `endsAt` — covers both the gateway's ack of the tool call and the wait for the run. No answer succeeds after it, even one already buffered: `504 tool_timeout`):
 ```json
 { "ok": true, "sessionId": "…", "toolCallId": "…", "status": "final", "text": "<spoken answer>", "truncated": false, "durationMs": 8400 }
 ```
@@ -157,7 +157,7 @@ limits: { maxDurationSec, toolTimeoutSec, maxArgsChars, maxResultChars, concurre
 
 `voiceCall` is always present: flag off => `{ "enabled": false, "open": false, "reason": "disabled" }`. Flag on =>
 `{ enabled: true, open, reason?, busy, maxDurationSec, dailyMaxSec, dailyRemainingSec }` (no session id, no secret).
-`features` gains `"voice.call.v1"` only while `open` is true. `open` is false when: no gateway link wired (`no_voice_link`), signing
+`features` gains `"voice.call.v1"` only while `open` is true, i.e. only while a call could really start (a start would not be answered 429/404). `open` is false when: no gateway link wired (`no_voice_link`), signing
 not active (`signing_required`), the last connection attempt saw a wrong grant (`scopes_too_broad` / `scopes_not_granted`), or the
 daily budget is below the minimum for a call (`daily_budget_exhausted`).
 

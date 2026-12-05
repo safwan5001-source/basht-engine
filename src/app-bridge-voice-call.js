@@ -40,7 +40,6 @@ export const STARTS_PER_MINUTE = 6;
 export const MAX_TOOL_CALLS_PER_CALL = 40;
 export const MAX_TOOLS_IN_FLIGHT = 2;
 const CREATE_TIMEOUT_MS = 30_000;
-const TOOL_ACK_TIMEOUT_MS = 30_000;
 const CLOSE_TIMEOUT_MS = 5_000;
 const ENDED_KEPT = 16;
 const TOOL_CALL_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -197,7 +196,8 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
       else if (lastConnectIssue) reason = lastConnectIssue;
       else if (remainingSec() < MIN_CALL_SEC) reason = "daily_budget_exhausted";
       return {
-        enabled: true, open: !!connect && signingActive && !lastConnectIssue, ...(reason ? { reason } : {}),
+        // `open` = a call could really start now (the page and /status gate voice.call.v1 on it): a spent daily budget closes it too
+        enabled: true, open: reason === null, ...(reason ? { reason } : {}),
         busy: !!active || starting,
         active: active ? { sessionId: active.sessionId, endsAt: active.endsAt, remainingSec: Math.max(0, Math.ceil((active.endsAt - now()) / 1000)) } : null,
         budget: budgetView(),
@@ -298,25 +298,33 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
       if (a.inflight >= MAX_TOOLS_IN_FLIGHT) throw voiceError(429, "tool_busy");
       a.inflight += 1;
       const t0 = now();
+      // ONE deadline for the whole consult: the ack of talk.client.toolCall and the wait for the run share it, and it never outlives the call
+      const deadline = Math.min(t0 + config.toolTimeoutMs, a.endsAt);
+      const timedOut = () => ({ status: 504, body: { ok: false, error: "tool_timeout" } });
       const entry = { hash, promise: null };
       entry.promise = (async () => {
         const outcome = async () => {
+          const ackBudget = deadline - now();
+          if (ackBudget <= 0) return timedOut();
           let ack;
           try {
-            ack = await a.link.request("talk.client.toolCall", { sessionKey: VOICE_CALL_FIXED.sessionKey, voiceSessionId: sessionId, callId: toolCallId, name, args: norm }, { timeoutMs: TOOL_ACK_TIMEOUT_MS });
+            ack = await a.link.request("talk.client.toolCall", { sessionKey: VOICE_CALL_FIXED.sessionKey, voiceSessionId: sessionId, callId: toolCallId, name, args: norm }, { timeoutMs: ackBudget });
           } catch (err) {
             if (err?.refused) return { status: 502, body: { ok: false, error: "tool_failed", reason: "refused" } };
-            return err?.code === "timeout" ? { status: 504, body: { ok: false, error: "tool_timeout" } } : { status: 503, body: { ok: false, error: "session_ended" } };
+            return err?.code === "timeout" ? timedOut() : { status: 503, body: { ok: false, error: "session_ended" } };
           }
           const runId = typeof ack?.runId === "string" && ack.runId ? ack.runId : null;
           if (!runId) return { status: 502, body: { ok: false, error: "tool_failed", reason: "no_run" } };
-          const budgetMs = Math.max(100, Math.min(config.toolTimeoutMs - (now() - t0), a.endsAt - now()));
-          const r = await a.link.awaitRun(runId, { timeoutMs: budgetMs });
+          // no answer may succeed after the deadline, not even a final that was already buffered
+          const left = deadline - now();
+          if (left <= 0) return timedOut();
+          const r = await a.link.awaitRun(runId, { timeoutMs: left });
+          if (r.state !== "link_down" && now() > deadline) return timedOut();
           if (r.state === "final") {
             const c = cleanConsultText(r.text, config.maxResultChars);
             return { status: 200, body: { ok: true, sessionId, toolCallId, status: "final", text: c.text, truncated: c.truncated, durationMs: now() - t0 }, resultChars: c.text.length };
           }
-          if (r.state === "timeout") return { status: 504, body: { ok: false, error: "tool_timeout" } };
+          if (r.state === "timeout") return timedOut();
           if (r.state === "link_down") return { status: 410, body: { ok: false, error: "session_ended" } };
           return { status: 502, body: { ok: false, error: "tool_failed", reason: r.state } }; // error | aborted
         };

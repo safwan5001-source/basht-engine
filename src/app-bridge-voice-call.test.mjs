@@ -566,3 +566,87 @@ test("wiring (source): server.js gives the voice call its OWN connection factory
   const bridge = fs.readFileSync(new URL("./app-bridge.js", import.meta.url), "utf8");
   assert.ok(!/link\??\.request\(\s*["']talk\./.test(bridge) && !/writeLink[^;\n]*talk\./.test(bridge), "no talk.* RPC over the admin or the write link");
 });
+
+// ---------------------------------------------------------------- Codex review: one deadline per tool call; open = a call could really start ----------------------------------------------------
+
+/** A gateway whose toolCall ack comes after `ackMs`, followed by the run's final text 5 ms later. */
+const slowAckGateway = (ackMs) => fakeVoiceGateway({ onReq: (f, reply, sock) => {
+  if (f.method !== "talk.client.toolCall") return false;
+  setTimeout(() => {
+    reply(true, { runId: "run-slow", idempotencyKey: "k", agentId: "main", agentSessionKey: f.params.sessionKey });
+    setTimeout(() => sock.emit({ type: "event", event: "chat", payload: { runId: "run-slow", state: "final", message: { text: "late answer" } } }), 5);
+  }, ackMs);
+  return true;
+} });
+
+test("tool deadline covers the ACK too: a slow talk.client.toolCall ack cannot push a success past the deadline (504, no late answer)", async () => {
+  const gw = slowAckGateway(600);
+  const s2 = createVoiceCallService({ config: { ...voiceCallConfigFromEnv({}), toolTimeoutMs: 150 },
+    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+  await s2.start();
+  const t0 = Date.now();
+  const r = await s2.tool(T);
+  assert.equal(r.status, 504); assert.deepEqual(r.body, { ok: false, error: "tool_timeout" });
+  assert.ok(Date.now() - t0 < 450, `answered at the deadline, not after the ack (${Date.now() - t0} ms)`);
+  await sleep(700); // the late ack and final arrive: nothing changes, the outcome stays the cached 504
+  assert.equal((await s2.tool(T)).status, 504);
+  await s2.shutdown();
+});
+
+test("BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC=5 with an ack that takes 5.6 s: 504 at ~5 s, never a 200", async () => {
+  const gw = slowAckGateway(5600);
+  const config = voiceCallConfigFromEnv({ BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC: "5" });
+  assert.equal(config.toolTimeoutMs, 5000);
+  const svc = createVoiceCallService({ config, connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+  await svc.start();
+  const t0 = Date.now();
+  const r = await svc.tool(T);
+  assert.equal(r.status, 504);
+  assert.ok(Date.now() - t0 >= 4900 && Date.now() - t0 < 5600, `${Date.now() - t0} ms`);
+  await svc.shutdown();
+}, { timeout: 20000 });
+
+test("tool deadline: a final that is already buffered when the deadline has passed is still a 504 (no 100 ms grace)", async () => {
+  const time = fakeTime();
+  const gw = fakeVoiceGateway({ onReq: (f, reply, sock) => {
+    if (f.method !== "talk.client.toolCall") return false;
+    sock.emit({ type: "event", event: "chat", payload: { runId: "run-b", state: "final", message: { text: "buffered answer" } } }); // buffered before the ack
+    time.advance(61_000); // the ack arrives after the 60 s deadline
+    reply(true, { runId: "run-b" });
+    return true;
+  } });
+  const svc = createVoiceCallService({ config: voiceCallConfigFromEnv({ BASHT_VOICE_CALL_MAX_SEC: "600" }), now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
+    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+  await svc.start();
+  const r = await svc.tool(T);
+  assert.equal(r.status, 504); assert.deepEqual(r.body, { ok: false, error: "tool_timeout" });
+  assert.ok(!JSON.stringify(r.body).includes("buffered answer"));
+  await svc.shutdown();
+});
+
+test("a consult that ends inside the deadline still succeeds (the deadline is not tighter than before)", async () => {
+  const gw = slowAckGateway(40);
+  const svc = createVoiceCallService({ config: { ...voiceCallConfigFromEnv({}), toolTimeoutMs: 1000 }, connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+  await svc.start();
+  const r = await svc.tool(T);
+  assert.equal(r.status, 200); assert.equal(r.body.text, "late answer");
+  await svc.shutdown();
+});
+
+test("capability follows reality: with less than the minimum budget left, open is false, voice.call.v1 is gone from /status, and it returns the next UTC day", async () => {
+  const h = await harness({ env: { BASHT_VOICE_CALL_MAX_SEC: "55", BASHT_VOICE_CALL_DAILY_MAX_SEC: "60" } });
+  try {
+    const open = await h.call("GET", "/status", undefined, { signed: false });
+    assert.equal(open.json.voiceCall.open, true); assert.ok(open.json.features.includes(VOICE_CALL_FEATURE));
+    await h.start(); h.time.advance(45_000); await h.end(SYNTHETIC_SESSION); // 15 s left (< 20 s minimum)
+    const s = await h.call("GET", "/status", undefined, { signed: false });
+    assert.equal(s.json.voiceCall.open, false); assert.equal(s.json.voiceCall.reason, "daily_budget_exhausted"); assert.equal(s.json.voiceCall.dailyRemainingSec, 15);
+    assert.ok(!s.json.features.includes(VOICE_CALL_FEATURE), "never advertised while every start would be a 429");
+    const st = await h.call("GET", "/voice/call/status");
+    assert.equal(st.json.open, false); assert.equal(st.json.reason, "daily_budget_exhausted");
+    assert.equal((await h.start()).status, 429);
+    h.time.advance(24 * 3600 * 1000);
+    const next = await h.call("GET", "/status", undefined, { signed: false });
+    assert.equal(next.json.voiceCall.open, true); assert.ok(next.json.features.includes(VOICE_CALL_FEATURE));
+  } finally { await h.close(); }
+});
