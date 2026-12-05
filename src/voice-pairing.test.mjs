@@ -78,7 +78,7 @@ test("failures: refused by the gateway, no websocket, no credential, no usable c
   assert.deepEqual(await pair(gw, s, { sharedToken: "" }), { state: "refused", code: "pairing_failed" });
   assert.deepEqual(await pair(gw, s, { device: null }), { state: "refused", code: "pairing_failed" });
   class NoNonce { constructor() { setImmediate(() => this.onmessage?.({ data: JSON.stringify({ type: "event", event: "connect.challenge", payload: {} }) })); } send() { throw new Error("must not send"); } close() {} }
-  assert.deepEqual(await pair(gw, s, { WebSocketImpl: NoNonce }), { state: "refused", code: "pairing_failed" });
+  assert.deepEqual(await pair(gw, s, { WebSocketImpl: NoNonce }), { state: "refused", code: "pairing_failed", detail: "challenge_unusable" });
   class Down { constructor() { setImmediate(() => this.onclose?.({})); } close() {} }
   assert.deepEqual(await pair(gw, s, { WebSocketImpl: Down }), { state: "refused", code: "link_down" });
   class Silent { constructor() {} close() {} }

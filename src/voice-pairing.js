@@ -38,7 +38,7 @@ export async function pairVoiceDevice({ url, sharedToken, device, stateDir, WebS
         const platform = process.platform;
         let block = null;
         try { block = signedDeviceBlock(device, { clientId: VOICE_LINK_CONFIG.client.id, clientMode: VOICE_LINK_CONFIG.client.mode, role: VOICE_LINK_CONFIG.role, scopes, token: sharedToken, nonce: f.payload?.nonce, ts: f.payload?.ts, platform }); } catch { block = null; }
-        if (!block) return finish({ state: "refused", code: "pairing_failed" });
+        if (!block) return finish({ state: "refused", code: "pairing_failed", detail: "challenge_unusable" });
         try {
           sock.send(JSON.stringify({ type: "req", id: "pair1", method: "connect", params: {
             minProtocol: PROTOCOL, maxProtocol: PROTOCOL,
@@ -63,8 +63,8 @@ export async function pairVoiceDevice({ url, sharedToken, device, stateDir, WebS
       const bad = checkGrantedScopes(auth?.scopes);
       if (bad) return finish({ state: "refused", code: bad }); // approved for more (or less) than read + talk: nothing is stored
       const tok = auth?.deviceToken;
-      if (typeof tok !== "string" || !tok) return finish({ state: "refused", code: "pairing_failed" });
-      try { writeVoiceToken(stateDir, tok); } catch { return finish({ state: "refused", code: "pairing_failed" }); }
+      if (typeof tok !== "string" || !tok) return finish({ state: "refused", code: "pairing_failed", detail: "no_device_token_in_hello" });
+      try { writeVoiceToken(stateDir, tok); } catch { return finish({ state: "refused", code: "pairing_failed", detail: "token_not_storable" }); }
       finish({ state: "paired", scopes: [...auth.scopes] });
     };
   });
