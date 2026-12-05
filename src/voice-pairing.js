@@ -16,6 +16,8 @@ import { signedDeviceBlock, writeVoiceToken } from "./voice-device.js";
 import { VOICE_LINK_CONFIG, checkGrantedScopes } from "./gateway-voice-link.js";
 
 const PROTOCOL = 4;
+/** The gateway's own refusal code, reduced to a harmless token for the operator's diagnosis (never free text). */
+const codeOf = (v) => (typeof v === "string" && /^[A-Za-z0-9_.-]{1,60}$/.test(v) ? v : undefined);
 
 export async function pairVoiceDevice({ url, sharedToken, device, stateDir, WebSocketImpl = globalThis.WebSocket, timeoutMs = 20_000, setTimer = setTimeout, clearTimer = clearTimeout }) {
   if (typeof WebSocketImpl !== "function") return { state: "refused", code: "no_websocket" };
@@ -53,9 +55,9 @@ export async function pairVoiceDevice({ url, sharedToken, device, stateDir, WebS
           // the request must be for THIS device and for read + talk only: a pending request for anything else is never offered for approval
           const req = Array.isArray(d.requestedScopes) ? d.requestedScopes : null;
           if (req && checkGrantedScopes(req) === null) return finish({ state: "pending", requestId: d.requestId });
-          return finish({ state: "refused", code: "pairing_failed" });
+          return finish({ state: "refused", code: "pairing_failed", detail: "pending_request_not_read_talk_only" });
         }
-        return finish({ state: "refused", code: "pairing_failed" });
+        return finish({ state: "refused", code: "pairing_failed", detail: codeOf(d?.code) ?? codeOf(f.error?.code) });
       }
       const auth = f.payload?.auth;
       const bad = checkGrantedScopes(auth?.scopes);

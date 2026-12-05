@@ -63,17 +63,17 @@ test("NEGATIVE: a pending request for another device or for wider scopes is neve
   const wide = class extends fakeVoiceGateway().FakeWS {
     send(raw) { const f = JSON.parse(raw); setImmediate(() => this.emit({ type: "res", id: f.id, ok: false, error: { code: "NOT_PAIRED", message: "x", details: { code: "PAIRING_REQUIRED", requestId: "req-synthetic-0002", deviceId: s.device.deviceId, requestedScopes: ["operator.read", "operator.talk", "operator.admin"] } } })); }
   };
-  assert.deepEqual(await pair({ FakeWS: wide }, s), { state: "refused", code: "pairing_failed" });
+  assert.deepEqual(await pair({ FakeWS: wide }, s), { state: "refused", code: "pairing_failed", detail: "pending_request_not_read_talk_only" });
   const other = class extends wide { send(raw) { const f = JSON.parse(raw); setImmediate(() => this.emit({ type: "res", id: f.id, ok: false, error: { code: "NOT_PAIRED", message: "x", details: { code: "PAIRING_REQUIRED", requestId: "req-synthetic-0003", deviceId: "e".repeat(64), requestedScopes: ["operator.read", "operator.talk"] } } })); } };
-  assert.deepEqual(await pair({ FakeWS: other }, s), { state: "refused", code: "pairing_failed" });
+  assert.deepEqual(await pair({ FakeWS: other }, s), { state: "refused", code: "pairing_failed", detail: "pending_request_not_read_talk_only" });
   const badId = class extends wide { send(raw) { const f = JSON.parse(raw); setImmediate(() => this.emit({ type: "res", id: f.id, ok: false, error: { code: "NOT_PAIRED", message: "x", details: { code: "PAIRING_REQUIRED", requestId: "bad id!", deviceId: s.device.deviceId, requestedScopes: ["operator.read", "operator.talk"] } } })); } };
-  assert.deepEqual(await pair({ FakeWS: badId }, s), { state: "refused", code: "pairing_failed" });
+  assert.deepEqual(await pair({ FakeWS: badId }, s), { state: "refused", code: "pairing_failed", detail: "pending_request_not_read_talk_only" });
 });
 
 test("failures: refused by the gateway, no websocket, no credential, no usable challenge, link down, timeout: all refused, nothing stored", async () => {
   const s = setup();
   const gw = fakeVoiceGateway({ deviceAuth: { token: "another-shared-token-0123456789", deviceId: s.device.deviceId, approvedScopes: ["operator.read", "operator.talk"] } });
-  assert.deepEqual(await pair(gw, s), { state: "refused", code: "pairing_failed" }, "wrong shared token");
+  assert.deepEqual(await pair(gw, s), { state: "refused", code: "pairing_failed", detail: "AUTH_TOKEN_MISMATCH" }, "wrong shared token: the gateway's own code is reported for the operator");
   assert.deepEqual(await pair(gw, s, { WebSocketImpl: null }), { state: "refused", code: "no_websocket" });
   assert.deepEqual(await pair(gw, s, { sharedToken: "" }), { state: "refused", code: "pairing_failed" });
   assert.deepEqual(await pair(gw, s, { device: null }), { state: "refused", code: "pairing_failed" });

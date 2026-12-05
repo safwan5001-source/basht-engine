@@ -1764,8 +1764,8 @@ if (VOICE_CALL_ON) {
     try {
       await ensureGatewayRunning();
       const r = await pairVoiceDevice({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, sharedToken: OPENCLAW_GATEWAY_TOKEN, device, stateDir: STATE_DIR });
-      log.info("voice-call", `pairing ${r.state}${r.code ? ` ${r.code}` : ""}`);
-      if (r.state === "refused") return res.status(r.code === "scopes_too_broad" ? 409 : 502).json({ ok: false, error: r.code, deviceId: device.deviceId });
+      log.info("voice-call", `pairing ${r.state}${r.code ? ` ${r.code}` : ""}${r.detail ? ` (${r.detail})` : ""}`);
+      if (r.state === "refused") return res.status(r.code === "scopes_too_broad" ? 409 : 502).json({ ok: false, error: r.code, ...(r.detail ? { detail: r.detail } : {}), deviceId: device.deviceId });
       return res.json({ ok: true, state: r.state, deviceId: device.deviceId, ...(r.requestId ? { requestId: r.requestId } : {}), ...(r.scopes ? { scopes: r.scopes } : {}) });
     } catch (err) {
       log.warn("voice-call", `pairing error ${err?.code ?? "error"}`);
