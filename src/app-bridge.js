@@ -27,6 +27,7 @@
 //   /app/v1/automations*, /usage, /memory/*, /capabilities -> src/app-control.js (B5–B7: read-mostly views, two cron switches)
 //   /app/v1/threads/*              -> src/app-bridge-threads.js (B4 independent conversations) ONLY while BASHT_THREADS=on; else 404
 //   /app/v1/files*                 -> src/app-bridge-files.js (B7 documents) ONLY while BASHT_FILES=on (and threads open); else 404
+//   /app/v1/voice/call/*           -> src/app-bridge-voice-call.js (B8-3 realtime voice call) ONLY while BASHT_VOICE_CALL=on; else 404 not_found
 //
 // Trust model
 // - Off unless BASHT_APP_TOKEN (>= 32 chars) is set. The app holds only that token; it never sees OPENCLAW_GATEWAY_TOKEN
@@ -63,6 +64,7 @@ import { SEND_BODY_LIMIT, cleanLiveText, createRefCache, checkMediaFile, extract
 import { CURSOR_RE, STEPS_EVERY_MS, anchoredPage, cleanSnippet, createResetLedger, isResetRow, registerConvoRoutes, rowId, stepsFrom } from "./app-bridge-convo.js";
 import { DEFINITE_REFUSALS, THREAD_FEATURES, threadsEnabled } from "./thread-keys.js";
 import { assistantRunId, createSendGate, isResumedRow, registerThreadRoutes, userRowRunId } from "./app-bridge-threads.js";
+import { VOICE_CALL_FEATURE, createVoiceCallService, summarizeVoiceCall, registerVoiceCallRoutes, voiceCallConfigFromEnv, voiceCallEnabled, ownerAllowFromIssue, readOwnerAllowFrom } from "./app-bridge-voice-call.js";
 import { FILE_DEFINITE_REFUSALS, FILE_LIMITS, createFilesService, filesEnabled, outboxMediaHandler, outboxOf, registerFileRoutes } from "./app-bridge-files.js";
 
 export const APP_SESSION = "app:owner";
@@ -314,7 +316,7 @@ async function readCompletionStream(body, onText, onEngineRunId) {
  * @returns {import("express").Router | null} null when the bridge is not enabled
  */
 export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, log, fetchImpl = fetch, now = Date.now, gatewayCall: rawGatewayCall, link,
-  writeLink, stateDir, workspaceDir, transcribe, transcribeTimeoutMs = TRANSCRIBE_TIMEOUT_MS, signing, env = process.env, recentAcceptMs, threadsGate, filesDeps = {}, searchDeadlineMs }) {
+  writeLink, stateDir, workspaceDir, transcribe, transcribeTimeoutMs = TRANSCRIBE_TIMEOUT_MS, signing, env = process.env, recentAcceptMs, threadsGate, filesDeps = {}, searchDeadlineMs, voiceCallDeps = {} }) {
   const appToken = String(token ?? "").trim();
   if (appToken.length < MIN_TOKEN_LENGTH) return null;
   // B4: independent conversations. OFF unless BASHT_THREADS=on: then nothing below behaves differently from before batch 4.
@@ -348,6 +350,34 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   const outbox = filesService ? outboxOf(filesDeps.outbox) : null;
   const markTainted = filesService && typeof filesDeps.markTainted === "function" ? filesDeps.markTainted : null;
   const filesReason = () => (filesService ? (threadsOpen() ? null : "threads_unavailable") : filesWhy);
+  // B8-3: the realtime voice call. OFF unless BASHT_VOICE_CALL=on: then no route, no capability id, and /status says enabled:false.
+  // `voiceCallDeps.connect` opens the call's OWN read+talk gateway connection (src/gateway-voice-link.js); without it the feature stays closed.
+  // review item 3: cheap writability check of the taint dir (or, while it does not exist yet, of the state dir that will hold it)
+  const taintDirWritable = () => {
+    if (typeof voiceCallDeps.taintWritable === "function") return voiceCallDeps.taintWritable() === true;
+    if (typeof stateDir !== "string") return true; // no state dir wired (tests): the writer decides at start
+    try {
+      const dir = path.join(stateDir, "app-taint");
+      let st = null; try { st = fs.lstatSync(dir); } catch { /* not created yet */ }
+      if (st) { if (!st.isDirectory()) return false; fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK); } else fs.accessSync(stateDir, fs.constants.W_OK | fs.constants.X_OK);
+      return true;
+    } catch { return false; }
+  };
+  const voiceFlag = voiceCallEnabled(env);
+  const voiceService = voiceFlag ? createVoiceCallService({
+    config: voiceCallConfigFromEnv(env, (m) => log?.warn?.("voice-call", m)), connect: typeof voiceCallDeps.connect === "function" ? voiceCallDeps.connect : null,
+    now, log, stateDir, ...(voiceCallDeps.setTimer ? { setTimer: voiceCallDeps.setTimer, clearTimer: voiceCallDeps.clearTimer } : {}),
+    // review I2: the owner's app session is TAINTED for the call (the resume guard then asks the owner before any acting tool call)
+    markTainted: typeof voiceCallDeps.markTainted === "function" ? voiceCallDeps.markTainted : null, taintSticky: voiceCallDeps.taintSticky !== false, tokenIssue: typeof voiceCallDeps.tokenIssue === "string" && voiceCallDeps.tokenIssue ? voiceCallDeps.tokenIssue : null,
+    // review I3: guards read fresh on every status/start: the resume guard plugin is configured, and `commands.ownerAllowFrom` has no gateway-client
+    preflight: () => {
+      const guard = typeof voiceCallDeps.guardConfigured === "function" ? voiceCallDeps.guardConfigured() : resumeGuardConfigured(configPath);
+      if (!guard) return "resume_guard_missing";
+      const owner = ownerAllowFromIssue(typeof voiceCallDeps.ownerAllowFrom === "function" ? voiceCallDeps.ownerAllowFrom() : readOwnerAllowFrom(configPath));
+      if (owner) return owner;
+      return taintDirWritable() ? null : "taint_failed"; // a mark that cannot be written would refuse every start: say so in /status
+    },
+  }) : null;
   const router = express.Router();
   const resetState = { active: false }; // B1: shared by /new and /send (see app-bridge-convo.js)
   const runLinks = new Map(); // engine run id -> runId of /send (this process only)
@@ -479,20 +509,26 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
 
   // Cheap by design (the deploy tooling and the app poll it): the config file, in-memory state and, at most every 3 s, two read-only
   // counting reads over the persistent link (runs). No TTS call, no write.
+  const signingActive = () => verifier.active && !verifier.failClosed;
+  const voiceCallSummary = () => summarizeVoiceCall(voiceService, signingActive());
   const runsProbe = createRunsProbe({ link, now });
   router.get("/status", async (_req, res) => {
     const guard = readVoiceGuard(configPath, { stateDir });
+    // B8-3: the capability. Always present; `open` is true only while a call could start now (flag on, gateway link configured, signing
+    // active, no standing scope problem, budget left). Flag off: { enabled:false, open:false, reason:"disabled" }. No session id, no secret.
+    const voiceCall = voiceCallSummary();
     const version = link?.serverVersion?.() ?? null;
     res.json({
       ok: true, appSession: APP_SESSION_KEY, link: link ? link.status() : { state: "off" },
       // FEATURES is the shared voice contract with the app (src/fixtures/voice-contract.json); EXTRA_FEATURES are the non-voice ids after it
-      features: [...FEATURES, ...EXTRA_FEATURES, ...(threadsOpen() ? [...SEARCH_SCOPE_FEATURES, ...HISTORY_AROUND_FEATURES, ...THREAD_FEATURES] : []), ...(filesOpen() ? filesService.features() : [])],
+      features: [...FEATURES, ...EXTRA_FEATURES, ...(threadsOpen() ? [...SEARCH_SCOPE_FEATURES, ...HISTORY_AROUND_FEATURES, ...THREAD_FEATURES] : []), ...(filesOpen() ? filesService.features() : []), ...(voiceCall.open ? [VOICE_CALL_FEATURE] : [])],
       wrapper: { commit: wrapperCommit(env) }, // 12 hex characters of the build's commit, or null; nothing else from the environment
       // the limits /send and /media enforce (bytes), from the real constants; B7 (files open): + attachments.files
       attachments: filesOpen() ? { ...attachmentLimits(), files: filesService.limits() } : attachmentLimits(),
       // B7 (flag on only): whether the files routes are open (and why not), and the store's size (counts and bytes only)
       ...(filesFlag ? { files: filesService ? { open: filesOpen(), ...(filesOpen() ? {} : { reason: filesReason() }), usage: filesService.usage() }
         : { open: false, reason: filesReason() } } : {}),
+      voiceCall,
       voice: { ...speakStatus(guard, { linkUp: link?.isUp?.() === true, toolPath: !!speechDir }), warnings: guard.warnings },
       // turns running right now: a restart of the engine while this is above 0 makes the gateway re-run them (docs: release rule)
       runs: await runsProbe.read([...runs.values()].filter((r) => r.status === "running").length),
@@ -1127,6 +1163,11 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
     const closed = (res) => res.status(404).json({ ok: false, error: "files_unavailable", reason: filesReason() });
     if (filesService) registerFileRoutes(router, { service: filesService, isOpen: filesOpen, closed, hashMatchesSignature, signatureRejected, now, log });
     else router.use("/files", (_req, res) => closed(res));
+  }
+  if (voiceService) {
+    // B8-3: closed (no gateway link, signing not active) = 404 voice_call_unavailable + reason, like the other flags; /start, /tool and /end need a VERIFIED signature
+    registerVoiceCallRoutes(router, { service: voiceService, isSigned: (res) => res.locals.signedSha256 !== undefined, signingActive,
+      closed: (res, reason) => res.status(404).json({ ok: false, error: "voice_call_unavailable", reason }) });
   }
   router.use(createLiveRoutes({ link, log, threads }));
   // B5–B7: automations, usage, memory (read-only) and capabilities — same token gate, own fixed shapes (src/app-control.js)
