@@ -853,3 +853,115 @@ test("wiring (source): server.js writes the taint mark through createTaintMarker
   const bridge = fs.readFileSync(new URL("./app-bridge.js", import.meta.url), "utf8");
   assert.ok(!/reason:\s*["'](owner_allow_from|resume_guard_missing|taint_failed|taint_unavailable)/.test(bridge), "voice-call reason literals live in app-bridge-voice-call.js");
 });
+
+// ---------------------------------------------------------------- second review: taint shortened on a failed start, robust finish, taint dir in /status, stricter owner list, stale probe ----------------------------------------------------
+
+test("review 2: a start that wrote the taint mark but then fails talk.client.create / returns an unexpected answer shortens the mark to now + 15 min (no call, no long taint)", async () => {
+  for (const [name, create] of [["refused", { refuse: true }], ["unexpected", createAnswer({ model: "other-model" })]]) {
+    const gw = fakeVoiceGateway(name === "refused" ? { onReq: (f, reply) => (f.method === "talk.client.create" ? (reply(false, undefined, { code: "UNAVAILABLE", message: "provider down" }), true) : false) } : { create });
+    const h = await harness({ gw });
+    try {
+      const t0 = h.time.now();
+      const r = await h.start();
+      assert.ok(r.status >= 502, `${name} ${r.status}`);
+      assert.equal(h.taints.length, 2, name);
+      assert.equal(h.taints[0].untilMs, t0 + 600_000 + TAINT_AFTER_MS);
+      assert.deepEqual(h.taints[1], { key: APP_SESSION_KEY, reason: "voice", untilMs: t0 + TAINT_AFTER_MS, sticky: false }, "shortened: no call ran");
+    } finally { await h.close(); }
+  }
+});
+
+test("review 2: a failed start BEFORE the mark (connect refused) writes no mark at all", async () => {
+  const h = await harness({ gw: fakeVoiceGateway({ scopes: ["operator.read"] }) });
+  try { await h.start(); assert.equal(h.taints.length, 0); } finally { await h.close(); }
+});
+
+test("review 2: finish() is robust — a throwing logger or a throwing socket close can never leave the slot taken or reject the hang-up", async () => {
+  const time = fakeTime();
+  const gw = fakeVoiceGateway();
+  let throwLog = false;
+  const log = { info: (t, m) => { if (throwLog) throw new Error("log sink down"); }, warn() {}, error() {} };
+  const svc = createVoiceCallService({ markTainted: async () => {}, config: voiceCallConfigFromEnv({}), now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer, log,
+    connect: async ({ onClose }) => { const l = await connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }); return { ...l, close: () => { l.close(); throw new Error("socket close blew up"); } }; } });
+  await svc.start();
+  throwLog = true;
+  const r = await svc.end({ sessionId: SYNTHETIC_SESSION });
+  assert.ok(Number.isFinite(r.durationSec));
+  assert.equal(svc.status().busy, false, "the slot is free");
+  throwLog = false;
+  await svc.start(); // and the next call can start
+  throwLog = true;
+  time.advance(600_000);
+  await assert.doesNotReject(Promise.resolve(time.fire(600_000)), "the max-duration hang-up never rejects");
+  assert.equal(svc.status().busy, false);
+});
+
+test("review 3: an unwritable taint dir shows in /status (reason taint_failed) before any start; it opens again once writable", async () => {
+  const dir = tmp();
+  let writable = true;
+  const h = await harness({ stateDir: dir });
+  // real default check on a real dir
+  try {
+    assert.equal((await h.call("GET", "/status", undefined, { signed: false })).json.voiceCall.open, true);
+    fs.mkdirSync(path.join(dir, "app-taint"), { mode: 0o700 });
+    fs.chmodSync(path.join(dir, "app-taint"), 0o500);
+    const st = (await h.call("GET", "/status", undefined, { signed: false })).json.voiceCall;
+    if (process.getuid?.() !== 0) { assert.equal(st.open, false); assert.equal(st.reason, "taint_failed"); }
+    fs.chmodSync(path.join(dir, "app-taint"), 0o700);
+    assert.equal((await h.call("GET", "/status", undefined, { signed: false })).json.voiceCall.open, true);
+    // a non-directory at that name is unwritable for sure (also as root)
+    fs.rmSync(path.join(dir, "app-taint"), { recursive: true }); fs.writeFileSync(path.join(dir, "app-taint"), "x");
+    const st2 = (await h.call("GET", "/status", undefined, { signed: false })).json.voiceCall;
+    assert.equal(st2.open, false); assert.equal(st2.reason, "taint_failed");
+    assert.equal((await h.start()).json.reason, "taint_failed");
+    assert.equal(h.gw.sockets.length, 0, "refused before any connection");
+  } finally { await h.close(); }
+  void writable;
+});
+
+test("review 4: ownerAllowFrom — object entries and glob entries close the feature (fail closed)", () => {
+  for (const l of [[{ id: "gateway-client" }], [{ channel: "x", sender: "Gateway-Client" }], [["gateway-client"]], ["gateway-*"], ["gateway*"], ["*:*"], ["openclaw:*"], ["a*b"], { id: "gateway-client" }])
+    assert.equal(ownerAllowFromIssue(l), "owner_allow_from", JSON.stringify(l));
+  for (const l of [[{ id: "alice" }], ["telegram:123", { id: "bob" }], [123], []]) assert.equal(ownerAllowFromIssue(l), null, JSON.stringify(l));
+  const circular = {}; circular.self = circular;
+  assert.equal(ownerAllowFromIssue([circular]), "owner_allow_from", "an entry that cannot be inspected closes the feature");
+});
+
+test("review 5: a STALE re-probe success does not clear a newer start failure", async () => {
+  const time = fakeTime();
+  let n = 0; let releaseProbe;
+  const fakeLink = { close() {} };
+  const svc = createVoiceCallService({ markTainted: async () => {}, config: voiceCallConfigFromEnv({}), now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
+    connect: () => {
+      n += 1;
+      if (n === 2) return new Promise((r) => { releaseProbe = () => r(fakeLink); }); // the probe, held in flight
+      return Promise.reject(Object.assign(new Error("x"), { code: "scopes_too_broad" })); // a start that sees the bad grant
+    } });
+  await assert.rejects(svc.start(), (e) => e.voiceError === "voice_unavailable");
+  assert.equal(svc.status().reason, "scopes_too_broad");
+  time.advance(61_000);
+  assert.equal(svc.status().reason, "scopes_too_broad"); // starts the probe (connect #2, held)
+  await until(() => releaseProbe !== undefined);
+  await assert.rejects(svc.start(), (e) => e.voiceError === "voice_unavailable"); // a NEWER failure while the probe is in flight
+  releaseProbe(); await sleep(20); // the stale probe now "succeeds"
+  assert.equal(svc.status().reason, "scopes_too_broad", "the older probe cannot clear the newer failure");
+});
+
+test("review 5: a stale re-probe FAILURE does not re-close a capability a newer start has just opened", async () => {
+  const time = fakeTime();
+  let n = 0; let failProbe;
+  const gw = fakeVoiceGateway();
+  const svc = createVoiceCallService({ markTainted: async () => {}, config: voiceCallConfigFromEnv({}), now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
+    connect: ({ onClose }) => {
+      n += 1;
+      if (n === 1) return Promise.reject(Object.assign(new Error("x"), { code: "scopes_not_granted" }));
+      if (n === 2) return new Promise((_, rej) => { failProbe = () => rej(Object.assign(new Error("x"), { code: "scopes_not_granted" })); });
+      return connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose });
+    } });
+  await assert.rejects(svc.start());
+  time.advance(61_000); svc.status(); await until(() => failProbe !== undefined);
+  await svc.start(); // newer: connects fine, clears the issue
+  failProbe(); await sleep(20);
+  assert.equal(svc.status().reason, undefined, "no stale failure resurrects the issue");
+  await svc.shutdown();
+});

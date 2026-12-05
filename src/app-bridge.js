@@ -352,6 +352,17 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   const filesReason = () => (filesService ? (threadsOpen() ? null : "threads_unavailable") : filesWhy);
   // B8-3: the realtime voice call. OFF unless BASHT_VOICE_CALL=on: then no route, no capability id, and /status says enabled:false.
   // `voiceCallDeps.connect` opens the call's OWN read+talk gateway connection (src/gateway-voice-link.js); without it the feature stays closed.
+  // review item 3: cheap writability check of the taint dir (or, while it does not exist yet, of the state dir that will hold it)
+  const taintDirWritable = () => {
+    if (typeof voiceCallDeps.taintWritable === "function") return voiceCallDeps.taintWritable() === true;
+    if (typeof stateDir !== "string") return true; // no state dir wired (tests): the writer decides at start
+    try {
+      const dir = path.join(stateDir, "app-taint");
+      let st = null; try { st = fs.lstatSync(dir); } catch { /* not created yet */ }
+      if (st) { if (!st.isDirectory()) return false; fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK); } else fs.accessSync(stateDir, fs.constants.W_OK | fs.constants.X_OK);
+      return true;
+    } catch { return false; }
+  };
   const voiceFlag = voiceCallEnabled(env);
   const voiceService = voiceFlag ? createVoiceCallService({
     config: voiceCallConfigFromEnv(env, (m) => log?.warn?.("voice-call", m)), connect: typeof voiceCallDeps.connect === "function" ? voiceCallDeps.connect : null,
@@ -362,7 +373,9 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
     preflight: () => {
       const guard = typeof voiceCallDeps.guardConfigured === "function" ? voiceCallDeps.guardConfigured() : resumeGuardConfigured(configPath);
       if (!guard) return "resume_guard_missing";
-      return ownerAllowFromIssue(typeof voiceCallDeps.ownerAllowFrom === "function" ? voiceCallDeps.ownerAllowFrom() : readOwnerAllowFrom(configPath));
+      const owner = ownerAllowFromIssue(typeof voiceCallDeps.ownerAllowFrom === "function" ? voiceCallDeps.ownerAllowFrom() : readOwnerAllowFrom(configPath));
+      if (owner) return owner;
+      return taintDirWritable() ? null : "taint_failed"; // a mark that cannot be written would refuse every start: say so in /status
     },
   }) : null;
   const router = express.Router();

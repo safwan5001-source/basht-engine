@@ -826,7 +826,7 @@ const VOICE_CALL_ON = voiceCallEnabled(process.env);
 const VOICE_GATEWAY_TOKEN = VOICE_CALL_ON ? (String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim() || OPENCLAW_GATEWAY_TOKEN) : null;
 if (VOICE_CALL_ON) {
   try { ensureTaintDir(STATE_DIR); } catch { /* the guard reads a missing taint dir as tainted (fail closed); a call is refused while no mark can be written */ }
-  if (!String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim()) log.warn("voice-call", "BASHT_VOICE_GATEWAY_TOKEN is not set: the call uses the shared gateway token. Provision a read+talk-only credential (docs/B8-3-VOICE-CALL.md §6)");
+  if (!String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim()) log.warn("voice-call", "BASHT_VOICE_GATEWAY_TOKEN is not set: the call uses the shared gateway token. Provision a read+talk-only credential (docs/B8-3-VOICE-CALL.md §5.3)");
 }
 delete process.env.BASHT_VOICE_GATEWAY_TOKEN; // like the other secrets: never inherited by the gateway, its tools or CLI children
 const appBridge = createAppBridge({

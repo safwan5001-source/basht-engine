@@ -118,14 +118,17 @@ export function cleanConsultText(text, maxChars) {
 /**
  * Is the voice client an OWNER client? The gateway decides that from `commands.ownerAllowFrom` (sender id `gateway-client`) or an admin
  * scope; hello-ok carries no owner field, so the engine reads the list itself. Returns null (not listed), "owner_allow_from" (the list
- * names `gateway-client` or is a wildcard) or "config_unreadable" (cannot tell: fail closed).
+ * names `gateway-client`, in a string or an object entry, or has any glob entry) or "config_unreadable" (cannot tell: fail closed).
  */
 export function ownerAllowFromIssue(list) {
   if (list === null || list === undefined) return "config_unreadable";
   const items = Array.isArray(list) ? list : [list];
   for (const e of items) {
-    const v = String(e ?? "").trim().toLowerCase();
-    if (v === "*" || v.includes("gateway-client")) return "owner_allow_from";
+    // an object entry ({id:"gateway-client"}) is judged by its JSON text; a string by itself. Any glob (`gateway-*`, `*:*`, `*`) could match
+    // the sender id `gateway-client`: fail closed on every entry that contains `*`.
+    let v;
+    try { v = (typeof e === "string" ? e : JSON.stringify(e) ?? "").trim().toLowerCase(); } catch { return "owner_allow_from"; }
+    if (v.includes("*") || v.includes("gateway-client")) return "owner_allow_from";
   }
   return null;
 }
@@ -174,7 +177,7 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
   let active = null; // the one call: { sessionId, link, startedAt, endsAt, reservedSec, reservedDay, timer, closing, tools: Map, inflight, finishing }
   let starting = false;
   let lastConnectIssue = null; // the reason the last connection attempt failed (sticky until one succeeds), e.g. scopes_too_broad
-  let lastProbeAt = -Infinity; let probing = false;
+  let lastProbeAt = -Infinity; let probing = false; let connectEpoch = 0; // connectEpoch: bumped by every start connect outcome, so a stale probe result is ignored
   const startTimes = [];
   const ended = new Map(); // sessionId -> { durationSec, reason } (bounded; makes /end idempotent)
   let budget = { day: dayOf(now()), usedSec: 0 };
@@ -199,7 +202,8 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
   const remainingSec = () => { rollDay(); return Math.max(0, config.dailyMaxSec - budget.usedSec); };
   const budgetView = () => ({ dailyMaxSec: config.dailyMaxSec, usedSec: Math.min(budget.usedSec, config.dailyMaxSec), remainingSec: remainingSec(), resetsAt: nextDayAt(now()) });
 
-  const audit = (msg) => log?.info?.("voice-call", msg); // lengths, durations and codes ONLY
+  const audit = (msg) => { try { log?.info?.("voice-call", msg); } catch { /* a failing logger never breaks a call or leaks its slot */ } }; // lengths, durations and codes ONLY
+  const refreshTaint = async () => { if (markTainted) { try { await markTainted(VOICE_CALL_FIXED.sessionKey, { reason: TAINT_REASON, untilMs: now() + TAINT_AFTER_MS, sticky: taintSticky }); } catch { audit("taint refresh failed"); } } };
 
   async function finish(reason) {
     const a = active;
@@ -207,20 +211,25 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
     a.closing = true;
     clearTimer(a.timer);
     a.finishing = (async () => {
-      // the gateway side first (bounded); the socket closes after it and tears the session down even when this RPC could not be sent
-      if (a.link.isOpen()) {
-        try { await a.link.request("talk.client.close", { sessionKey: VOICE_CALL_FIXED.sessionKey, voiceSessionId: a.sessionId }, { timeoutMs: CLOSE_TIMEOUT_MS }); } catch { /* the socket close below is the release */ }
+      let actual = 0;
+      try {
+        // the gateway side first (bounded); the socket closes after it and tears the session down even when this RPC could not be sent
+        if (a.link.isOpen()) {
+          try { await a.link.request("talk.client.close", { sessionKey: VOICE_CALL_FIXED.sessionKey, voiceSessionId: a.sessionId }, { timeoutMs: CLOSE_TIMEOUT_MS }); } catch { /* the socket close below is the release */ }
+        }
+        try { a.link.close(); } catch { /* the gateway drops the session with the connection anyway */ }
+        // the mark written before the call covered its whole possible length: now it ends TAINT_AFTER_MS after the real end
+        await refreshTaint();
+        const elapsed = Math.max(0, Math.ceil((now() - a.startedAt) / 1000));
+        actual = Math.min(a.reservedSec, elapsed);
+        rollDay();
+        if (budget.day === a.reservedDay) { budget.usedSec = Math.max(0, budget.usedSec - (a.reservedSec - actual)); persist(); }
+      } finally {
+        // whatever threw above, the slot is released and the call is recorded as ended
+        ended.set(a.sessionId, { durationSec: actual, reason });
+        while (ended.size > ENDED_KEPT) ended.delete(ended.keys().next().value);
+        if (active === a) active = null; // the slot is free only now
       }
-      a.link.close();
-      // the mark written before the call covered its whole possible length: now it ends TAINT_AFTER_MS after the real end
-      if (markTainted) { try { await markTainted(VOICE_CALL_FIXED.sessionKey, { reason: TAINT_REASON, untilMs: now() + TAINT_AFTER_MS, sticky: taintSticky }); } catch { log?.warn?.("voice-call", "taint refresh failed"); } }
-      const elapsed = Math.max(0, Math.ceil((now() - a.startedAt) / 1000));
-      const actual = Math.min(a.reservedSec, elapsed);
-      rollDay();
-      if (budget.day === a.reservedDay) { budget.usedSec = Math.max(0, budget.usedSec - (a.reservedSec - actual)); persist(); }
-      ended.set(a.sessionId, { durationSec: actual, reason });
-      while (ended.size > ENDED_KEPT) ended.delete(ended.keys().next().value);
-      if (active === a) active = null; // the slot is free only now
       audit(`end session=…${shortId(a.sessionId)} reason=${reason} durationSec=${actual} tools=${a.tools.size}`);
       return { durationSec: actual };
     })();
@@ -237,8 +246,9 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
   function maybeReprobe() {
     if (probing || active || starting || !connect || now() - lastProbeAt < REPROBE_EVERY_MS) return;
     lastProbeAt = now(); probing = true;
-    Promise.resolve().then(() => connect({ onClose: () => {} })).then((l) => { lastConnectIssue = null; l.close(); audit("reprobe ok: grant is read+talk again"); })
-      .catch((err) => { const c = String(err?.code ?? ""); if (c === "scopes_too_broad" || c === "scopes_not_granted") lastConnectIssue = c; })
+    const epoch = connectEpoch; // a start that connects while this probe is in flight is newer than the probe: its outcome wins
+    Promise.resolve().then(() => connect({ onClose: () => {} })).then((l) => { try { l.close(); } catch { /* ignore */ } if (epoch === connectEpoch) { lastConnectIssue = null; audit("reprobe ok: grant is read+talk again"); } })
+      .catch((err) => { const c = String(err?.code ?? ""); if (epoch === connectEpoch && (c === "scopes_too_broad" || c === "scopes_not_granted")) lastConnectIssue = c; })
       .finally(() => { probing = false; });
   }
 
@@ -275,7 +285,7 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
       if (startTimes.length >= STARTS_PER_MINUTE) throw voiceError(429, "rate_limited");
       if (active || starting) throw voiceError(409, "busy");
       starting = true;
-      let link = null;
+      let link = null; let marked = false; let activated = false;
       try {
         rollDay();
         const left = remainingSec();
@@ -286,9 +296,10 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
         try {
           link = await connect({ onClose: (why) => { if (active && active.link === holder) finish(why === "closed_by_bridge" ? "closed" : "link_dropped"); } });
           holder = link;
-          lastConnectIssue = null;
+          lastConnectIssue = null; connectEpoch += 1;
         } catch (err) {
           const code = String(err?.code ?? "");
+          connectEpoch += 1;
           // a gateway that grants more than read + talk is a standing configuration problem: reported by /status until a connect succeeds
           if (code === "scopes_too_broad" || code === "scopes_not_granted") { lastConnectIssue = code; lastProbeAt = now(); }
           audit(`start refused connect=${code || "error"}`);
@@ -296,7 +307,7 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
         }
         // TAINT FIRST: the owner session is untrusted from before the provider session exists until the call's end + TAINT_AFTER_MS.
         // No mark, no call (fail closed).
-        try { await markTainted(VOICE_CALL_FIXED.sessionKey, { reason: TAINT_REASON, untilMs: now() + reserved * 1000 + TAINT_AFTER_MS, sticky: taintSticky }); } catch {
+        try { await markTainted(VOICE_CALL_FIXED.sessionKey, { reason: TAINT_REASON, untilMs: now() + reserved * 1000 + TAINT_AFTER_MS, sticky: taintSticky }); marked = true; } catch {
           link.close();
           audit("start refused taint=failed");
           throw voiceError(503, "voice_unavailable", { reason: "taint_failed" });
@@ -332,7 +343,7 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
         budget.usedSec += reserved; persist();
         a.timer = setTimer(() => finish("max_duration"), reserved * 1000);
         a.timer?.unref?.();
-        active = a;
+        active = a; activated = true;
         audit(`start session=…${shortId(sessionId)} maxSec=${reserved} dailyLeftSec=${remainingSec()} secretChars=${secret.length}`);
         return {
           ok: true, sessionId, clientSecret: secret, expiresAt: Number.isFinite(created.expiresAt) ? (created.expiresAt < 1e11 ? created.expiresAt * 1000 : created.expiresAt) : null,
@@ -343,7 +354,11 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
       } catch (err) {
         if (err?.voiceStatus === undefined) { try { link?.close(); } catch { /* ignore */ } audit(`start failed ${err?.code ?? "error"}`); throw voiceError(500, "engine_error"); }
         throw err;
-      } finally { starting = false; }
+      } finally {
+        starting = false;
+        // a call that was never opened must not leave reserved + 15 min of taint behind: the mark ends TAINT_AFTER_MS from now
+        if (marked && !activated) await refreshTaint();
+      }
     },
 
     async tool({ sessionId, toolCallId, name, args }) {
