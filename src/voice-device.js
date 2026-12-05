@@ -106,6 +106,24 @@ export function loadOrCreateVoiceDevice(stateDir) {
 }
 const isPresent = (file) => { try { fs.lstatSync(file); return true; } catch { return false; } };
 
+/**
+ * The identity as a PROVIDER bound to a state dir, re-read when the file changes: a restore (/setup/api/import) replaces the whole state dir
+ * while the wrapper keeps running, and the restored gateway only knows the restored identity's device token. get() => the identity or null
+ * (unreadable / inconsistent: closed, never repaired). Cheap: one lstat per call, the key is parsed only when the file changed.
+ */
+export function createVoiceDeviceProvider(stateDir, { load = loadOrCreateVoiceDevice } = {}) {
+  let sig = null; let device = null;
+  const signature = () => { try { const st = fs.lstatSync(voiceDevicePath(stateDir)); return `${st.ino}:${st.size}:${st.mtimeMs}:${st.isSymbolicLink()}`; } catch { return "absent"; } };
+  return {
+    get() {
+      const now = signature();
+      if (device && now === sig) return device;
+      try { device = load(stateDir); sig = signature(); } catch { device = null; sig = null; }
+      return device;
+    },
+  };
+}
+
 /** The device token file's content (trimmed) or null when absent / unreadable / not a plausible token. Never throws. */
 export function readVoiceTokenFile(file) {
   try {

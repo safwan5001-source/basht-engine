@@ -29,7 +29,7 @@ import { createTaintMarker, ensureTaintDir } from "./app-taint.js";
 import { createGatewayLink } from "./gateway-link.js";
 import { connectVoiceLink } from "./gateway-voice-link.js";
 import { resolveVoiceCredentials, voiceCallEnabled } from "./app-bridge-voice-call.js";
-import { loadOrCreateVoiceDevice, voiceTokenPath } from "./voice-device.js";
+import { createVoiceDeviceProvider, voiceTokenPath } from "./voice-device.js";
 import { pairVoiceDevice } from "./voice-pairing.js";
 import { auditLedgerConfigFromEnv, createAuditLedgerEndpoint, startAuditLedgerServer } from "./audit-ledger-endpoint.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
@@ -830,12 +830,13 @@ let gatewayWriteLink = null;
 const VOICE_CALL_ON = voiceCallEnabled(process.env);
 const VOICE_TOKEN_ENV = VOICE_CALL_ON ? String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim() : "";
 delete process.env.BASHT_VOICE_GATEWAY_TOKEN; // like the other secrets: never inherited by the gateway, its tools or CLI children
-let VOICE_DEVICE = null;
+// The identity and its token are always read TOGETHER from the CURRENT state dir (a restore via /setup/api/import swaps the whole dir while the wrapper runs).
+const VOICE_DEVICE_PROVIDER = createVoiceDeviceProvider(STATE_DIR);
 if (VOICE_CALL_ON) {
   try { ensureTaintDir(STATE_DIR); } catch { /* the guard reads a missing taint dir as tainted (fail closed); a call is refused while no mark can be written */ }
-  try { VOICE_DEVICE = loadOrCreateVoiceDevice(STATE_DIR); } catch { log.warn("voice-call", "the voice device identity is unavailable: voice stays closed (no_voice_device)"); }
+  if (!VOICE_DEVICE_PROVIDER.get()) log.warn("voice-call", "the voice device identity is unavailable: voice stays closed (no_voice_device)");
 }
-const voiceCredentials = () => resolveVoiceCredentials({ envToken: VOICE_TOKEN_ENV, tokenFile: voiceTokenPath(STATE_DIR), sharedToken: OPENCLAW_GATEWAY_TOKEN, device: VOICE_DEVICE });
+const voiceCredentials = () => resolveVoiceCredentials({ envToken: VOICE_TOKEN_ENV, tokenFile: voiceTokenPath(STATE_DIR), sharedToken: OPENCLAW_GATEWAY_TOKEN, device: VOICE_DEVICE_PROVIDER.get() });
 const appBridge = createAppBridge({
   token: process.env.BASHT_APP_TOKEN,
   gatewayUrl: GATEWAY_TARGET,
@@ -1758,13 +1759,14 @@ app.post("/setup/api/devices/approve", requireSetupAuth, async (req, res) => {
 // <state dir>/voice-link/device-token (0600). The token is never returned or logged. Run it, approve the printed requestId, run it again.
 if (VOICE_CALL_ON) {
   app.post("/setup/api/voice/pair", requireSetupAuth, async (_req, res) => {
-    if (!VOICE_DEVICE) return res.status(409).json({ ok: false, error: "no_voice_device" });
+    const device = VOICE_DEVICE_PROVIDER.get();
+    if (!device) return res.status(409).json({ ok: false, error: "no_voice_device" });
     try {
       await ensureGatewayRunning();
-      const r = await pairVoiceDevice({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, sharedToken: OPENCLAW_GATEWAY_TOKEN, device: VOICE_DEVICE, stateDir: STATE_DIR });
+      const r = await pairVoiceDevice({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, sharedToken: OPENCLAW_GATEWAY_TOKEN, device, stateDir: STATE_DIR });
       log.info("voice-call", `pairing ${r.state}${r.code ? ` ${r.code}` : ""}`);
-      if (r.state === "refused") return res.status(r.code === "scopes_too_broad" ? 409 : 502).json({ ok: false, error: r.code, deviceId: VOICE_DEVICE.deviceId });
-      return res.json({ ok: true, state: r.state, deviceId: VOICE_DEVICE.deviceId, ...(r.requestId ? { requestId: r.requestId } : {}), ...(r.scopes ? { scopes: r.scopes } : {}) });
+      if (r.state === "refused") return res.status(r.code === "scopes_too_broad" ? 409 : 502).json({ ok: false, error: r.code, deviceId: device.deviceId });
+      return res.json({ ok: true, state: r.state, deviceId: device.deviceId, ...(r.requestId ? { requestId: r.requestId } : {}), ...(r.scopes ? { scopes: r.scopes } : {}) });
     } catch (err) {
       log.warn("voice-call", `pairing error ${err?.code ?? "error"}`);
       return res.status(500).json({ ok: false, error: "pairing_failed" });

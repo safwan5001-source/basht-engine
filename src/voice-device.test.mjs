@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { VOICE_DEVICE_FILE, VOICE_DIR_NAME, buildDevicePayloadV3, loadOrCreateVoiceDevice, rawPublicKey, readVoiceTokenFile, signedDeviceBlock, voiceDevicePath, voiceTokenPath, writeVoiceToken } from "./voice-device.js";
+import { createVoiceDeviceProvider, VOICE_DEVICE_FILE, VOICE_DIR_NAME, buildDevicePayloadV3, loadOrCreateVoiceDevice, rawPublicKey, readVoiceTokenFile, signedDeviceBlock, voiceDevicePath, voiceTokenPath, writeVoiceToken } from "./voice-device.js";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "voice-device-test-"));
 const mode = (f) => fs.statSync(f).mode & 0o777;
@@ -110,4 +110,21 @@ test("v3 payload and signature: exact format, verifies with the public key, a ch
 test("no logging: the module never touches console or a logger", () => {
   const src = fs.readFileSync(new URL("./voice-device.js", import.meta.url), "utf8").replace(/\/\/.*$/gm, "");
   assert.ok(!/console\.|log\./.test(src));
+});
+
+test("provider (restore): follows the CURRENT state dir content: a swapped identity file is picked up, the old one is not served; a broken one closes", () => {
+  const dir = tmp(); const other = tmp();
+  const first = loadOrCreateVoiceDevice(dir); const second = loadOrCreateVoiceDevice(other);
+  assert.notEqual(first.deviceId, second.deviceId);
+  let loads = 0;
+  const p = createVoiceDeviceProvider(dir, { load: (d) => { loads++; return loadOrCreateVoiceDevice(d); } });
+  assert.equal(p.get().deviceId, first.deviceId); assert.equal(p.get().deviceId, first.deviceId);
+  assert.equal(loads, 1, "unchanged file: no re-parse");
+  // a restore replaces the whole voice-link dir with the backup's (a different identity)
+  fs.rmSync(path.dirname(voiceDevicePath(dir)), { recursive: true });
+  fs.cpSync(path.dirname(voiceDevicePath(other)), path.dirname(voiceDevicePath(dir)), { recursive: true });
+  assert.equal(p.get().deviceId, second.deviceId, "the restored identity is served, together with the restored token file");
+  assert.equal(loads, 2);
+  fs.writeFileSync(voiceDevicePath(dir), "garbage");
+  assert.equal(p.get(), null, "an unreadable file closes (no_voice_device), the old identity is not served from memory");
 });

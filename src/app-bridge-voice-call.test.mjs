@@ -1000,7 +1000,7 @@ test("owner decision 1: wiring (source) — server.js has NO fallback to the sha
   assert.ok(line, "the voice token line exists");
   assert.ok(!/OPENCLAW_GATEWAY_TOKEN/.test(line), "no fallback to the shared token");
   const cred = src.split("\n").find((l) => l.startsWith("const voiceCredentials"));
-  assert.match(cred, /resolveVoiceCredentials\(\{ envToken: VOICE_TOKEN_ENV, tokenFile: voiceTokenPath\(STATE_DIR\), sharedToken: OPENCLAW_GATEWAY_TOKEN, device: VOICE_DEVICE \}\)/);
+  assert.match(cred, /resolveVoiceCredentials\(\{ envToken: VOICE_TOKEN_ENV, tokenFile: voiceTokenPath\(STATE_DIR\), sharedToken: OPENCLAW_GATEWAY_TOKEN, device: VOICE_DEVICE_PROVIDER\.get\(\) \}\)/);
   // the shared token reaches resolveVoiceCredentials only to be COMPARED against; the link gets c.token / c.device
   assert.ok(!/connectVoiceLink\([^)]*OPENCLAW_GATEWAY_TOKEN/.test(src), "the voice link never receives the shared token");
   assert.ok(!/BASHT_VOICE_GATEWAY_TOKEN is not set/.test(src), "the start-up warning is replaced by the status reason");
@@ -1087,4 +1087,34 @@ test("wiring (source): the pairing route exists only with the flag on, behind th
   assert.match(route, /requireSetupAuth/);
   assert.ok(!/res\.(json|send)\([^)]*(deviceToken|VOICE_TOKEN|readVoiceTokenFile)/.test(route), "the token is never returned");
   assert.ok(!/log\.(info|warn)\([^)]*(sharedToken|OPENCLAW_GATEWAY_TOKEN|token)/i.test(route.replace(/pairing \$\{r\.state\}/g, "")), "the token is never logged");
+});
+
+test("REGRESSION (found live on the preview): a FUNCTION tokenIssue given to createAppBridge is honoured, fresh on every read, and closes /status and start", async () => {
+  let issue = "no_voice_token";
+  const h = await harness({ tokenIssue: () => issue });
+  const status = async () => (await h.call("GET", "/status", undefined, { signed: false })).json;
+  try {
+    let s = await status();
+    assert.equal(s.voiceCall.open, false); assert.equal(s.voiceCall.reason, "no_voice_token"); assert.ok(!s.features.includes(VOICE_CALL_FEATURE));
+    const r = await h.start();
+    assert.equal(r.status, 404); assert.equal(r.json.reason, "no_voice_token"); assert.equal(h.connects.length, 0, "nothing connected");
+    issue = null; // the pairing step stored the token: counts at once
+    s = await status();
+    assert.equal(s.voiceCall.open, true); assert.ok(s.features.includes(VOICE_CALL_FEATURE));
+    issue = "no_voice_device";
+    assert.equal((await status()).voiceCall.reason, "no_voice_device");
+  } finally { await h.close(); }
+});
+
+test("REGRESSION: the real server.js wiring hands createAppBridge a function tokenIssue that app-bridge.js forwards (source)", () => {
+  const bridge = fs.readFileSync(new URL("./app-bridge.js", import.meta.url), "utf8");
+  assert.match(bridge, /tokenIssue: typeof voiceCallDeps\.tokenIssue === "function"/);
+});
+
+test("Codex P2 (import/restore): the identity is re-read WITH the token from the current state dir, never a startup-cached copy (source)", () => {
+  const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
+  assert.ok(!/\bVOICE_DEVICE\b(?!_PROVIDER)/.test(src.replace(/\/\/.*$/gm, "")), "no module-level cached identity");
+  assert.match(src, /const VOICE_DEVICE_PROVIDER = createVoiceDeviceProvider\(STATE_DIR\)/);
+  const route = src.slice(src.indexOf('app.post("/setup/api/voice/pair"'));
+  assert.match(route.slice(0, 600), /const device = VOICE_DEVICE_PROVIDER\.get\(\)/);
 });
