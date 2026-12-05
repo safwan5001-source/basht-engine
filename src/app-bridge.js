@@ -64,7 +64,7 @@ import { SEND_BODY_LIMIT, cleanLiveText, createRefCache, checkMediaFile, extract
 import { CURSOR_RE, STEPS_EVERY_MS, anchoredPage, cleanSnippet, createResetLedger, isResetRow, registerConvoRoutes, rowId, stepsFrom } from "./app-bridge-convo.js";
 import { DEFINITE_REFUSALS, THREAD_FEATURES, threadsEnabled } from "./thread-keys.js";
 import { assistantRunId, createSendGate, isResumedRow, registerThreadRoutes, userRowRunId } from "./app-bridge-threads.js";
-import { VOICE_CALL_FEATURE, createVoiceCallService, summarizeVoiceCall, registerVoiceCallRoutes, voiceCallConfigFromEnv, voiceCallEnabled } from "./app-bridge-voice-call.js";
+import { VOICE_CALL_FEATURE, createVoiceCallService, summarizeVoiceCall, registerVoiceCallRoutes, voiceCallConfigFromEnv, voiceCallEnabled, ownerAllowFromIssue, readOwnerAllowFrom } from "./app-bridge-voice-call.js";
 import { FILE_DEFINITE_REFUSALS, FILE_LIMITS, createFilesService, filesEnabled, outboxMediaHandler, outboxOf, registerFileRoutes } from "./app-bridge-files.js";
 
 export const APP_SESSION = "app:owner";
@@ -356,6 +356,14 @@ export function createAppBridge({ token, gatewayUrl, gatewayToken, configPath, l
   const voiceService = voiceFlag ? createVoiceCallService({
     config: voiceCallConfigFromEnv(env, (m) => log?.warn?.("voice-call", m)), connect: typeof voiceCallDeps.connect === "function" ? voiceCallDeps.connect : null,
     now, log, stateDir, ...(voiceCallDeps.setTimer ? { setTimer: voiceCallDeps.setTimer, clearTimer: voiceCallDeps.clearTimer } : {}),
+    // review I2: the owner's app session is TAINTED for the call (the resume guard then asks the owner before any acting tool call)
+    markTainted: typeof voiceCallDeps.markTainted === "function" ? voiceCallDeps.markTainted : null, taintSticky: voiceCallDeps.taintSticky === true,
+    // review I3: guards read fresh on every status/start: the resume guard plugin is configured, and `commands.ownerAllowFrom` has no gateway-client
+    preflight: () => {
+      const guard = typeof voiceCallDeps.guardConfigured === "function" ? voiceCallDeps.guardConfigured() : resumeGuardConfigured(configPath);
+      if (!guard) return "resume_guard_missing";
+      return ownerAllowFromIssue(typeof voiceCallDeps.ownerAllowFrom === "function" ? voiceCallDeps.ownerAllowFrom() : readOwnerAllowFrom(configPath));
+    },
   }) : null;
   const router = express.Router();
   const resetState = { active: false }; // B1: shared by /new and /send (see app-bridge-convo.js)

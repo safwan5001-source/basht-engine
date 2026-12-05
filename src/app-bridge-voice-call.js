@@ -19,6 +19,14 @@
 //  - The ephemeral secret is returned once, in the response of /start. It is not stored, not logged and not audited: the audit lines
 //    carry lengths, durations and result codes only. No tool text is logged either.
 //  - Tool results are DATA: the text is returned to the page as the output of the tool call, never as an instruction to this engine.
+//  - TAINT (B8-3 review I2). A read-only consult still has web_fetch / web_search / x_search / read / memory_*: an injected page or result
+//    could make it read workspace or memory data and send it out in a URL, and the call's prompts and answers land in the owner's own
+//    session. So the owner's app session is marked TAINTED (the resume guard turns every acting tool call there into an owner approval,
+//    src/app-taint.js) BEFORE the session is created, for the whole call plus TAINT_AFTER_MS, and the mark is shortened to end + 15 min
+//    when the call ends. A mark that cannot be written refuses the call (fail closed). This needs the resume guard to be configured
+//    (reason `resume_guard_missing` otherwise). The residual web_fetch exfiltration risk is the owner's decision: docs/B8-3-VOICE-CALL.md §7.
+//  - Activation guards (I3): the voice client is not an owner client only while `commands.ownerAllowFrom` does not list `gateway-client`
+//    (or a wildcard). The engine reads it fresh; if it does, or cannot be read, the feature is closed (`owner_allow_from`, `config_unreadable`).
 //  - Signed requests only (HMAC "basht-bridge-v1"): /start, /tool and /end refuse a request that was not verified.
 //  - One call at a time (409 busy), a hard maximum duration, a daily budget (seconds), a start rate limit, bounded tool arguments and
 //    results, one result per provider toolCallId, a deadline per tool call. The slot is released on end, on the deadline, and when the
@@ -39,6 +47,9 @@ export const MIN_CALL_SEC = 20; // below this much budget left, a call does not 
 export const STARTS_PER_MINUTE = 6;
 export const MAX_TOOL_CALLS_PER_CALL = 40;
 export const MAX_TOOLS_IN_FLIGHT = 2;
+export const TAINT_AFTER_MS = 15 * 60_000; // the same window after the end as a file turn (src/app-bridge-threads.js TAINT_AFTER_MS)
+const TAINT_REASON = "voice";
+export const REPROBE_EVERY_MS = 60_000; // a standing scope problem is re-checked (connect + hello only, then close) at most this often
 const CREATE_TIMEOUT_MS = 30_000;
 const CLOSE_TIMEOUT_MS = 5_000;
 const ENDED_KEPT = 16;
@@ -104,6 +115,30 @@ export function cleanConsultText(text, maxChars) {
   return s.length > maxChars ? { text: `${s.slice(0, maxChars - 1)}…`, truncated: true } : { text: s, truncated: false };
 }
 
+/**
+ * Is the voice client an OWNER client? The gateway decides that from `commands.ownerAllowFrom` (sender id `gateway-client`) or an admin
+ * scope; hello-ok carries no owner field, so the engine reads the list itself. Returns null (not listed), "owner_allow_from" (the list
+ * names `gateway-client` or is a wildcard) or "config_unreadable" (cannot tell: fail closed).
+ */
+export function ownerAllowFromIssue(list) {
+  if (list === null || list === undefined) return "config_unreadable";
+  const items = Array.isArray(list) ? list : [list];
+  for (const e of items) {
+    const v = String(e ?? "").trim().toLowerCase();
+    if (v === "*" || v.includes("gateway-client")) return "owner_allow_from";
+  }
+  return null;
+}
+/** `commands.ownerAllowFrom` of the gateway config, read fresh (small file). null when the file cannot be read or is not JSON. Never throws. */
+export function readOwnerAllowFrom(configPath) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    if (cfg === null || typeof cfg !== "object") return null;
+    const v = cfg?.commands?.ownerAllowFrom;
+    return v === undefined ? [] : v;
+  } catch { return null; }
+}
+
 /** The offer URL the page may POST its SDP to: https on the provider's own host, else null (the call is refused). */
 function safeOfferUrl(v) {
   try { const u = new URL(String(v)); return u.protocol === "https:" && u.hostname === OFFER_HOST && !u.username && !u.password ? u.href : null; } catch { return null; }
@@ -131,12 +166,15 @@ export function summarizeVoiceCall(service, signingActive) {
  *           connect: ((o: { onClose: (why: string) => void }) => Promise<ReturnType<import("./gateway-voice-link.js").connectVoiceLink> extends Promise<infer H> ? H : never>) | null,
  *           now?: () => number, log?: any, stateDir?: string, setTimer?: typeof setTimeout, clearTimer?: typeof clearTimeout }} o
  *   connect: opens the voice link (src/gateway-voice-link.js); null = no gateway link configured (the feature is closed).
+ *   markTainted: (sessionKey, {reason, untilMs, sticky}) => Promise, the resume guard's taint mark (src/app-taint.js createTaintMarker); absent = closed.
+ *   preflight: () => reason code | null, the activation guards read fresh (resume guard configured, ownerAllowFrom); a code closes the feature.
  *   stateDir: where the daily usage counter lives (<stateDir>/voice-call-usage.json: a day and a number of seconds, nothing else).
  */
-export function createVoiceCallService({ config, connect, now = Date.now, log, stateDir, setTimer = setTimeout, clearTimer = clearTimeout }) {
+export function createVoiceCallService({ config, connect, now = Date.now, log, stateDir, setTimer = setTimeout, clearTimer = clearTimeout, markTainted = null, preflight = null, taintSticky = false }) {
   let active = null; // the one call: { sessionId, link, startedAt, endsAt, reservedSec, reservedDay, timer, closing, tools: Map, inflight, finishing }
   let starting = false;
   let lastConnectIssue = null; // the reason the last connection attempt failed (sticky until one succeeds), e.g. scopes_too_broad
+  let lastProbeAt = -Infinity; let probing = false;
   const startTimes = [];
   const ended = new Map(); // sessionId -> { durationSec, reason } (bounded; makes /end idempotent)
   let budget = { day: dayOf(now()), usedSec: 0 };
@@ -174,6 +212,8 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
         try { await a.link.request("talk.client.close", { sessionKey: VOICE_CALL_FIXED.sessionKey, voiceSessionId: a.sessionId }, { timeoutMs: CLOSE_TIMEOUT_MS }); } catch { /* the socket close below is the release */ }
       }
       a.link.close();
+      // the mark written before the call covered its whole possible length: now it ends TAINT_AFTER_MS after the real end
+      if (markTainted) { try { await markTainted(VOICE_CALL_FIXED.sessionKey, { reason: TAINT_REASON, untilMs: now() + TAINT_AFTER_MS, sticky: taintSticky }); } catch { log?.warn?.("voice-call", "taint refresh failed"); } }
       const elapsed = Math.max(0, Math.ceil((now() - a.startedAt) / 1000));
       const actual = Math.min(a.reservedSec, elapsed);
       rollDay();
@@ -187,13 +227,31 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
     return a.finishing;
   }
 
+  // the activation guards; an exception is a failed guard (closed), never an open feature
+  const safePreflight = () => { try { return preflight ? preflight() : null; } catch { return "config_unreadable"; } };
+  /**
+   * A standing scope problem (scopes_too_broad / scopes_not_granted) would otherwise last until a start is tried, and a closed capability
+   * is never tried by the app. So while it stands, a status read re-checks it at most once per REPROBE_EVERY_MS: connect + hello only
+   * (the grant is judged exactly as for a call), then close. Nothing is created; a good grant clears the issue.
+   */
+  function maybeReprobe() {
+    if (probing || active || starting || !connect || now() - lastProbeAt < REPROBE_EVERY_MS) return;
+    lastProbeAt = now(); probing = true;
+    Promise.resolve().then(() => connect({ onClose: () => {} })).then((l) => { lastConnectIssue = null; l.close(); audit("reprobe ok: grant is read+talk again"); })
+      .catch((err) => { const c = String(err?.code ?? ""); if (c === "scopes_too_broad" || c === "scopes_not_granted") lastConnectIssue = c; })
+      .finally(() => { probing = false; });
+  }
+
   return {
     /** What GET /voice/call/status and /status show. `reason` only when a call cannot start now. */
     status({ signingActive = true } = {}) {
       let reason = null;
+      const pre = connect && signingActive ? safePreflight() : null;
       if (!connect) reason = "no_voice_link";
       else if (!signingActive) reason = "signing_required";
-      else if (lastConnectIssue) reason = lastConnectIssue;
+      else if (!markTainted) reason = "taint_unavailable";
+      else if (pre) reason = pre;
+      else if (lastConnectIssue) { reason = lastConnectIssue; maybeReprobe(); }
       else if (remainingSec() < MIN_CALL_SEC) reason = "daily_budget_exhausted";
       return {
         // `open` = a call could really start now (the page and /status gate voice.call.v1 on it): a spent daily budget closes it too
@@ -209,6 +267,9 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
     async start({ signingActive = true } = {}) {
       if (!connect) throw voiceError(404, "voice_call_unavailable", { reason: "no_voice_link" });
       if (!signingActive) throw voiceError(404, "voice_call_unavailable", { reason: "signing_required" });
+      if (!markTainted) throw voiceError(404, "voice_call_unavailable", { reason: "taint_unavailable" });
+      const pre = safePreflight();
+      if (pre) throw voiceError(404, "voice_call_unavailable", { reason: pre });
       const t0 = now();
       while (startTimes.length && t0 - startTimes[0] > 60_000) startTimes.shift();
       if (startTimes.length >= STARTS_PER_MINUTE) throw voiceError(429, "rate_limited");
@@ -229,9 +290,16 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
         } catch (err) {
           const code = String(err?.code ?? "");
           // a gateway that grants more than read + talk is a standing configuration problem: reported by /status until a connect succeeds
-          if (code === "scopes_too_broad" || code === "scopes_not_granted") lastConnectIssue = code;
+          if (code === "scopes_too_broad" || code === "scopes_not_granted") { lastConnectIssue = code; lastProbeAt = now(); }
           audit(`start refused connect=${code || "error"}`);
           throw voiceError(503, "voice_unavailable", { reason: code === "scopes_too_broad" || code === "scopes_not_granted" ? code : "link_down" });
+        }
+        // TAINT FIRST: the owner session is untrusted from before the provider session exists until the call's end + TAINT_AFTER_MS.
+        // No mark, no call (fail closed).
+        try { await markTainted(VOICE_CALL_FIXED.sessionKey, { reason: TAINT_REASON, untilMs: now() + reserved * 1000 + TAINT_AFTER_MS, sticky: taintSticky }); } catch {
+          link.close();
+          audit("start refused taint=failed");
+          throw voiceError(503, "voice_unavailable", { reason: "taint_failed" });
         }
         let created;
         try {

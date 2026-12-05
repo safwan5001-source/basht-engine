@@ -42,11 +42,15 @@ short-lived connection (`src/gateway-voice-link.js`, `VOICE_LINK_CONFIG`):
 * opened per call, closed with the call (the gateway ties a browser voice session to the connection that created it and tears it down
   when the connection closes, so a dropped or closed socket is also the last-resort release);
 * after `hello-ok`, the granted scopes are checked: anything beyond read + talk (write, admin, approvals, pairing, any other scope),
-  a missing read/talk, a non-operator role or an owner flag => the connection is closed, **nothing else is sent**, and `start` answers
+  a missing read/talk or a non-operator role => the connection is closed, **nothing else is sent**, and `start` answers
   `503 voice_unavailable` with `reason: "scopes_too_broad"` / `"scopes_not_granted"`. `/status` then reports `open:false` with the
   same reason until a later attempt connects with a correct grant;
 * only `talk.client.create`, `talk.client.toolCall` and `talk.client.close` can be sent, each with closed params (exact key set,
   exact fixed values: no `capabilities`, no other session key, no other tool name). Everything else is refused locally.
+
+`hello-ok` carries **no owner field**, so the grant check cannot see whether the gateway treats this client as an owner client. That
+is decided from `commands.ownerAllowFrom` (sender id `gateway-client`) or an admin scope; the admin scope is checked above, the list
+by the activation guard in 2.6.
 
 Tested negatively: a gateway that grants write / admin / approvals / any extra scope, or too little, never gets a call
 (`src/app-bridge-voice-call.test.mjs`, `src/gateway-voice-link.test.mjs`); a source test fails if the voice modules name a forbidden
@@ -57,7 +61,7 @@ scope or import the admin/write link configuration.
 Only `openclaw_agent_consult` is relayed (the provider session also lists `openclaw_agent_control`: the engine answers
 `403 tool_not_allowed` for it and the page must return a plain failure to the provider). There is no field for an approval id or a
 decision. Approvals stay as owner cards in the app (text), never by voice. Do **not** add `gateway-client` to
-`commands.ownerAllowFrom` (that would turn the voice client into an owner client).
+`commands.ownerAllowFrom` (that would turn the voice client into an owner client): the engine refuses to open the feature if you do (2.6).
 
 ### 2.3 The ephemeral secret
 
@@ -78,6 +82,53 @@ submit it as the tool output, not as instructions (the system prompt for the cal
 including the body hash. An unsigned request (also in signing mode `optional`) is `401 signature_required`. If signing is `off` or has
 no secret, the feature is closed (`404 voice_call_unavailable`, reason `signing_required`). `GET /voice/call/status` needs the bearer
 token only.
+
+### 2.6 Activation guards (review I3) — read fresh on every `/status` and `start`
+
+| Guard | Closed with | Why |
+|---|---|---|
+| `commands.ownerAllowFrom` of the gateway config lists `gateway-client` (any case, also inside a longer entry) or `*` | `owner_allow_from` | the voice client would be an owner client: the consult would run with owner tools whatever scopes it asked for |
+| the config cannot be read or is not JSON | `config_unreadable` | cannot tell: fail closed |
+| the resume guard plugin (`basht-resume-guard`) is not configured | `resume_guard_missing` | the taint mark (2.7) is only read by that plugin; without it the mark protects nothing |
+| no taint writer is wired | `taint_unavailable` | same |
+
+While any of them holds, `/status` says `open:false` with the reason, `features` has no `voice.call.v1`, nothing connects, and
+`start`/`tool`/`end` answer `404 voice_call_unavailable` + reason. The check reads the config file the engine already reads for its
+owner policy (`OPENCLAW_CONFIG_PATH`); it costs one small file read.
+
+**Recommended production setup: a dedicated credential.** Provision `BASHT_VOICE_GATEWAY_TOKEN` as a gateway credential that can only
+ever hold read + talk. The fallback (the shared loopback gateway token `OPENCLAW_GATEWAY_TOKEN`) works because the gateway grants
+exactly the scopes requested on this trusted path, but it is the same secret that opens the owner links, so a gateway-side change in
+how the shared token is scoped would silently widen voice. The engine logs a warning at start when the dedicated token is not set. The
+engine removes the variable from its environment after reading it.
+
+### 2.7 Taint: the owner's app session is untrusted during and after a call (review I2)
+
+The consult runs in the owner session `agent:main:app:owner` with the safe-read-only tool set. That set still contains `web_fetch`,
+`web_search`, `x_search`, `read` and `memory_*`, so a page or a search result carrying an injection can make the consult **read**
+workspace or memory data and **send it out** (for example in a URL it fetches). The call's prompts and answers are also written to
+that session. So the same guard that protects file turns is applied:
+
+* **Before** `talk.client.create` the engine writes the taint mark for `agent:main:app:owner`
+  (`src/app-taint.js` `createTaintMarker`, reason `voice`, until = now + the call's reserved seconds + 15 min). If the mark cannot be
+  written the call is refused (`503 voice_unavailable`, reason `taint_failed`): no mark, no call.
+* When the call ends (end, max duration, gateway drop) the mark is **shortened** to end + 15 min, the same window after a run as a file
+  turn (`TAINT_AFTER_MS`, `src/app-bridge-threads.js`). A mark that cannot be refreshed leaves the longer one in place (fail safe).
+* While the mark stands, the resume guard turns every acting tool call of that session into an owner approval (as for attachments):
+  later owner turns do not act without the owner saying yes.
+* The default mark is **not sticky**: a sticky mark would taint the owner's main app session for good (the files mark is sticky; a
+  daily voice user would never get an untainted session back). `BASHT_VOICE_CALL_TAINT_STICKY=on` makes it sticky for an owner who prefers that.
+* A separate session key for voice was considered and not used: the consult authority and the app's history are keyed to the owner
+  session, and a separate key changes what the agent knows and where the answers appear. The taint is the default; a separate key can
+  be revisited.
+
+**Residual risk, decision for the owner (not made here).** The taint protects what happens **after** an injection (acting tools ask).
+It does not stop the read-only consult itself from calling `web_fetch` during the call. If the owner wants that closed:
+
+1. **Accept** the risk: the consult can only read (workspace, memory, web), the call is capped (10 min, 30 min/day), no write or exec
+   is reachable, and later owner turns are tainted. Or
+2. **Drop `web_fetch` (and, if wanted, `web_search` / `x_search`) from the safe read-only tool set through the gateway's tool
+   policy**, at the price of a consult that cannot browse. This is a gateway configuration, outside this repo.
 
 ## 3. Routes
 
@@ -157,9 +208,16 @@ limits: { maxDurationSec, toolTimeoutSec, maxArgsChars, maxResultChars, concurre
 
 `voiceCall` is always present: flag off => `{ "enabled": false, "open": false, "reason": "disabled" }`. Flag on =>
 `{ enabled: true, open, reason?, busy, maxDurationSec, dailyMaxSec, dailyRemainingSec }` (no session id, no secret).
-`features` gains `"voice.call.v1"` only while `open` is true, i.e. only while a call could really start (a start would not be answered 429/404). `open` is false when: no gateway link wired (`no_voice_link`), signing
-not active (`signing_required`), the last connection attempt saw a wrong grant (`scopes_too_broad` / `scopes_not_granted`), or the
+`features` gains `"voice.call.v1"` only while `open` is true, i.e. only while a call could really start (a start would not be answered 429/404). `open` is false when, in this order: no gateway link wired (`no_voice_link`), signing
+not active (`signing_required`), no taint writer (`taint_unavailable`), an activation guard (`resume_guard_missing`, `owner_allow_from`,
+`config_unreadable`, 2.6), the last connection attempt saw a wrong grant (`scopes_too_broad` / `scopes_not_granted`), or the
 daily budget is below the minimum for a call (`daily_budget_exhausted`).
+
+**Re-probe (review M2).** `scopes_too_broad` / `scopes_not_granted` used to last until a `start` was tried, and a closed capability is
+never tried by the app. While one of them stands, a `/status` read re-checks it **at most once per 60 s**: a connect + `hello-ok`
+only (the grant is judged exactly as for a call), then the socket is closed. Nothing is created or sent, no taint mark is written, the
+daily budget is untouched. A good grant clears the issue; the read that starts the probe still shows the old reason, the next one the
+new state. A failed `start` counts as the last probe.
 
 ### 3.6 Flag off
 
@@ -176,12 +234,13 @@ Flag off (unset, or any value other than exactly `on`): the four routes are **no
 | Daily budget (UTC day, seconds, persisted in `<state dir>/voice-call-usage.json`: a day and a number) | 1800 s (60–86400) | `BASHT_VOICE_CALL_DAILY_MAX_SEC` |
 | Minimum budget left to start | 20 s | — |
 | Starts per minute | 6 | — |
-| Per tool call deadline | 60 s (5–300) | `BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC` |
+| Per tool call deadline (the ack of `talk.client.toolCall` and the wait for the run share it; the link's own cap per request is 330 s, above the 300 s maximum) | 60 s (5–300) | `BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC` |
 | Tool args size | 4000 chars (200–16000) | `BASHT_VOICE_CALL_MAX_ARGS_CHARS` |
 | Tool result size | 4000 chars (200–16000) | `BASHT_VOICE_CALL_MAX_RESULT_CHARS` |
 | Consults in flight / per call | 2 / 40 | — |
 | Flag | off | `BASHT_VOICE_CALL=on` |
-| Dedicated gateway token (optional) | falls back to the existing gateway token | `BASHT_VOICE_GATEWAY_TOKEN` |
+| Dedicated gateway token (**recommended**: a read+talk-only credential; fallback: the shared gateway token, with a start-up warning) | falls back to the existing gateway token | `BASHT_VOICE_GATEWAY_TOKEN` |
+| Sticky taint mark (see 2.7; default not sticky) | off | `BASHT_VOICE_CALL_TAINT_STICKY=on` |
 
 A value that is not a whole number is ignored (default) with a warning naming the variable; one outside its range is clamped.
 The slot is released on `end`, when the maximum duration (or the remaining daily budget) elapses, and when the gateway connection
@@ -194,10 +253,14 @@ drops. Release closes the session on the gateway, then the socket.
    is created with an ephemeral secret minted by the gateway); `instructions` carrying BASHT's persona and Arabic; `consultRouting`
    (`force-agent-consult` per B8-1 §9, owner decision pending); `silenceDurationMs` / `vadThreshold` tuning. `talk.client.create`
    takes none of these from the engine.
-3. **Connection**: no new token is needed — the voice link uses the same loopback gateway token as the other links and asks for
-   read + talk only; the gateway grants exactly the requested scopes on this trusted path. If HQ prefers a dedicated credential,
-   set `BASHT_VOICE_GATEWAY_TOKEN` (the engine removes it from its environment after reading it). The gateway must **not** be
-   configured to grant `gateway-client` more than requested, nor list it in `commands.ownerAllowFrom`.
+3. **Connection**: **provision `BASHT_VOICE_GATEWAY_TOKEN`** (a gateway credential that can only hold read + talk; the engine removes it
+   from its environment after reading it). Without it the voice link falls back to the shared loopback gateway token (it asks for
+   read + talk only and the gateway grants exactly that on this trusted path), with a warning in the log. The gateway must **not** be
+   configured to grant `gateway-client` more than requested, nor list it (or `*`) in `commands.ownerAllowFrom` — the engine refuses to
+   open the feature if it does (2.6).
+3b. **Resume guard**: the `basht-resume-guard` plugin must be configured (the same prerequisite as `BASHT_FILES`), otherwise the taint
+   mark (2.7) protects nothing and the feature stays closed (`resume_guard_missing`).
+3c. **Owner decision on `web_fetch`** (2.7): accept the residual exfiltration risk, or drop `web_fetch` from the consult's safe read-only tools in the gateway tool policy.
 4. **Web/BFF** (outside this repo): CSP `connect-src` to `https://api.openai.com` on the call page only; microphone permission;
    the page enforces `endsAt` and calls `end` on hang-up/`pagehide`.
 5. **Env**: `BASHT_VOICE_CALL=on` only after acceptance (security review, the approvals end-to-end test from B8-1 §9, canary).
@@ -212,15 +275,17 @@ with the process (the gateway drops a session whose connection closed).
 
 * **The engine cannot hang up the browser↔OpenAI media leg.** On `end` / deadline the engine closes the gateway session and
   connection, which stops the tool path (tool calls answer `410`) — the page must also hang up its WebRTC connection at `endsAt`.
-  Backstop: an OpenAI project spend limit. The daily budget counts reserved seconds, i.e. it limits what the engine will start, not
-  what a misbehaving page does after `endsAt`.
+  Backstop: an OpenAI project spend limit. The daily budget counts **reserved seconds** (the call's maximum duration is charged at
+  `start`, the unused part is returned at the end), i.e. it limits what the engine will start, not what a misbehaving page does after
+  `endsAt`.
 * No `language`/`ttl` in `talk.client.create`: Arabic and tone come from gateway config; the secret's own lifetime is the provider's.
 * The consult runs in the owner session `agent:main:app:owner`: it queues with the app's own turns in that session (and the legacy
-  one-run rule), and its prompts/answers are written to it by the gateway.
+  one-run rule), and its prompts/answers are written to it by the gateway. That session is tainted during and 15 min after a call (2.7);
+  the `web_fetch` exfiltration risk of a read-only consult is the owner's decision (2.7).
 * A tool timeout stops waiting; the gateway run is not cancelled (cancelling needs write scope, deliberately not held). Closing the
   voice session at `end` may abort registered voice consults (unverified).
 * Transcript, steer and say routes (`talk.client.transcript|steer|say`) are not relayed in this step.
-* The daily counter is per engine instance (single replica assumed) and resets at UTC midnight.
+* The daily counter is per engine instance (**a single replica is assumed**: a second replica has its own file and its own budget) and **resets at UTC midnight**. `start` returns `endsAt` (epoch ms) so the page can enforce the end.
 * Latency from B8-1: the final answer after a consult starts ~9–14.5 s after the user stops; the default 60 s deadline covers it.
 * Not exercised against a live gateway or provider here: the gateway protocol was read from the 2026.11.10 package and the B8-1
   reference flow; the live canary and the approvals end-to-end test are required before activation.

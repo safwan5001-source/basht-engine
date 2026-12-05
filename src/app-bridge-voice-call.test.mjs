@@ -10,9 +10,10 @@ import express from "express";
 import { createAppBridge } from "./app-bridge.js";
 import { canonicalString, sha256Hex, signCanonical } from "./app-bridge-signing.js";
 import {
-  MAX_TOOLS_IN_FLIGHT, MAX_TOOL_CALLS_PER_CALL, STARTS_PER_MINUTE, VOICE_CALL_DEFAULTS, VOICE_CALL_FEATURE, cleanConsultText, createVoiceCallService,
-  normalizeConsultArgs, voiceCallConfigFromEnv, voiceCallEnabled,
+  MAX_TOOLS_IN_FLIGHT, MAX_TOOL_CALLS_PER_CALL, REPROBE_EVERY_MS, STARTS_PER_MINUTE, TAINT_AFTER_MS, VOICE_CALL_DEFAULTS, VOICE_CALL_FEATURE, cleanConsultText, createVoiceCallService,
+  normalizeConsultArgs, ownerAllowFromIssue, readOwnerAllowFrom, voiceCallConfigFromEnv, voiceCallEnabled,
 } from "./app-bridge-voice-call.js";
+import { TAINT_AFTER_MS as THREADS_TAINT_AFTER_MS } from "./app-bridge-threads.js";
 import { APP_SESSION_KEY } from "./gateway-link.js";
 import { connectVoiceLink } from "./gateway-voice-link.js";
 import { SYNTHETIC_SECRET, SYNTHETIC_SESSION, createAnswer, fakeVoiceGateway } from "./fixtures/voice-call-fixtures.mjs";
@@ -38,15 +39,17 @@ function fakeTime(start = Date.UTC(2026, 11, 5, 10, 0, 0)) {
 }
 
 /** The bridge on a real http server, with the voice link wired to the fake gateway. */
-async function harness({ env = {}, gw = fakeVoiceGateway(), signing = { secret: SIGN, mode: "optional" }, withConnect = true, time = fakeTime(), stateDir } = {}) {
+async function harness({ env = {}, gw = fakeVoiceGateway(), signing = { secret: SIGN, mode: "optional" }, withConnect = true, time = fakeTime(), stateDir, taint = true, guardConfigured = true, ownerAllowFrom = () => [], taintSticky } = {}) {
   const logs = [];
+  const taints = []; // every taint mark the call wrote: {key, reason, untilMs, sticky}
   const log = { info: (t, m) => logs.push(`${t}: ${m}`), warn: (t, m) => logs.push(`${t}: ${m}`), error: (t, m) => logs.push(`${t}: ${m}`) };
   const connects = [];
   const router = createAppBridge({
     token: APP_TOKEN, gatewayUrl: "http://127.0.0.1:1", gatewayToken: GW_TOKEN, configPath: "/nonexistent/openclaw.json", log, now: time.now, stateDir, signing,
     env: { BASHT_VOICE_CALL: "on", ...env },
     voiceCallDeps: {
-      setTimer: time.setTimer, clearTimer: time.clearTimer,
+      setTimer: time.setTimer, clearTimer: time.clearTimer, guardConfigured: () => guardConfigured, ownerAllowFrom, ...(taintSticky ? { taintSticky } : {}),
+      ...(taint ? { markTainted: typeof taint === "function" ? async (k, o) => { taints.push({ key: k, ...o }); return taint(k, o); } : async (k, o) => { taints.push({ key: k, ...o }); } } : {}),
       ...(withConnect ? { connect: ({ onClose }) => { connects.push(1); return connectVoiceLink({ url: "ws://127.0.0.1:1", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }); } } : {}),
     },
   });
@@ -71,7 +74,7 @@ async function harness({ env = {}, gw = fakeVoiceGateway(), signing = { secret: 
     let json = null; try { json = JSON.parse(text); } catch { /* not json */ }
     return { status: res.status, json, text };
   };
-  return { call, base, gw, logs, connects, time, close: () => new Promise((r) => server.close(r)),
+  return { call, base, gw, logs, connects, time, taints, close: () => new Promise((r) => server.close(r)),
     start: () => call("POST", "/voice/call/start", {}), end: (sessionId) => call("POST", "/voice/call/end", { sessionId }),
     tool: (b) => call("POST", "/voice/call/tool", { sessionId: SYNTHETIC_SESSION, toolCallId: "call_1", name: "openclaw_agent_consult", args: { question: "وش أخبار المبيعات؟" }, ...b }),
     frames: () => gw.sockets.flatMap((s) => s.sent.map((f) => f.method)) };
@@ -376,7 +379,7 @@ function service(over = {}, gwOpts = {}) {
   const time = fakeTime();
   const gw = fakeVoiceGateway(gwOpts);
   const config = { ...voiceCallConfigFromEnv({}), ...over };
-  const svc = createVoiceCallService({ config, now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
+  const svc = createVoiceCallService({ markTainted: async () => {}, config, now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
     connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
   return { svc, gw, time, config };
 }
@@ -490,7 +493,7 @@ test("daily budget: calls are capped by what is left (seconds), the unused part 
   const dir = tmp();
   const time = fakeTime();
   const gw = fakeVoiceGateway();
-  const mk = () => createVoiceCallService({ config: voiceCallConfigFromEnv({ BASHT_VOICE_CALL_MAX_SEC: "100", BASHT_VOICE_CALL_DAILY_MAX_SEC: "150" }), now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer, stateDir: dir,
+  const mk = () => createVoiceCallService({ markTainted: async () => {}, config: voiceCallConfigFromEnv({ BASHT_VOICE_CALL_MAX_SEC: "100", BASHT_VOICE_CALL_DAILY_MAX_SEC: "150" }), now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer, stateDir: dir,
     connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
   let svc = mk();
   const a = await svc.start();
@@ -560,7 +563,7 @@ test("GET /voice/call/status: bearer only, the fixed identity of the call and th
 test("wiring (source): server.js gives the voice call its OWN connection factory, only with the flag on, and scrubs the optional token from the environment", () => {
   const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
   assert.match(src, /import \{ connectVoiceLink \} from "\.\/gateway-voice-link\.js"/);
-  assert.match(src, /voiceCallDeps: VOICE_CALL_ON \? \{ connect: \(\{ onClose \}\) => connectVoiceLink\(\{ url: .*token: VOICE_GATEWAY_TOKEN, onClose \}\) \} : \{\},/);
+  assert.match(src, /voiceCallDeps: VOICE_CALL_ON \? \{\s*connect: \(\{ onClose \}\) => connectVoiceLink\(\{ url: .*token: VOICE_GATEWAY_TOKEN, onClose \}\),\s*markTainted: createTaintMarker\(STATE_DIR\)/);
   assert.match(src, /delete process\.env\.BASHT_VOICE_GATEWAY_TOKEN/);
   assert.ok(!/connectVoiceLink\([^)]*pendingLink|pendingLink[^;\n]*voice/i.test(src), "the voice call never rides on the admin link");
   const bridge = fs.readFileSync(new URL("./app-bridge.js", import.meta.url), "utf8");
@@ -581,7 +584,7 @@ const slowAckGateway = (ackMs) => fakeVoiceGateway({ onReq: (f, reply, sock) => 
 
 test("tool deadline covers the ACK too: a slow talk.client.toolCall ack cannot push a success past the deadline (504, no late answer)", async () => {
   const gw = slowAckGateway(600);
-  const s2 = createVoiceCallService({ config: { ...voiceCallConfigFromEnv({}), toolTimeoutMs: 150 },
+  const s2 = createVoiceCallService({ markTainted: async () => {}, config: { ...voiceCallConfigFromEnv({}), toolTimeoutMs: 150 },
     connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
   await s2.start();
   const t0 = Date.now();
@@ -597,7 +600,7 @@ test("BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC=5 with an ack that takes 5.6 s: 504 at ~
   const gw = slowAckGateway(5600);
   const config = voiceCallConfigFromEnv({ BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC: "5" });
   assert.equal(config.toolTimeoutMs, 5000);
-  const svc = createVoiceCallService({ config, connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+  const svc = createVoiceCallService({ markTainted: async () => {}, config, connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
   await svc.start();
   const t0 = Date.now();
   const r = await svc.tool(T);
@@ -615,7 +618,7 @@ test("tool deadline: a final that is already buffered when the deadline has pass
     reply(true, { runId: "run-b" });
     return true;
   } });
-  const svc = createVoiceCallService({ config: voiceCallConfigFromEnv({ BASHT_VOICE_CALL_MAX_SEC: "600" }), now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
+  const svc = createVoiceCallService({ markTainted: async () => {}, config: voiceCallConfigFromEnv({ BASHT_VOICE_CALL_MAX_SEC: "600" }), now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
     connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
   await svc.start();
   const r = await svc.tool(T);
@@ -626,7 +629,7 @@ test("tool deadline: a final that is already buffered when the deadline has pass
 
 test("a consult that ends inside the deadline still succeeds (the deadline is not tighter than before)", async () => {
   const gw = slowAckGateway(40);
-  const svc = createVoiceCallService({ config: { ...voiceCallConfigFromEnv({}), toolTimeoutMs: 1000 }, connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+  const svc = createVoiceCallService({ markTainted: async () => {}, config: { ...voiceCallConfigFromEnv({}), toolTimeoutMs: 1000 }, connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
   await svc.start();
   const r = await svc.tool(T);
   assert.equal(r.status, 200); assert.equal(r.body.text, "late answer");
@@ -649,4 +652,204 @@ test("capability follows reality: with less than the minimum budget left, open i
     const next = await h.call("GET", "/status", undefined, { signed: false });
     assert.equal(next.json.voiceCall.open, true); assert.ok(next.json.features.includes(VOICE_CALL_FEATURE));
   } finally { await h.close(); }
+});
+
+// ---------------------------------------------------------------- adversarial review: I2 taint, I3 owner guard, M2 re-probe; Codex: link ack cap ----------------------------------------------------
+
+test("I2: the owner's app session is TAINTED before the provider session exists (same window as a file turn), and the mark is shortened to end + 15 min at the end", async () => {
+  assert.equal(TAINT_AFTER_MS, THREADS_TAINT_AFTER_MS, "the same window after the end as a file turn");
+  const order = [];
+  const h = await harness({ taint: () => { order.push(`mark@${h.frames().length}`); } });
+  try {
+    const t0 = h.time.now();
+    const r = await h.start();
+    assert.equal(r.status, 200, r.text);
+    assert.equal(h.taints.length, 1);
+    assert.deepEqual(h.taints[0], { key: APP_SESSION_KEY, reason: "voice", untilMs: t0 + 600_000 + TAINT_AFTER_MS, sticky: false });
+    assert.equal(order[0], "mark@1", "written after connect, BEFORE talk.client.create");
+    assert.deepEqual(h.frames(), ["connect", "talk.client.create"]);
+    assert.equal(r.json.endsAt, t0 + 600_000, "start returns endsAt (epoch ms)");
+    h.time.advance(90_000);
+    assert.equal((await h.end(SYNTHETIC_SESSION)).status, 200);
+    assert.equal(h.taints.length, 2);
+    assert.deepEqual(h.taints[1], { key: APP_SESSION_KEY, reason: "voice", untilMs: t0 + 90_000 + TAINT_AFTER_MS, sticky: false });
+  } finally { await h.close(); }
+});
+
+test("I2: the max-duration hang-up also refreshes the mark; BASHT_VOICE_CALL_TAINT_STICKY is the owner's opt-in (sticky mark)", async () => {
+  const h = await harness({ taintSticky: true });
+  try {
+    await h.start();
+    assert.equal(h.taints[0].sticky, true);
+    h.time.advance(600_000);
+    await h.time.fire(600_000);
+    assert.equal(h.taints.length, 2); assert.equal(h.taints[1].untilMs, h.time.now() + TAINT_AFTER_MS);
+  } finally { await h.close(); }
+});
+
+test("I2 NEGATIVE: a taint mark that cannot be written REFUSES the call (503 taint_failed): no talk.client.create, the socket is closed, slot and budget untouched", async () => {
+  const h = await harness({ taint: () => { throw new Error("EACCES /secret/path"); } });
+  try {
+    const r = await h.start();
+    assert.equal(r.status, 503); assert.deepEqual(r.json, { ok: false, error: "voice_unavailable", reason: "taint_failed" });
+    assert.ok(!r.text.includes("EACCES"));
+    assert.ok(!h.frames().includes("talk.client.create"), "no provider session without the mark");
+    assert.ok(h.gw.last().closed);
+    const s = await h.call("GET", "/voice/call/status", undefined, { signed: false });
+    assert.equal(s.json.busy, false); assert.equal(s.json.budget.usedSec, 0);
+  } finally { await h.close(); }
+});
+
+test("I2 NEGATIVE: no taint writer wired => the capability is closed (taint_unavailable), start is 404 and nothing connects", async () => {
+  const h = await harness({ taint: false });
+  try {
+    const st = await h.call("GET", "/status", undefined, { signed: false });
+    assert.equal(st.json.voiceCall.open, false); assert.equal(st.json.voiceCall.reason, "taint_unavailable"); assert.ok(!st.json.features.includes(VOICE_CALL_FEATURE));
+    const r = await h.start();
+    assert.equal(r.status, 404); assert.deepEqual(r.json, { ok: false, error: "voice_call_unavailable", reason: "taint_unavailable" });
+    assert.equal(h.gw.sockets.length, 0);
+  } finally { await h.close(); }
+});
+
+test("I2 NEGATIVE: the resume guard is not configured => closed (resume_guard_missing): a mark nobody reads protects nothing", async () => {
+  const h = await harness({ guardConfigured: false });
+  try {
+    const st = await h.call("GET", "/status", undefined, { signed: false });
+    assert.equal(st.json.voiceCall.reason, "resume_guard_missing"); assert.equal(st.json.voiceCall.open, false);
+    const r = await h.start();
+    assert.equal(r.status, 404); assert.equal(r.json.reason, "resume_guard_missing");
+    assert.equal(h.gw.sockets.length, 0); assert.equal(h.taints.length, 0);
+  } finally { await h.close(); }
+});
+
+test("I3: ownerAllowFromIssue / readOwnerAllowFrom — gateway-client or a wildcard closes the feature; an unreadable config is closed too", () => {
+  for (const l of [[], ["telegram:123"], ["+966500000000", "owner"], "someone"]) assert.equal(ownerAllowFromIssue(l), null, JSON.stringify(l));
+  for (const l of [["gateway-client"], ["Gateway-Client "], ["*"], ["a", "*"], "gateway-client", ["openclaw:gateway-client"]]) assert.equal(ownerAllowFromIssue(l), "owner_allow_from", JSON.stringify(l));
+  assert.equal(ownerAllowFromIssue(null), "config_unreadable"); assert.equal(ownerAllowFromIssue(undefined), "config_unreadable");
+  const dir = tmp(); const f = path.join(dir, "openclaw.json");
+  assert.equal(readOwnerAllowFrom(f), null, "missing file");
+  fs.writeFileSync(f, "{not json"); assert.equal(readOwnerAllowFrom(f), null);
+  fs.writeFileSync(f, "{}"); assert.deepEqual(readOwnerAllowFrom(f), []);
+  fs.writeFileSync(f, JSON.stringify({ commands: { ownerAllowFrom: ["gateway-client"] } })); assert.deepEqual(readOwnerAllowFrom(f), ["gateway-client"]);
+});
+
+test("I3 NEGATIVE: commands.ownerAllowFrom lists gateway-client (or *) => closed with owner_allow_from, start 404, no connection; an unreadable config => config_unreadable", async () => {
+  for (const [list, reason] of [[["gateway-client"], "owner_allow_from"], [["*"], "owner_allow_from"], [() => null, "config_unreadable"]]) {
+    const h = await harness({ ownerAllowFrom: typeof list === "function" ? list : () => list });
+    try {
+      const st = await h.call("GET", "/status", undefined, { signed: false });
+      assert.equal(st.json.voiceCall.open, false, reason); assert.equal(st.json.voiceCall.reason, reason); assert.ok(!st.json.features.includes(VOICE_CALL_FEATURE));
+      const r = await h.start();
+      assert.equal(r.status, 404); assert.deepEqual(r.json, { ok: false, error: "voice_call_unavailable", reason });
+      assert.equal(h.gw.sockets.length, 0, "nothing connects while the client would be an owner client");
+    } finally { await h.close(); }
+  }
+});
+
+test("I3: the owner list is read FRESH: adding gateway-client later closes an open feature, removing it opens it again", async () => {
+  let list = [];
+  const h = await harness({ ownerAllowFrom: () => list });
+  try {
+    assert.equal((await h.call("GET", "/status", undefined, { signed: false })).json.voiceCall.open, true);
+    list = ["gateway-client"];
+    assert.equal((await h.call("GET", "/status", undefined, { signed: false })).json.voiceCall.reason, "owner_allow_from");
+    list = [];
+    assert.equal((await h.call("GET", "/status", undefined, { signed: false })).json.voiceCall.open, true);
+  } finally { await h.close(); }
+});
+
+test("I3: the default preflight reads the REAL config path and the resume guard (a missing config is closed, not open)", async () => {
+  const dir = tmp(); const cfg = path.join(dir, "openclaw.json");
+  const router = createAppBridge({ token: APP_TOKEN, gatewayUrl: "http://127.0.0.1:1", gatewayToken: GW_TOKEN, configPath: cfg, now: Date.now, stateDir: dir, signing: { secret: SIGN, mode: "optional" },
+    env: { BASHT_VOICE_CALL: "on" }, voiceCallDeps: { connect: () => { throw new Error("must not connect"); }, markTainted: async () => {} } });
+  const app = express(); app.use("/app/v1", router);
+  const server = http.createServer(app); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const st = async () => (await (await fetch(`http://127.0.0.1:${server.address().port}/app/v1/status`, { headers: { authorization: `Bearer ${APP_TOKEN}` } })).json()).voiceCall;
+    assert.equal((await st()).reason, "resume_guard_missing", "no config => no guard => closed");
+    fs.writeFileSync(cfg, JSON.stringify({ plugins: { allow: ["basht-resume-guard"], entries: { "basht-resume-guard": { enabled: true } } }, commands: { ownerAllowFrom: ["gateway-client"] } }));
+    const r = await st();
+    assert.ok(["owner_allow_from", "resume_guard_missing"].includes(r.reason), r.reason);
+    assert.equal(r.open, false);
+  } finally { await new Promise((r) => server.close(r)); }
+});
+
+test("M2: a standing scope problem is re-probed at most once per 60 s (connect + hello only, never a create) and clears once the grant is fine", async () => {
+  assert.equal(REPROBE_EVERY_MS, 60_000);
+  let scopes = ["operator.read", "operator.talk", "operator.write"];
+  const h = await harness({ gw: fakeVoiceGateway({ scopes: () => scopes }) });
+  const status = async () => (await h.call("GET", "/status", undefined, { signed: false })).json.voiceCall;
+  try {
+    assert.equal((await h.start()).json.reason, "scopes_too_broad");
+    assert.equal(h.connects.length, 1);
+    assert.equal((await status()).reason, "scopes_too_broad");
+    assert.equal(h.connects.length, 1, "the failed start counts as the last probe: no re-probe inside 60 s");
+    scopes = ["operator.read", "operator.talk"]; // the grant is fixed, but the 60 s have not passed
+    assert.equal((await status()).reason, "scopes_too_broad"); assert.equal(h.connects.length, 1);
+    h.time.advance(61_000);
+    assert.equal((await status()).reason, "scopes_too_broad", "this read still shows the old issue and starts ONE probe");
+    await until(() => h.connects.length === 2);
+    await until(() => h.gw.last().closed);
+    for (let i = 0; i < 5; i++) await status(); // hammering /status does not probe again
+    assert.equal(h.connects.length, 2);
+    const s = await status();
+    assert.equal(s.open, true); assert.equal(s.reason, undefined);
+    assert.deepEqual([...new Set(h.frames())], ["connect"], "the re-probe sends the handshake only: no create, no tool, no close");
+    assert.equal(h.taints.length, 0, "a probe is not a call: no taint mark");
+  } finally { await h.close(); }
+});
+
+test("M2: a re-probe that still sees a bad grant keeps the issue and waits another 60 s", async () => {
+  const h = await harness({ gw: fakeVoiceGateway({ scopes: ["operator.read"] }) });
+  const status = async () => (await h.call("GET", "/status", undefined, { signed: false })).json.voiceCall;
+  try {
+    assert.equal((await h.start()).json.reason, "scopes_not_granted");
+    h.time.advance(61_000); await status(); await until(() => h.connects.length === 2);
+    await sleep(30);
+    assert.equal((await status()).reason, "scopes_not_granted"); assert.equal(h.connects.length, 2);
+    h.time.advance(30_000); await status(); assert.equal(h.connects.length, 2, "only 30 s since the last probe");
+    h.time.advance(31_000); await status(); await until(() => h.connects.length === 3);
+  } finally { await h.close(); }
+});
+
+test("Codex P2: TOOL_TIMEOUT_SEC=200 — the link does not cut the toolCall ack at 120 s: an ack at ~130 s still yields 200", async () => {
+  const time = fakeTime();
+  let hold = null;
+  const gw = fakeVoiceGateway({ onReq: (f, reply, sock) => { if (f.method !== "talk.client.toolCall") return false; hold = { f, reply, sock }; return true; } });
+  const config = voiceCallConfigFromEnv({ BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC: "200" });
+  assert.equal(config.toolTimeoutMs, 200_000);
+  const svc = createVoiceCallService({ markTainted: async () => {}, config, now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
+    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, setTimer: time.setTimer, clearTimer: time.clearTimer, onClose }) });
+  await svc.start();
+  const p = svc.tool(T);
+  await until(() => hold !== null);
+  const reqTimers = () => time.t.timers.filter((x) => !x.cleared && x.ms >= 100_000 && x.ms <= 330_000 && x.ms !== 600_000);
+  assert.ok(reqTimers().some((x) => x.ms === 200_000), `the ack timer is the tool deadline (${reqTimers().map((x) => x.ms)})`);
+  time.advance(130_000); // real time would have fired every timer due by now
+  for (const x of time.t.timers.filter((y) => !y.cleared && y.ms <= 130_000)) { x.cleared = true; x.fn(); }
+  hold.reply(true, { runId: "run-130" });
+  hold.sock.emit({ type: "event", event: "chat", payload: { runId: "run-130", state: "final", message: { text: "answer at 130 s" } } });
+  const r = await p;
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.text, "answer at 130 s");
+  await svc.shutdown();
+});
+
+test("Codex P2: the link cap is above the longest configurable tool deadline (300 s) and still bounds a request", async () => {
+  assert.equal(voiceCallConfigFromEnv({ BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC: "300" }).toolTimeoutMs, 300_000);
+  assert.equal(voiceCallConfigFromEnv({ BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC: "9999" }).toolTimeoutMs, 300_000);
+  const time = fakeTime();
+  const gw = fakeVoiceGateway({ onReq: (f) => f.method === "talk.client.close" });
+  const link = await connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, setTimer: time.setTimer, clearTimer: time.clearTimer });
+  link.request("talk.client.close", { sessionKey: APP_SESSION_KEY, voiceSessionId: SYNTHETIC_SESSION }, { timeoutMs: 10 * 60_000 }).catch(() => {});
+  await until(() => time.t.timers.some((x) => !x.cleared && x.ms === 330_000));
+  link.close();
+});
+
+test("wiring (source): server.js writes the taint mark through createTaintMarker, ensures the taint dir, and warns when the voice token is the shared one", () => {
+  const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
+  assert.match(src, /import \{ createTaintMarker, ensureTaintDir \} from "\.\/app-taint\.js"/);
+  assert.match(src, /ensureTaintDir\(STATE_DIR\)/);
+  assert.match(src, /BASHT_VOICE_GATEWAY_TOKEN is not set/);
+  const bridge = fs.readFileSync(new URL("./app-bridge.js", import.meta.url), "utf8");
+  assert.ok(!/reason:\s*["'](owner_allow_from|resume_guard_missing|taint_failed|taint_unavailable)/.test(bridge), "voice-call reason literals live in app-bridge-voice-call.js");
 });

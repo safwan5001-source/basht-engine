@@ -62,13 +62,12 @@ test("NEGATIVE: a gateway that grants write / admin / approvals / any extra scop
   }
 });
 
-test("NEGATIVE: missing scopes, a missing list, a wrong role or an owner flag in hello-ok are refused", async () => {
+test("NEGATIVE: missing scopes, a missing list or a wrong role in hello-ok are refused", async () => {
   for (const scopes of [["operator.read"], ["operator.talk"], [], null, "operator.read operator.talk", [1, 2]]) {
     const gw = fakeVoiceGateway({ scopes });
     await assert.rejects(open(gw), { code: "scopes_not_granted" }, JSON.stringify(scopes));
   }
   await assert.rejects(open(fakeVoiceGateway({ auth: { role: "admin" } })), { code: "scopes_too_broad" });
-  for (const flag of ["owner", "isOwner", "senderIsOwner"]) await assert.rejects(open(fakeVoiceGateway({ auth: { [flag]: true } })), { code: "scopes_too_broad" }, flag);
   assert.equal(checkGrantedScopes(["operator.talk", "operator.read"]), null, "order does not matter");
   assert.equal(checkGrantedScopes(["operator.read", "operator.talk", "operator.write"]), "scopes_too_broad");
   assert.equal(checkHello({ auth: { role: "operator", scopes: ["operator.read", "operator.talk"] } }), null);

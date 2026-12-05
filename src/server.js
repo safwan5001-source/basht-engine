@@ -25,6 +25,7 @@ import { applyAgentDefaults, seedPersonaFiles } from "./agent-persona.js";
 import { MIN_TOKEN_LENGTH as APP_MIN_TOKEN_LENGTH, createAppBridge, parseTranscribeOutput } from "./app-bridge.js";
 import { CONTROL_READ_RPC, CONTROL_WRITE_RPC, validateControlRpc } from "./app-control.js";
 import { createFilesDeps, startFilesSweepers } from "./files-wiring.js";
+import { createTaintMarker, ensureTaintDir } from "./app-taint.js";
 import { createGatewayLink } from "./gateway-link.js";
 import { connectVoiceLink } from "./gateway-voice-link.js";
 import { voiceCallEnabled } from "./app-bridge-voice-call.js";
@@ -823,6 +824,10 @@ let gatewayWriteLink = null;
 // never the admin or the write link. It uses the same loopback gateway token unless HQ provisions BASHT_VOICE_GATEWAY_TOKEN. Flag off: nothing is created.
 const VOICE_CALL_ON = voiceCallEnabled(process.env);
 const VOICE_GATEWAY_TOKEN = VOICE_CALL_ON ? (String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim() || OPENCLAW_GATEWAY_TOKEN) : null;
+if (VOICE_CALL_ON) {
+  try { ensureTaintDir(STATE_DIR); } catch { /* the guard reads a missing taint dir as tainted (fail closed); a call is refused while no mark can be written */ }
+  if (!String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim()) log.warn("voice-call", "BASHT_VOICE_GATEWAY_TOKEN is not set: the call uses the shared gateway token. Provision a read+talk-only credential (docs/B8-3-VOICE-CALL.md §6)");
+}
 delete process.env.BASHT_VOICE_GATEWAY_TOKEN; // like the other secrets: never inherited by the gateway, its tools or CLI children
 const appBridge = createAppBridge({
   token: process.env.BASHT_APP_TOKEN,
@@ -843,7 +848,10 @@ const appBridge = createAppBridge({
   // The files routes and files.v1 open only while the threads readiness gate is open (fail closed).
   filesDeps: createFilesDeps({ env: process.env, stateDir: STATE_DIR, workspaceDir: WORKSPACE_DIR, log: { info: (t, m) => console.log(`[${t}] ${m}`) } }),
   // B8-3 (BASHT_VOICE_CALL=on only): the call's own read+talk connection factory (see above); {} = the voice routes do not exist
-  voiceCallDeps: VOICE_CALL_ON ? { connect: ({ onClose }) => connectVoiceLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: VOICE_GATEWAY_TOKEN, onClose }) } : {},
+  voiceCallDeps: VOICE_CALL_ON ? {
+    connect: ({ onClose }) => connectVoiceLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: VOICE_GATEWAY_TOKEN, onClose }),
+    markTainted: createTaintMarker(STATE_DIR), taintSticky: String(process.env.BASHT_VOICE_CALL_TAINT_STICKY ?? "").trim() === "on",
+  } : {},
 });
 // B7 (BASHT_FILES=on and the bridge on only): the sweeper of the engine's openclaw-staged-* copies, per BASHT_STAGED_SWEEP (default
 // dry-run: counts only). The bridge's own app-staging sweeper starts with its files store. Flag off: nothing starts.

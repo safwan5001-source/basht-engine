@@ -48,7 +48,8 @@ export const VOICE_METHODS = Object.freeze(new Set(["talk.client.create", "talk.
 const ALLOWED_SCOPES = new Set(VOICE_LINK_CONFIG.scopes);
 const PROTOCOL = 4;
 const REQUEST_TIMEOUT_MS = 20_000;
-const MAX_REQUEST_TIMEOUT_MS = 120_000;
+// must cover the longest tool deadline the bridge supports (BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC <= 300): the service computes the real bound
+const MAX_REQUEST_TIMEOUT_MS = 330_000;
 const TERMINAL_BUFFER = 32; // terminal chat events kept in case one arrives before the caller starts waiting for its run
 const MAX_FINAL_CHARS = 20_000;
 const CALL_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -75,13 +76,14 @@ export function checkGrantedScopes(granted) {
   return VOICE_LINK_CONFIG.scopes.every((s) => granted.includes(s)) ? null : "scopes_not_granted";
 }
 
-/** The hello-ok of the connection judged as a whole: its granted scopes, a non-operator role, or an owner flag all fail closed. */
+/** The hello-ok of the connection judged as a whole: its granted scopes or a non-operator role fail closed. */
 export function checkHello(hello) {
   const a = hello?.auth;
   const bad = checkGrantedScopes(a?.scopes);
   if (bad) return bad;
   if (a?.role !== undefined && a.role !== VOICE_LINK_CONFIG.role) return "scopes_too_broad";
-  if (a?.owner === true || a?.isOwner === true || a?.senderIsOwner === true) return "scopes_too_broad"; // no known field today: defence in depth
+  // NOTE: hello-ok carries no owner field. Whether this client is an OWNER client is decided by the gateway from `commands.ownerAllowFrom`
+  // (sender id `gateway-client`) or an admin scope; the former is checked by the bridge (ownerAllowFromIssue, app-bridge-voice-call.js), the latter here.
   return null;
 }
 
