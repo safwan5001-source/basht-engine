@@ -30,7 +30,7 @@ import { createGatewayLink } from "./gateway-link.js";
 import { connectVoiceLink } from "./gateway-voice-link.js";
 import { resolveVoiceCredentials, voiceCallEnabled } from "./app-bridge-voice-call.js";
 import { createVoiceDeviceProvider, voiceTokenPath } from "./voice-device.js";
-import { pairVoiceDevice } from "./voice-pairing.js";
+import { deviceCeilingIssue, pairVoiceDevice } from "./voice-pairing.js";
 import { auditLedgerConfigFromEnv, createAuditLedgerEndpoint, startAuditLedgerServer } from "./audit-ledger-endpoint.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
 import { applyAgentAdminTools } from "./agent-admin-tools.js";
@@ -836,6 +836,15 @@ if (VOICE_CALL_ON) {
   try { ensureTaintDir(STATE_DIR); } catch { /* the guard reads a missing taint dir as tainted (fail closed); a call is refused while no mark can be written */ }
   if (!VOICE_DEVICE_PROVIDER.get()) log.warn("voice-call", "the voice device identity is unavailable: voice stays closed (no_voice_device)");
 }
+// The device's persisted CEILING (approvedScopes / token scopes), read from the gateway's pairing store: hello-ok only shows what a connect asked for.
+// Checked when the token is stored AND before every voice connection (calls and re-probes); anything but exactly read + talk closes the feature.
+const verifyVoiceCeiling = async (deviceId) => {
+  try {
+    const { listDevicePairing } = await loadDeviceBootstrapSdk();
+    const data = await listDevicePairing();
+    return deviceCeilingIssue((Array.isArray(data?.paired) ? data.paired : []).find((p) => p?.deviceId === deviceId));
+  } catch { return "ceiling_unverifiable"; }
+};
 const voiceCredentials = () => resolveVoiceCredentials({ envToken: VOICE_TOKEN_ENV, tokenFile: voiceTokenPath(STATE_DIR), sharedToken: OPENCLAW_GATEWAY_TOKEN, device: VOICE_DEVICE_PROVIDER.get() });
 const appBridge = createAppBridge({
   token: process.env.BASHT_APP_TOKEN,
@@ -861,7 +870,10 @@ const appBridge = createAppBridge({
     connect: ({ onClose }) => {
       const c = voiceCredentials();
       if (c.issue) return Promise.reject(Object.assign(new Error("no_credential"), { code: "no_credential" }));
-      return connectVoiceLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: c.token, device: c.device, onClose });
+      return verifyVoiceCeiling(c.device.deviceId).then((issue) => {
+        if (issue) { const code = issue === "scopes_too_broad" || issue === "scopes_not_granted" ? issue : "voice_auth_failed"; throw Object.assign(new Error(code), { code }); }
+        return connectVoiceLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: c.token, device: c.device, onClose });
+      });
     },
     // a call always leaves the owner app session tainted (sticky) unless the owner explicitly sets BASHT_VOICE_CALL_TAINT_STICKY=off (discouraged)
     markTainted: createTaintMarker(STATE_DIR), taintSticky: String(process.env.BASHT_VOICE_CALL_TAINT_STICKY ?? "").trim().toLowerCase() !== "off",
@@ -1763,7 +1775,7 @@ if (VOICE_CALL_ON) {
     if (!device) return res.status(409).json({ ok: false, error: "no_voice_device" });
     try {
       await ensureGatewayRunning();
-      const r = await pairVoiceDevice({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, sharedToken: OPENCLAW_GATEWAY_TOKEN, device, stateDir: STATE_DIR });
+      const r = await pairVoiceDevice({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, sharedToken: OPENCLAW_GATEWAY_TOKEN, device, stateDir: STATE_DIR, verifyCeiling: verifyVoiceCeiling });
       log.info("voice-call", `pairing ${r.state}${r.code ? ` ${r.code}` : ""}${r.detail ? ` (${r.detail})` : ""}`);
       if (r.state === "refused") return res.status(r.code === "scopes_too_broad" ? 409 : 502).json({ ok: false, error: r.code, ...(r.detail ? { detail: r.detail } : {}), deviceId: device.deviceId });
       return res.json({ ok: true, state: r.state, deviceId: device.deviceId, ...(r.requestId ? { requestId: r.requestId } : {}), ...(r.scopes ? { scopes: r.scopes } : {}) });

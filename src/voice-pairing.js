@@ -16,14 +16,34 @@ import { signedDeviceBlock, writeVoiceToken } from "./voice-device.js";
 import { VOICE_LINK_CONFIG, checkGrantedScopes } from "./gateway-voice-link.js";
 
 const PROTOCOL = 4;
+
+/**
+ * The CEILING of a paired device: what the gateway will ever let it do. The handshake only shows the scopes THIS connect asked for, so a device that
+ * was approved for more (an earlier request, a rotate) would still say read + talk in hello-ok while its token could do more. The persisted record
+ * (`approvedScopes`, `scopes`, the operator token's scopes) must each be EXACTLY read + talk.
+ * null = exactly read + talk; "scopes_too_broad" = anything more; "scopes_not_granted" = a list that lacks read or talk; "ceiling_unverifiable" = no record / unreadable.
+ */
+export function deviceCeilingIssue(rec) {
+  if (!rec || typeof rec !== "object") return "ceiling_unverifiable";
+  const lists = [rec.approvedScopes, rec.scopes, rec.tokens?.operator?.scopes];
+  if (!Array.isArray(rec.approvedScopes) || !Array.isArray(rec.tokens?.operator?.scopes)) return "ceiling_unverifiable";
+  let worst = null;
+  for (const l of lists) {
+    if (l === undefined) continue; // `scopes` may be absent on a record; approvedScopes and the token's scopes are mandatory (checked above)
+    const bad = checkGrantedScopes(l);
+    if (bad === "scopes_too_broad") return "scopes_too_broad";
+    if (bad) worst = bad;
+  }
+  return worst;
+}
 /** The gateway's own refusal code, reduced to a harmless token for the operator's diagnosis (never free text). */
 const codeOf = (v) => (typeof v === "string" && /^[A-Za-z0-9_.-]{1,60}$/.test(v) ? v : undefined);
 
-export async function pairVoiceDevice({ url, sharedToken, device, stateDir, WebSocketImpl = globalThis.WebSocket, timeoutMs = 20_000, setTimer = setTimeout, clearTimer = clearTimeout }) {
+export async function pairVoiceDevice({ url, sharedToken, device, stateDir, verifyCeiling, WebSocketImpl = globalThis.WebSocket, timeoutMs = 20_000, setTimer = setTimeout, clearTimer = clearTimeout }) {
   if (typeof WebSocketImpl !== "function") return { state: "refused", code: "no_websocket" };
   if (typeof sharedToken !== "string" || !sharedToken || !device?.deviceId) return { state: "refused", code: "pairing_failed" };
   return new Promise((resolve) => {
-    let done = false;
+    let done = false; let storing = false;
     let sock;
     const finish = (r) => { if (done) return; done = true; clearTimer(timer); try { sock?.close(1000, "done"); } catch { /* closed */ } resolve(r); };
     const timer = setTimer(() => finish({ state: "refused", code: "timeout" }), timeoutMs);
@@ -35,7 +55,16 @@ export async function pairVoiceDevice({ url, sharedToken, device, stateDir, WebS
     try { const u = new URL(url); origin = `http://${u.host}`; } catch { /* the constructor below reports an unusable url */ }
     try { sock = new WebSocketImpl(url, { headers: { origin } }); } catch { return finish({ state: "refused", code: "link_down" }); }
     sock.onerror = () => {};
-    sock.onclose = () => finish({ state: "refused", code: "link_down" });
+    sock.onclose = () => { if (!storing) finish({ state: "refused", code: "link_down" }); };
+    const store = async (tok, scopes) => {
+      storing = true;
+      // the token is only kept when the device's persisted CEILING is exactly read + talk too (hello-ok shows the requested scopes only)
+      let issue = "ceiling_unverifiable";
+      try { issue = typeof verifyCeiling === "function" ? await verifyCeiling(device.deviceId) : "ceiling_unverifiable"; } catch { issue = "ceiling_unverifiable"; }
+      if (issue) return finish({ state: "refused", code: issue === "ceiling_unverifiable" ? "pairing_failed" : issue, ...(issue === "ceiling_unverifiable" ? { detail: issue } : {}) });
+      try { writeVoiceToken(stateDir, tok); } catch { return finish({ state: "refused", code: "pairing_failed", detail: "token_not_storable" }); }
+      return finish({ state: "paired", scopes: [...scopes] });
+    };
     sock.onmessage = (m) => {
       let f; try { f = JSON.parse(typeof m.data === "string" ? m.data : String(m.data)); } catch { return; }
       if (f?.type === "event" && f.event === "connect.challenge") {
@@ -69,8 +98,7 @@ export async function pairVoiceDevice({ url, sharedToken, device, stateDir, WebS
       if (bad) return finish({ state: "refused", code: bad }); // approved for more (or less) than read + talk: nothing is stored
       const tok = auth?.deviceToken;
       if (typeof tok !== "string" || !tok) return finish({ state: "refused", code: "pairing_failed", detail: "no_device_token_in_hello" });
-      try { writeVoiceToken(stateDir, tok); } catch { return finish({ state: "refused", code: "pairing_failed", detail: "token_not_storable" }); }
-      finish({ state: "paired", scopes: [...auth.scopes] });
+      store(tok, auth.scopes);
     };
   });
 }

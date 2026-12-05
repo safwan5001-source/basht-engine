@@ -1118,3 +1118,10 @@ test("Codex P2 (import/restore): the identity is re-read WITH the token from the
   const route = src.slice(src.indexOf('app.post("/setup/api/voice/pair"'));
   assert.match(route.slice(0, 600), /const device = VOICE_DEVICE_PROVIDER\.get\(\)/);
 });
+
+test("Codex P2 (ceiling), wiring (source): every voice connection is preceded by the persisted-ceiling check, and the pairing route passes it", () => {
+  const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
+  assert.match(src, /const verifyVoiceCeiling = async \(deviceId\) =>[\s\S]*?deviceCeilingIssue\(/);
+  assert.match(src, /connect: \(\{ onClose \}\) => \{[\s\S]*?verifyVoiceCeiling\(c\.device\.deviceId\)\.then\([\s\S]*?connectVoiceLink\(/);
+  assert.match(src, /pairVoiceDevice\(\{.*verifyCeiling: verifyVoiceCeiling \}\)/);
+});

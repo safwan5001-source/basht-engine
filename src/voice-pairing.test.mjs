@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { pairVoiceDevice } from "./voice-pairing.js";
+import { deviceCeilingIssue, pairVoiceDevice } from "./voice-pairing.js";
 import { loadOrCreateVoiceDevice, readVoiceTokenFile, voiceTokenPath } from "./voice-device.js";
 import { SYNTHETIC_DEVICE_TOKEN, fakeVoiceGateway } from "./fixtures/voice-call-fixtures.mjs";
 
@@ -12,7 +12,10 @@ const keepAlive = setInterval(() => {}, 1000); // the pairing timer is unref'd (
 after(() => clearInterval(keepAlive));
 const SHARED = "synthetic-shared-gateway-token-0123456789";
 const setup = () => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), "voice-pair-test-")); return { dir, device: loadOrCreateVoiceDevice(dir) }; };
-const pair = (gw, { dir, device }, o = {}) => pairVoiceDevice({ url: "ws://x", sharedToken: SHARED, device, stateDir: dir, WebSocketImpl: gw.FakeWS, ...o });
+const record = (device, scopes) => ({ deviceId: device.deviceId, scopes, approvedScopes: scopes, tokens: { operator: { role: "operator", scopes } } });
+/** The gateway's pairing store as the engine reads it: the device's persisted ceiling. */
+const ceilingOf = (device, scopes = ["operator.read", "operator.talk"]) => async (id) => deviceCeilingIssue(id === device.deviceId ? record(device, scopes) : undefined);
+const pair = (gw, { dir, device }, o = {}) => pairVoiceDevice({ url: "ws://x", sharedToken: SHARED, device, stateDir: dir, WebSocketImpl: gw.FakeWS, verifyCeiling: ceilingOf(device), ...o });
 const fileExists = (dir) => fs.existsSync(voiceTokenPath(dir));
 
 test("unapproved device: the gateway holds the request pending: state pending + requestId, nothing stored", async () => {
@@ -105,4 +108,39 @@ test("the pairing handshake carries a loopback Origin: without it the gateway sk
   const r2 = await pair({ FakeWS: noOrigin }, s);
   assert.deepEqual(r2, { state: "refused", code: "pairing_failed", detail: "no_device_token_in_hello" });
   assert.equal(fileExists(s.dir), false);
+});
+
+test("Codex P2 (ceiling): a device whose PERSISTED ceiling is wider than read + talk is refused even though hello-ok shows only read + talk; nothing is stored", async () => {
+  for (const extra of ["operator.write", "operator.admin", "operator.approvals", "operator.pairing"]) {
+    const s = setup();
+    // the gateway accepts the read+talk connect (requested scopes are within the wider ceiling) and issues a token
+    const gw = fakeVoiceGateway({ deviceAuth: { loopbackBypass: true, token: SHARED, deviceId: s.device.deviceId, approvedScopes: ["operator.read", "operator.talk", extra] }, auth: { deviceToken: SYNTHETIC_DEVICE_TOKEN } });
+    const r = await pair(gw, s, { verifyCeiling: ceilingOf(s.device, ["operator.read", "operator.talk", extra]) });
+    assert.deepEqual(r, { state: "refused", code: "scopes_too_broad" }, extra);
+    assert.equal(fileExists(s.dir), false, `${extra}: no token stored`);
+  }
+});
+
+test("ceiling: an unverifiable ceiling (no checker, checker throws, no record, partial record) fails closed and stores nothing", async () => {
+  for (const verifyCeiling of [undefined, async () => { throw new Error("store unreadable"); }, async () => "ceiling_unverifiable", async (id) => deviceCeilingIssue({ deviceId: id, scopes: ["operator.read", "operator.talk"] })]) {
+    const s = setup();
+    const gw = fakeVoiceGateway({ deviceAuth: { loopbackBypass: true, token: SHARED, deviceId: s.device.deviceId, approvedScopes: ["operator.read", "operator.talk"] }, auth: { deviceToken: SYNTHETIC_DEVICE_TOKEN } });
+    const r = await pair(gw, s, { verifyCeiling });
+    assert.deepEqual(r, { state: "refused", code: "pairing_failed", detail: "ceiling_unverifiable" });
+    assert.equal(fileExists(s.dir), false);
+  }
+});
+
+test("deviceCeilingIssue: exactly read + talk in approvedScopes, scopes and the operator token, else a closed reason", () => {
+  const ok = ["operator.read", "operator.talk"];
+  const rec = (o = {}) => ({ approvedScopes: ok, scopes: ok, tokens: { operator: { scopes: ok } }, ...o });
+  assert.equal(deviceCeilingIssue(rec()), null);
+  assert.equal(deviceCeilingIssue(rec({ approvedScopes: [...ok, "operator.write"] })), "scopes_too_broad", "wide ceiling");
+  assert.equal(deviceCeilingIssue(rec({ scopes: [...ok, "operator.admin"] })), "scopes_too_broad");
+  assert.equal(deviceCeilingIssue(rec({ tokens: { operator: { scopes: [...ok, "operator.approvals"] } } })), "scopes_too_broad", "wide token");
+  assert.equal(deviceCeilingIssue(rec({ approvedScopes: ["operator.read"] })), "scopes_not_granted");
+  assert.equal(deviceCeilingIssue(rec({ approvedScopes: undefined })), "ceiling_unverifiable");
+  assert.equal(deviceCeilingIssue(rec({ tokens: {} })), "ceiling_unverifiable");
+  assert.equal(deviceCeilingIssue(undefined), "ceiling_unverifiable");
+  assert.equal(deviceCeilingIssue({ approvedScopes: ok, tokens: { operator: { scopes: ok } } }), null, "a record without a separate `scopes` list is judged on the two mandatory ones");
 });
