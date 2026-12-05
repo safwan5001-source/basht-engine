@@ -714,7 +714,7 @@ Full contract, limits, error table, injected dependencies and rollback: `docs/BA
 
 `POST /voice/call/start|tool|end` and `GET /voice/call/status` (`src/app-bridge-voice-call.js`), plus `voiceCall` and the id `voice.call.v1` in
 `GET /status`. Signed requests only; its own read+talk-only gateway connection (`src/gateway-voice-link.js`), never the admin or the write
-link. Needs its own `BASHT_VOICE_GATEWAY_TOKEN` (no fallback; closed with reason `no_voice_token`). Full contract, limits, HQ prerequisites and rollback: `docs/B8-3-VOICE-CALL.md`.
+link. Needs its own credential: the device token of a gateway-paired device approved for exactly read + talk (`BASHT_VOICE_GATEWAY_TOKEN` or `<state dir>/voice-link/device-token`, written by `POST /setup/api/voice/pair`; no fallback to the shared token; closed with reason `no_voice_token`, `no_voice_device` or `voice_auth_failed`). Full contract, limits, HQ prerequisites and rollback: `docs/B8-3-VOICE-CALL.md`.
 
 ## App control (B5–B7): `src/app-control.js`
 

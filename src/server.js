@@ -28,7 +28,9 @@ import { createFilesDeps, startFilesSweepers } from "./files-wiring.js";
 import { createTaintMarker, ensureTaintDir } from "./app-taint.js";
 import { createGatewayLink } from "./gateway-link.js";
 import { connectVoiceLink } from "./gateway-voice-link.js";
-import { voiceCallEnabled, voiceTokenIssue } from "./app-bridge-voice-call.js";
+import { resolveVoiceCredentials, voiceCallEnabled } from "./app-bridge-voice-call.js";
+import { loadOrCreateVoiceDevice, voiceTokenPath } from "./voice-device.js";
+import { pairVoiceDevice } from "./voice-pairing.js";
 import { auditLedgerConfigFromEnv, createAuditLedgerEndpoint, startAuditLedgerServer } from "./audit-ledger-endpoint.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
 import { applyAgentAdminTools } from "./agent-admin-tools.js";
@@ -820,17 +822,20 @@ const threadsGateCandidate = BASHT_THREADS_ON && appTokenOk ? createThreadsProte
 }) : null;
 const pendingWriteLink = BASHT_THREADS_ON ? createGatewayWriteLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log }) : null;
 let gatewayWriteLink = null;
-// B8-3 (BASHT_VOICE_CALL=on only): the realtime voice call opens its OWN short-lived read+talk connection per call (src/gateway-voice-link.js),
-// never the admin or the write link. It needs its OWN credential, BASHT_VOICE_GATEWAY_TOKEN (read + talk only, provisioned by HQ): there is NO
-// fallback to the shared gateway token. Unset, blank, or equal to the shared token => the feature is closed with reason `no_voice_token`
-// (/status, start 404). Read once, then removed from the environment, never logged. Flag off: nothing is created.
+// B8-3 (BASHT_VOICE_CALL=on only): the realtime voice call opens its OWN short-lived connection per call (src/gateway-voice-link.js), never the
+// admin or the write link, as a PAIRED DEVICE the gateway itself limits to operator.read + operator.talk (src/voice-device.js, src/voice-pairing.js).
+// Credential: the device token from BASHT_VOICE_GATEWAY_TOKEN, else from the token file the pairing step wrote (<state dir>/voice-link/device-token).
+// There is NO fallback to the shared gateway token: missing, blank or equal to it => closed with reason `no_voice_token` (/status, start 404); an
+// identity that cannot be loaded => `no_voice_device`. The env value is read once and removed from the environment, never logged. Flag off: nothing is created.
 const VOICE_CALL_ON = voiceCallEnabled(process.env);
-const VOICE_GATEWAY_TOKEN = VOICE_CALL_ON ? String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim() : null;
-const VOICE_TOKEN_ISSUE = VOICE_CALL_ON ? voiceTokenIssue(VOICE_GATEWAY_TOKEN, OPENCLAW_GATEWAY_TOKEN) : null;
+const VOICE_TOKEN_ENV = VOICE_CALL_ON ? String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim() : "";
+delete process.env.BASHT_VOICE_GATEWAY_TOKEN; // like the other secrets: never inherited by the gateway, its tools or CLI children
+let VOICE_DEVICE = null;
 if (VOICE_CALL_ON) {
   try { ensureTaintDir(STATE_DIR); } catch { /* the guard reads a missing taint dir as tainted (fail closed); a call is refused while no mark can be written */ }
+  try { VOICE_DEVICE = loadOrCreateVoiceDevice(STATE_DIR); } catch { log.warn("voice-call", "the voice device identity is unavailable: voice stays closed (no_voice_device)"); }
 }
-delete process.env.BASHT_VOICE_GATEWAY_TOKEN; // like the other secrets: never inherited by the gateway, its tools or CLI children
+const voiceCredentials = () => resolveVoiceCredentials({ envToken: VOICE_TOKEN_ENV, tokenFile: voiceTokenPath(STATE_DIR), sharedToken: OPENCLAW_GATEWAY_TOKEN, device: VOICE_DEVICE });
 const appBridge = createAppBridge({
   token: process.env.BASHT_APP_TOKEN,
   gatewayUrl: GATEWAY_TARGET,
@@ -851,7 +856,12 @@ const appBridge = createAppBridge({
   filesDeps: createFilesDeps({ env: process.env, stateDir: STATE_DIR, workspaceDir: WORKSPACE_DIR, log: { info: (t, m) => console.log(`[${t}] ${m}`) } }),
   // B8-3 (BASHT_VOICE_CALL=on only): the call's own read+talk connection factory (see above); {} = the voice routes do not exist
   voiceCallDeps: VOICE_CALL_ON ? {
-    ...(VOICE_TOKEN_ISSUE ? { tokenIssue: VOICE_TOKEN_ISSUE } : { connect: ({ onClose }) => connectVoiceLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: VOICE_GATEWAY_TOKEN, onClose }) }),
+    tokenIssue: () => voiceCredentials().issue,
+    connect: ({ onClose }) => {
+      const c = voiceCredentials();
+      if (c.issue) return Promise.reject(Object.assign(new Error("no_credential"), { code: "no_credential" }));
+      return connectVoiceLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: c.token, device: c.device, onClose });
+    },
     // a call always leaves the owner app session tainted (sticky) unless the owner explicitly sets BASHT_VOICE_CALL_TAINT_STICKY=off (discouraged)
     markTainted: createTaintMarker(STATE_DIR), taintSticky: String(process.env.BASHT_VOICE_CALL_TAINT_STICKY ?? "").trim().toLowerCase() !== "off",
   } : {},
@@ -1742,6 +1752,25 @@ app.post("/setup/api/devices/approve", requireSetupAuth, async (req, res) => {
     return res.status(500).json({ ok: false, error: message });
   }
 });
+
+// B8-3 (BASHT_VOICE_CALL=on only): the one-time pairing of the voice device. SETUP_PASSWORD only (like /setup/api/devices/approve). It asks the gateway
+// to pair the voice identity for exactly read + talk, then (after the owner approved the request) stores the device token it is issued in
+// <state dir>/voice-link/device-token (0600). The token is never returned or logged. Run it, approve the printed requestId, run it again.
+if (VOICE_CALL_ON) {
+  app.post("/setup/api/voice/pair", requireSetupAuth, async (_req, res) => {
+    if (!VOICE_DEVICE) return res.status(409).json({ ok: false, error: "no_voice_device" });
+    try {
+      await ensureGatewayRunning();
+      const r = await pairVoiceDevice({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, sharedToken: OPENCLAW_GATEWAY_TOKEN, device: VOICE_DEVICE, stateDir: STATE_DIR });
+      log.info("voice-call", `pairing ${r.state}${r.code ? ` ${r.code}` : ""}`);
+      if (r.state === "refused") return res.status(r.code === "scopes_too_broad" ? 409 : 502).json({ ok: false, error: r.code, deviceId: VOICE_DEVICE.deviceId });
+      return res.json({ ok: true, state: r.state, deviceId: VOICE_DEVICE.deviceId, ...(r.requestId ? { requestId: r.requestId } : {}), ...(r.scopes ? { scopes: r.scopes } : {}) });
+    } catch (err) {
+      log.warn("voice-call", `pairing error ${err?.code ?? "error"}`);
+      return res.status(500).json({ ok: false, error: "pairing_failed" });
+    }
+  });
+}
 
 app.post("/setup/api/devices/reject", requireSetupAuth, async (req, res) => {
   const { requestId } = req.body || {};

@@ -15,12 +15,16 @@
 // session down when that connection closes. One socket per call therefore also means: no call can outlive its owner, and closing the
 // socket is the last-resort release if `talk.client.close` cannot be sent.
 //
-// Connection (verified against OpenClaw 2026.11.10, same trusted loopback backend path as the other two links): gateway protocol v4,
-// `connect.challenge` -> `connect` -> `hello-ok`; `client { id: "gateway-client", mode: "backend" }`; BASHT_VOICE_GATEWAY_TOKEN (the
-// dedicated read+talk-only credential; never the shared gateway token: the bridge closes the feature with `no_voice_token` otherwise); the gateway grants exactly the requested scopes (B8-1 lab).
+// Connection (verified against OpenClaw 2026.11.10, lab + preview): gateway protocol v4, `connect.challenge` -> `connect` -> `hello-ok`;
+// `client { id: "gateway-client", mode: "backend" }`. The credential is a PAIRED DEVICE (src/voice-device.js): `auth.token` is the device
+// token and `device` carries the voice identity's signature over the server's challenge (payload v3). The gateway itself limits such a
+// device to the scopes approved at pairing (read + talk): a connect that asks for more is refused with AUTH_SCOPE_MISMATCH, and the token
+// without the device's private key is refused too. The SHARED gateway token is never given to this module (the bridge closes the feature
+// with `no_voice_token` when the voice token is missing or equals it). On top of that the granted scopes are verified (checkHello).
 //
 // Nothing secret is kept or logged here: the ephemeral client secret only passes through `request()`'s promise to the caller.
 import { APP_SESSION_KEY } from "./gateway-link.js";
+import { signedDeviceBlock } from "./voice-device.js";
 
 /** ONE named configuration (like WRITE_LINK_CONFIG): the voice link never asks for more than read + talk, and never for caps. */
 export const VOICE_LINK_CONFIG = Object.freeze({
@@ -76,6 +80,20 @@ export function checkGrantedScopes(granted) {
   return VOICE_LINK_CONFIG.scopes.every((s) => granted.includes(s)) ? null : "scopes_not_granted";
 }
 
+/**
+ * Why the gateway refused `connect` (codes are the gateway's own; nothing it says is relayed):
+ *   scopes_not_granted  AUTH_SCOPE_MISMATCH: the paired device's approved scopes do not cover read + talk
+ *   voice_auth_failed   the device credential is wrong, revoked, not paired, or its signature was refused (AUTH_* / DEVICE_AUTH_* / PAIRING_REQUIRED / NOT_PAIRED)
+ *   gateway_starting    UNAVAILABLE;   connect_refused  anything else
+ */
+export function connectFailureCode(err) {
+  const detail = String(err?.detail ?? "");
+  if (err?.code === "UNAVAILABLE") return "gateway_starting";
+  if (detail === "AUTH_SCOPE_MISMATCH") return "scopes_not_granted";
+  if (/^(AUTH_|DEVICE_|PAIRING_)/.test(detail) || err?.code === "NOT_PAIRED") return "voice_auth_failed";
+  return "connect_refused";
+}
+
 /** The hello-ok of the connection judged as a whole: its granted scopes or a non-operator role fail closed. */
 export function checkHello(hello) {
   const a = hello?.auth;
@@ -123,14 +141,16 @@ const textOf = (m) => {
 /**
  * Open the voice link: connect, handshake, and VERIFY the granted scopes before anything else may be sent.
  * Resolves to a handle; rejects with `code`: no_websocket | connect_failed | connect_timeout | connect_refused | gateway_starting |
- * scopes_not_granted | scopes_too_broad (the socket is closed in every rejection).
+ * no_credential | voice_auth_failed | scopes_not_granted | scopes_too_broad (the socket is closed in every rejection).
  * @param {{ url: string, token: string, WebSocketImpl?: any, setTimer?: typeof setTimeout, clearTimer?: typeof clearTimeout,
  *           connectTimeoutMs?: number, clientVersion?: string, onClose?: (why: string) => void }} o
  */
-export function connectVoiceLink({ url, token, WebSocketImpl = globalThis.WebSocket, setTimer = setTimeout, clearTimer = clearTimeout,
+export function connectVoiceLink({ url, token, device, WebSocketImpl = globalThis.WebSocket, setTimer = setTimeout, clearTimer = clearTimeout,
   connectTimeoutMs = 10_000, clientVersion = "basht-bridge-voice/1", onClose } = {}) {
   return new Promise((resolve, reject) => {
     if (typeof WebSocketImpl !== "function") return reject(fail("no_websocket"));
+    // a device token is only valid together with its device identity: without both nothing is opened (fail closed, no socket)
+    if (typeof token !== "string" || !token || !device?.deviceId || !device?.privateKeyPem || !device?.publicKeyRaw) return reject(fail("no_credential"));
     let sock;
     try { sock = new WebSocketImpl(url); } catch { return reject(fail("connect_failed")); }
     let reqSeq = 0;
@@ -219,15 +239,20 @@ export function connectVoiceLink({ url, token, WebSocketImpl = globalThis.WebSoc
         if (!w) return;
         clearTimer(w.t); inflight.delete(f.id);
         if (f.ok) w.resolve(f.payload);
-        else w.reject(fail(str(f.error?.code, 60) ?? "error", { refused: true, message: str(f.error?.message, 200) ?? "gateway error", reason: str(f.error?.details?.reason, 60) }));
+        else w.reject(fail(str(f.error?.code, 60) ?? "error", { refused: true, message: str(f.error?.message, 200) ?? "gateway error", reason: str(f.error?.details?.reason, 60), detail: str(f.error?.details?.code, 60) }));
         return;
       }
       if (f?.type !== "event") return;
       if (f.event === "connect.challenge" && !helloDone && !closed) {
+        const scopes = [...VOICE_LINK_CONFIG.scopes];
+        const platform = process.platform;
+        let block = null;
+        try { block = signedDeviceBlock(device, { clientId: VOICE_LINK_CONFIG.client.id, clientMode: VOICE_LINK_CONFIG.client.mode, role: VOICE_LINK_CONFIG.role, scopes, token, nonce: f.payload?.nonce, ts: f.payload?.ts, platform }); } catch { block = null; }
+        if (!block) { settleReject("voice_auth_failed"); return; } // cannot sign this challenge: nothing is sent
         rpc("connect", {
           minProtocol: PROTOCOL, maxProtocol: PROTOCOL,
-          client: { id: VOICE_LINK_CONFIG.client.id, version: clientVersion, platform: process.platform, mode: VOICE_LINK_CONFIG.client.mode },
-          role: VOICE_LINK_CONFIG.role, scopes: [...VOICE_LINK_CONFIG.scopes], caps: [...VOICE_LINK_CONFIG.caps], auth: { token },
+          client: { id: VOICE_LINK_CONFIG.client.id, version: clientVersion, platform, mode: VOICE_LINK_CONFIG.client.mode },
+          role: VOICE_LINK_CONFIG.role, scopes, caps: [...VOICE_LINK_CONFIG.caps], auth: { token }, device: block,
         }, connectTimeoutMs).then((hello) => {
           if (settled || closed) return;
           // FAIL CLOSED: a connection that was granted more than read + talk (or less) is never used, whatever the reason
@@ -238,7 +263,7 @@ export function connectVoiceLink({ url, token, WebSocketImpl = globalThis.WebSoc
           handle.granted = [...hello.auth.scopes];
           resolve(handle);
         }).catch((err) => {
-          settleReject(err?.code === "UNAVAILABLE" ? "gateway_starting" : "connect_refused");
+          settleReject(connectFailureCode(err));
         });
         return;
       }

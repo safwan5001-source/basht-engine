@@ -35,6 +35,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { VOICE_CALL_FIXED, VOICE_SESSION_ID_RE } from "./gateway-voice-link.js";
+import { readVoiceTokenFile } from "./voice-device.js";
 
 export const VOICE_CALL_FLAG = "BASHT_VOICE_CALL";
 /** ON only for the exact value "on" (as BASHT_THREADS / BASHT_FILES); anything else, unset included, is OFF. */
@@ -60,6 +61,18 @@ export function voiceTokenIssue(voiceToken, sharedToken) {
   if (sh && v === sh) return "no_voice_token";
   return null;
 }
+/** Connection failures that stand until the operator fixes the gateway side (shown by /status, re-probed): a wrong grant or a refused credential. */
+/**
+ * The voice credential, read fresh (a pairing done while the engine runs counts at once): the device token from BASHT_VOICE_GATEWAY_TOKEN, else
+ * from the token file the pairing step wrote, plus the voice device identity. Never falls back to the shared gateway token.
+ *   issue: null | "no_voice_token" (missing, blank, or equal to the shared token) | "no_voice_device" (the identity could not be loaded)
+ */
+export function resolveVoiceCredentials({ envToken, tokenFile, sharedToken, device }) {
+  const token = String(envToken ?? "").trim() || (tokenFile ? readVoiceTokenFile(tokenFile) : null) || "";
+  const issue = voiceTokenIssue(token, sharedToken) ?? (device ? null : "no_voice_device");
+  return issue ? { token: null, device: null, issue } : { token, device, issue: null };
+}
+export const STICKY_CONNECT_ISSUES = Object.freeze(["scopes_too_broad", "scopes_not_granted", "voice_auth_failed"]);
 export const REPROBE_EVERY_MS = 60_000; // a standing scope problem is re-checked (connect + hello only, then close) at most this often
 const CREATE_TIMEOUT_MS = 30_000;
 const CLOSE_TIMEOUT_MS = 5_000;
@@ -181,13 +194,15 @@ export function summarizeVoiceCall(service, signingActive) {
  *           now?: () => number, log?: any, stateDir?: string, setTimer?: typeof setTimeout, clearTimer?: typeof clearTimeout }} o
  *   connect: opens the voice link (src/gateway-voice-link.js); null = no gateway link configured (the feature is closed).
  *   markTainted: (sessionKey, {reason, untilMs, sticky}) => Promise, the resume guard's taint mark (src/app-taint.js createTaintMarker); absent = closed.
- *   tokenIssue: a reason code ("no_voice_token") when the dedicated voice credential is missing or is the shared gateway token: closed, first.
+ *   tokenIssue: a reason code ("no_voice_token" / "no_voice_device") or a function returning one (read fresh), null = credential fine. Closed, checked first:
+ *   the dedicated voice credential (a paired device token + its identity) is missing, is the shared gateway token, or cannot be used.
  *   preflight: () => reason code | null, the activation guards read fresh (resume guard configured, ownerAllowFrom); a code closes the feature.
  *   stateDir: where the daily usage counter lives (<stateDir>/voice-call-usage.json: a day and a number of seconds, nothing else).
  */
 export function createVoiceCallService({ config, connect, now = Date.now, log, stateDir, setTimer = setTimeout, clearTimer = clearTimeout, markTainted = null, preflight = null, taintSticky = true, tokenIssue = null }) {
   let active = null; // the one call: { sessionId, link, startedAt, endsAt, reservedSec, reservedDay, timer, closing, tools: Map, inflight, finishing }
   let starting = false;
+  const credentialIssue = () => { try { const v = typeof tokenIssue === "function" ? tokenIssue() : tokenIssue; return typeof v === "string" && v ? v : null; } catch { return "no_voice_token"; } };
   let lastConnectIssue = null; // the reason the last connection attempt failed (sticky until one succeeds), e.g. scopes_too_broad
   let lastProbeAt = -Infinity; let probing = false; let connectEpoch = 0; // connectEpoch: bumped by every start connect outcome, so a stale probe result is ignored
   const startTimes = [];
@@ -251,7 +266,7 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
   // the activation guards; an exception is a failed guard (closed), never an open feature
   const safePreflight = () => { try { return preflight ? preflight() : null; } catch { return "config_unreadable"; } };
   /**
-   * A standing scope problem (scopes_too_broad / scopes_not_granted) would otherwise last until a start is tried, and a closed capability
+   * A standing scope or credential problem (scopes_too_broad / scopes_not_granted / voice_auth_failed) would otherwise last until a start is tried, and a closed capability
    * is never tried by the app. So while it stands, a status read re-checks it at most once per REPROBE_EVERY_MS: connect + hello only
    * (the grant is judged exactly as for a call), then close. Nothing is created; a good grant clears the issue.
    */
@@ -260,7 +275,7 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
     lastProbeAt = now(); probing = true;
     const epoch = connectEpoch; // a start that connects while this probe is in flight is newer than the probe: its outcome wins
     Promise.resolve().then(() => connect({ onClose: () => {} })).then((l) => { try { l.close(); } catch { /* ignore */ } if (epoch === connectEpoch) { lastConnectIssue = null; audit("reprobe ok: grant is read+talk again"); } })
-      .catch((err) => { const c = String(err?.code ?? ""); if (epoch === connectEpoch && (c === "scopes_too_broad" || c === "scopes_not_granted")) lastConnectIssue = c; })
+      .catch((err) => { const c = String(err?.code ?? ""); if (epoch === connectEpoch && STICKY_CONNECT_ISSUES.includes(c)) lastConnectIssue = c; })
       .finally(() => { probing = false; });
   }
 
@@ -269,7 +284,8 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
     status({ signingActive = true } = {}) {
       let reason = null;
       const pre = connect && signingActive ? safePreflight() : null;
-      if (tokenIssue) reason = tokenIssue;
+      const credIssue = credentialIssue();
+      if (credIssue) reason = credIssue;
       else if (!connect) reason = "no_voice_link";
       else if (!signingActive) reason = "signing_required";
       else if (!markTainted) reason = "taint_unavailable";
@@ -288,7 +304,8 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
     },
 
     async start({ signingActive = true } = {}) {
-      if (tokenIssue) throw voiceError(404, "voice_call_unavailable", { reason: tokenIssue });
+      const credIssue = credentialIssue();
+      if (credIssue) throw voiceError(404, "voice_call_unavailable", { reason: credIssue });
       if (!connect) throw voiceError(404, "voice_call_unavailable", { reason: "no_voice_link" });
       if (!signingActive) throw voiceError(404, "voice_call_unavailable", { reason: "signing_required" });
       if (!markTainted) throw voiceError(404, "voice_call_unavailable", { reason: "taint_unavailable" });
@@ -315,9 +332,9 @@ export function createVoiceCallService({ config, connect, now = Date.now, log, s
           const code = String(err?.code ?? "");
           connectEpoch += 1;
           // a gateway that grants more than read + talk is a standing configuration problem: reported by /status until a connect succeeds
-          if (code === "scopes_too_broad" || code === "scopes_not_granted") { lastConnectIssue = code; lastProbeAt = now(); }
+          if (STICKY_CONNECT_ISSUES.includes(code)) { lastConnectIssue = code; lastProbeAt = now(); }
           audit(`start refused connect=${code || "error"}`);
-          throw voiceError(503, "voice_unavailable", { reason: code === "scopes_too_broad" || code === "scopes_not_granted" ? code : "link_down" });
+          throw voiceError(503, "voice_unavailable", { reason: STICKY_CONNECT_ISSUES.includes(code) ? code : "link_down" });
         }
         // TAINT FIRST: the owner session is untrusted from before the provider session exists until the call's end + TAINT_AFTER_MS.
         // No mark, no call (fail closed).

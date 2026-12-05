@@ -1,0 +1,69 @@
+// BASHT voice pairing (B8-3): the ONE-TIME provisioning step that turns the voice identity (src/voice-device.js) into a gateway-approved
+// device limited to `operator.read` + `operator.talk`, and stores the device token it is issued.
+//
+// This is the only place the SHARED gateway token meets the voice identity, and only to ASK the gateway for a pairing: the request
+// names exactly read + talk, the gateway holds it pending until an owner approves it (`openclaw devices approve <requestId>`, or
+// POST /setup/api/devices/approve), and the approved scope set is the ceiling of everything the device can ever do. The calls
+// themselves (src/gateway-voice-link.js) never see the shared token.
+//
+// Outcomes of pairVoiceDevice():
+//   { state: "pending",  requestId }   waiting for the owner's approval (run again after approving)
+//   { state: "paired",   scopes }      approved with exactly read + talk: the token was stored (never returned)
+//   { state: "refused",  code }        scopes_too_broad (the device is approved for MORE than read + talk: nothing stored, revoke it),
+//                                      scopes_not_granted, pairing_failed, link_down, no_websocket, timeout
+// The token never leaves this function except into the 0600 token file.
+import { signedDeviceBlock, writeVoiceToken } from "./voice-device.js";
+import { VOICE_LINK_CONFIG, checkGrantedScopes } from "./gateway-voice-link.js";
+
+const PROTOCOL = 4;
+
+export async function pairVoiceDevice({ url, sharedToken, device, stateDir, WebSocketImpl = globalThis.WebSocket, timeoutMs = 20_000, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  if (typeof WebSocketImpl !== "function") return { state: "refused", code: "no_websocket" };
+  if (typeof sharedToken !== "string" || !sharedToken || !device?.deviceId) return { state: "refused", code: "pairing_failed" };
+  return new Promise((resolve) => {
+    let done = false;
+    let sock;
+    const finish = (r) => { if (done) return; done = true; clearTimer(timer); try { sock?.close(1000, "done"); } catch { /* closed */ } resolve(r); };
+    const timer = setTimer(() => finish({ state: "refused", code: "timeout" }), timeoutMs);
+    timer?.unref?.();
+    try { sock = new WebSocketImpl(url); } catch { return finish({ state: "refused", code: "link_down" }); }
+    sock.onerror = () => {};
+    sock.onclose = () => finish({ state: "refused", code: "link_down" });
+    sock.onmessage = (m) => {
+      let f; try { f = JSON.parse(typeof m.data === "string" ? m.data : String(m.data)); } catch { return; }
+      if (f?.type === "event" && f.event === "connect.challenge") {
+        const scopes = [...VOICE_LINK_CONFIG.scopes];
+        const platform = process.platform;
+        let block = null;
+        try { block = signedDeviceBlock(device, { clientId: VOICE_LINK_CONFIG.client.id, clientMode: VOICE_LINK_CONFIG.client.mode, role: VOICE_LINK_CONFIG.role, scopes, token: sharedToken, nonce: f.payload?.nonce, ts: f.payload?.ts, platform }); } catch { block = null; }
+        if (!block) return finish({ state: "refused", code: "pairing_failed" });
+        try {
+          sock.send(JSON.stringify({ type: "req", id: "pair1", method: "connect", params: {
+            minProtocol: PROTOCOL, maxProtocol: PROTOCOL,
+            client: { id: VOICE_LINK_CONFIG.client.id, version: "basht-voice-pair/1", platform, mode: VOICE_LINK_CONFIG.client.mode },
+            role: VOICE_LINK_CONFIG.role, scopes, caps: [...VOICE_LINK_CONFIG.caps], auth: { token: sharedToken }, device: block,
+          } }));
+        } catch { finish({ state: "refused", code: "link_down" }); }
+        return;
+      }
+      if (f?.type !== "res" || f.id !== "pair1") return;
+      if (!f.ok) {
+        const d = f.error?.details;
+        if (d?.code === "PAIRING_REQUIRED" && typeof d.requestId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(d.requestId) && d.deviceId === device.deviceId) {
+          // the request must be for THIS device and for read + talk only: a pending request for anything else is never offered for approval
+          const req = Array.isArray(d.requestedScopes) ? d.requestedScopes : null;
+          if (req && checkGrantedScopes(req) === null) return finish({ state: "pending", requestId: d.requestId });
+          return finish({ state: "refused", code: "pairing_failed" });
+        }
+        return finish({ state: "refused", code: "pairing_failed" });
+      }
+      const auth = f.payload?.auth;
+      const bad = checkGrantedScopes(auth?.scopes);
+      if (bad) return finish({ state: "refused", code: bad }); // approved for more (or less) than read + talk: nothing is stored
+      const tok = auth?.deviceToken;
+      if (typeof tok !== "string" || !tok) return finish({ state: "refused", code: "pairing_failed" });
+      try { writeVoiceToken(stateDir, tok); } catch { return finish({ state: "refused", code: "pairing_failed" }); }
+      finish({ state: "paired", scopes: [...auth.scopes] });
+    };
+  });
+}
