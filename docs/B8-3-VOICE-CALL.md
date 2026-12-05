@@ -318,6 +318,10 @@ Read-only checks first (nothing changes), then provisioning, then the flag, then
       in `<state dir>/voice-link/device-token` (0600) and is **never returned or logged**; `GET /status` turns to `open:true` on the next
       read (no restart). If the gateway granted anything beyond read + talk the engine refuses and stores nothing (`scopes_too_broad`, HTTP 409):
       revoke that device and pair again.
+   **Ceiling check.** hello-ok only reports the scopes the connect asked for, so the engine also reads the device's persisted record from the
+   gateway's pairing store and requires `approvedScopes`, `scopes` and the operator token's scopes to be EXACTLY read + talk: before it stores
+   the token (else `scopes_too_broad` / `pairing_failed` + `detail: ceiling_unverifiable`, nothing stored) and before EVERY voice connection (calls
+   and re-probes: `scopes_too_broad` / `scopes_not_granted`, or `voice_auth_failed` when it cannot be read).
    Without the pairing route (a shell): approve with `openclaw devices approve <id>` and give the engine the device token through
    `BASHT_VOICE_GATEWAY_TOKEN` as a Railway *secret reference*, never a literal; it must **differ** from `OPENCLAW_GATEWAY_TOKEN`.
    **Rotate**: `openclaw devices rotate --device <deviceId> --role operator --scope operator.read --scope operator.talk` (keep the scope list
