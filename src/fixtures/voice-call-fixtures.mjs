@@ -27,7 +27,7 @@ export function fakeVoiceGateway({ scopes = [...VOICE_LINK_CONFIG.scopes], auth 
       if (this.readyState !== 1) throw new Error("InvalidStateError");
       const f = JSON.parse(raw); this.sent.push(f);
       const reply = (ok, payload, error) => setImmediate(() => this.emit({ type: "res", id: f.id, ok, payload, error }));
-      if (f.method === "connect") return reply(true, { type: "hello-ok", protocol: 4, auth: { role: "operator", scopes, ...auth } });
+      if (f.method === "connect") return reply(true, { type: "hello-ok", protocol: 4, auth: { role: "operator", scopes: typeof scopes === "function" ? scopes() : scopes, ...auth } });
       if (onReq?.(f, reply, this)) return undefined;
       if (f.method === "talk.client.create") return reply(true, typeof create === "function" ? create(f) : create);
       if (f.method === "talk.client.close") return closeAnswer ? reply(true, { ok: true }) : undefined;

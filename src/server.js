@@ -26,6 +26,8 @@ import { MIN_TOKEN_LENGTH as APP_MIN_TOKEN_LENGTH, createAppBridge, parseTranscr
 import { CONTROL_READ_RPC, CONTROL_WRITE_RPC, validateControlRpc } from "./app-control.js";
 import { createFilesDeps, startFilesSweepers } from "./files-wiring.js";
 import { createGatewayLink } from "./gateway-link.js";
+import { connectVoiceLink } from "./gateway-voice-link.js";
+import { voiceCallEnabled } from "./app-bridge-voice-call.js";
 import { auditLedgerConfigFromEnv, createAuditLedgerEndpoint, startAuditLedgerServer } from "./audit-ledger-endpoint.js";
 import { createGatewayWriteLink } from "./gateway-write-link.js";
 import { applyAgentAdminTools } from "./agent-admin-tools.js";
@@ -817,6 +819,11 @@ const threadsGateCandidate = BASHT_THREADS_ON && appTokenOk ? createThreadsProte
 }) : null;
 const pendingWriteLink = BASHT_THREADS_ON ? createGatewayWriteLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: OPENCLAW_GATEWAY_TOKEN, log }) : null;
 let gatewayWriteLink = null;
+// B8-3 (BASHT_VOICE_CALL=on only): the realtime voice call opens its OWN short-lived read+talk connection per call (src/gateway-voice-link.js),
+// never the admin or the write link. It uses the same loopback gateway token unless HQ provisions BASHT_VOICE_GATEWAY_TOKEN. Flag off: nothing is created.
+const VOICE_CALL_ON = voiceCallEnabled(process.env);
+const VOICE_GATEWAY_TOKEN = VOICE_CALL_ON ? (String(process.env.BASHT_VOICE_GATEWAY_TOKEN ?? "").trim() || OPENCLAW_GATEWAY_TOKEN) : null;
+delete process.env.BASHT_VOICE_GATEWAY_TOKEN; // like the other secrets: never inherited by the gateway, its tools or CLI children
 const appBridge = createAppBridge({
   token: process.env.BASHT_APP_TOKEN,
   gatewayUrl: GATEWAY_TARGET,
@@ -835,6 +842,8 @@ const appBridge = createAppBridge({
   // B7 documents (src/files-wiring.js): {} unless BASHT_FILES=on; then the safe extractor, the guard's taint mark and the outbox.
   // The files routes and files.v1 open only while the threads readiness gate is open (fail closed).
   filesDeps: createFilesDeps({ env: process.env, stateDir: STATE_DIR, workspaceDir: WORKSPACE_DIR, log: { info: (t, m) => console.log(`[${t}] ${m}`) } }),
+  // B8-3 (BASHT_VOICE_CALL=on only): the call's own read+talk connection factory (see above); {} = the voice routes do not exist
+  voiceCallDeps: VOICE_CALL_ON ? { connect: ({ onClose }) => connectVoiceLink({ url: `ws://${INTERNAL_GATEWAY_HOST}:${INTERNAL_GATEWAY_PORT}`, token: VOICE_GATEWAY_TOKEN, onClose }) } : {},
 });
 // B7 (BASHT_FILES=on and the bridge on only): the sweeper of the engine's openclaw-staged-* copies, per BASHT_STAGED_SWEEP (default
 // dry-run: counts only). The bridge's own app-staging sweeper starts with its files store. Flag off: nothing starts.

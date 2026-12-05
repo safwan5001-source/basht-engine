@@ -473,7 +473,8 @@ test("status: additive fixed fields — features, voice, runs, signing; engine v
     assert.deepEqual(json.runs, { active: 0, engine: 0, cron: 0, approvalsPending: 0, total: 0, complete: true });
     assert.deepEqual(json.signing, { mode: "off", active: false, warnings: [], replayProtection: "memory+boot_fence" });
     assert.deepEqual(json.engine, { version: "2026.11.10" });
-    assert.deepEqual(Object.keys(json).sort(), ["appSession", "attachments", "engine", "features", "link", "ok", "runs", "signing", "voice", "wrapper"]);
+    assert.deepEqual(Object.keys(json).sort(), ["appSession", "attachments", "engine", "features", "link", "ok", "runs", "signing", "voice", "voiceCall", "wrapper"]);
+    assert.deepEqual(json.voiceCall, { enabled: false, open: false, reason: "disabled" }, "B8-3: the realtime call capability, additive, false while BASHT_VOICE_CALL is off");
     assert.equal(link.calls.length, 0, "status makes no TTS call and no write");
     assert.deepEqual(link.reads, ["sessions.list", "cron.list"], "only the two read-only counting reads");
   } finally { m.close(); }
