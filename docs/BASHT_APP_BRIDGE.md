@@ -710,6 +710,12 @@ no route (404 `not_found`), no capability id, no `/status` field, `files` in a s
 
 Full contract, limits, error table, injected dependencies and rollback: `docs/BASHT_FILES.md`.
 
+## B8-3: native realtime voice call (`/app/v1/voice/call/*`), `BASHT_VOICE_CALL` (default off)
+
+`POST /voice/call/start|tool|end` and `GET /voice/call/status` (`src/app-bridge-voice-call.js`), plus `voiceCall` and the id `voice.call.v1` in
+`GET /status`. Signed requests only; its own read+talk-only gateway connection (`src/gateway-voice-link.js`), never the admin or the write
+link. Full contract, limits, HQ prerequisites and rollback: `docs/B8-3-VOICE-CALL.md`.
+
 ## App control (B5–B7): `src/app-control.js`
 
 Mounted by the bridge after its token check (same gate, same JSON 404 for unknown paths). Every gateway call goes through the
