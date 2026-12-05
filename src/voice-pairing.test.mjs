@@ -18,7 +18,7 @@ const fileExists = (dir) => fs.existsSync(voiceTokenPath(dir));
 test("unapproved device: the gateway holds the request pending: state pending + requestId, nothing stored", async () => {
   const s = setup();
   // the gateway knows another device only: ours is not paired
-  const gw = fakeVoiceGateway({ deviceAuth: { token: SHARED, deviceId: "f".repeat(64), approvedScopes: ["operator.read", "operator.talk"] } });
+  const gw = fakeVoiceGateway({ deviceAuth: { loopbackBypass: true, token: SHARED, deviceId: "f".repeat(64), approvedScopes: ["operator.read", "operator.talk"] } });
   const r = await pair(gw, s);
   assert.deepEqual(r, { state: "pending", requestId: "req-synthetic-0001" });
   assert.equal(fileExists(s.dir), false);
@@ -29,7 +29,7 @@ test("unapproved device: the gateway holds the request pending: state pending + 
 
 test("approved for exactly read + talk: state paired, the device token is stored 0600 and never returned", async () => {
   const s = setup();
-  const gw = fakeVoiceGateway({ deviceAuth: { token: SHARED, deviceId: s.device.deviceId, approvedScopes: ["operator.read", "operator.talk"] }, auth: { deviceToken: SYNTHETIC_DEVICE_TOKEN } });
+  const gw = fakeVoiceGateway({ deviceAuth: { loopbackBypass: true, token: SHARED, deviceId: s.device.deviceId, approvedScopes: ["operator.read", "operator.talk"] }, auth: { deviceToken: SYNTHETIC_DEVICE_TOKEN } });
   const r = await pair(gw, s);
   assert.deepEqual(r, { state: "paired", scopes: ["operator.read", "operator.talk"] });
   assert.ok(!JSON.stringify(r).includes(SYNTHETIC_DEVICE_TOKEN));
@@ -41,7 +41,7 @@ test("NEGATIVE: a device approved for MORE than read + talk is refused (scopes_t
   for (const extra of ["operator.write", "operator.admin", "operator.approvals", "operator.pairing"]) {
     const s = setup();
     // the fake grants what is asked; force a wider grant in hello-ok like a device approved with a wider ceiling would get
-    const gw = fakeVoiceGateway({ deviceAuth: { token: SHARED, deviceId: s.device.deviceId, approvedScopes: ["operator.read", "operator.talk"] }, auth: { scopes: ["operator.read", "operator.talk", extra], deviceToken: SYNTHETIC_DEVICE_TOKEN } });
+    const gw = fakeVoiceGateway({ deviceAuth: { loopbackBypass: true, token: SHARED, deviceId: s.device.deviceId, approvedScopes: ["operator.read", "operator.talk"] }, auth: { scopes: ["operator.read", "operator.talk", extra], deviceToken: SYNTHETIC_DEVICE_TOKEN } });
     const r = await pair(gw, s);
     assert.deepEqual(r, { state: "refused", code: "scopes_too_broad" }, extra);
     assert.equal(fileExists(s.dir), false, `${extra}: no token stored`);
@@ -51,7 +51,7 @@ test("NEGATIVE: a device approved for MORE than read + talk is refused (scopes_t
 test("NEGATIVE: a grant that lacks read or talk, no scopes, or no device token is refused and nothing is stored", async () => {
   for (const auth of [{ scopes: ["operator.read"] }, { scopes: ["operator.talk"] }, { scopes: [] }, { scopes: undefined }, { deviceToken: undefined }, { deviceToken: "" }, { deviceToken: "has space in it 0123456789" }]) {
     const s = setup();
-    const gw = fakeVoiceGateway({ deviceAuth: { token: SHARED, deviceId: s.device.deviceId, approvedScopes: ["operator.read", "operator.talk"] }, auth: { deviceToken: SYNTHETIC_DEVICE_TOKEN, ...auth } });
+    const gw = fakeVoiceGateway({ deviceAuth: { loopbackBypass: true, token: SHARED, deviceId: s.device.deviceId, approvedScopes: ["operator.read", "operator.talk"] }, auth: { deviceToken: SYNTHETIC_DEVICE_TOKEN, ...auth } });
     const r = await pair(gw, s);
     assert.equal(r.state, "refused", JSON.stringify(auth));
     assert.equal(fileExists(s.dir), false, JSON.stringify(auth));
@@ -88,8 +88,21 @@ test("failures: refused by the gateway, no websocket, no credential, no usable c
 
 test("the shared token goes only to the gateway handshake: it is never written to disk or into a result", async () => {
   const s = setup();
-  const gw = fakeVoiceGateway({ deviceAuth: { token: SHARED, deviceId: s.device.deviceId, approvedScopes: ["operator.read", "operator.talk"] }, auth: { deviceToken: SYNTHETIC_DEVICE_TOKEN } });
+  const gw = fakeVoiceGateway({ deviceAuth: { loopbackBypass: true, token: SHARED, deviceId: s.device.deviceId, approvedScopes: ["operator.read", "operator.talk"] }, auth: { deviceToken: SYNTHETIC_DEVICE_TOKEN } });
   const r = await pair(gw, s);
   assert.ok(!JSON.stringify(r).includes(SHARED));
   for (const f of fs.readdirSync(path.dirname(voiceTokenPath(s.dir)))) assert.ok(!fs.readFileSync(path.join(path.dirname(voiceTokenPath(s.dir)), f), "utf8").includes(SHARED), f);
+});
+
+test("the pairing handshake carries a loopback Origin: without it the gateway skips device auth (found live on the preview), so nothing is paired", async () => {
+  const s = setup();
+  const gw = fakeVoiceGateway({ deviceAuth: { loopbackBypass: true, token: SHARED, deviceId: "f".repeat(64), approvedScopes: ["operator.read", "operator.talk"] } });
+  const r = await pair(gw, s, { url: "ws://127.0.0.1:18789" });
+  assert.equal(r.state, "pending", "with the Origin the gateway enforced pairing");
+  assert.equal(gw.last().opts.headers.origin, "http://127.0.0.1:18789");
+  // the bypass outcome (hello-ok without a device token) is refused, never stored as a credential
+  const noOrigin = class extends gw.FakeWS { constructor(url) { super(url); } };
+  const r2 = await pair({ FakeWS: noOrigin }, s);
+  assert.deepEqual(r2, { state: "refused", code: "pairing_failed", detail: "no_device_token_in_hello" });
+  assert.equal(fileExists(s.dir), false);
 });

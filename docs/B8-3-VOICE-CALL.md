@@ -304,6 +304,12 @@ Read-only checks first (nothing changes), then provisioning, then the flag, then
 
 6. **Voice credential (hard prerequisite): pair the voice device for exactly read + talk.** With `BASHT_VOICE_CALL=on` the engine creates its
    voice identity on first start and exposes a one-time, setup-password-protected pairing step. No shell is needed:
+   Why this is a pairing STEP and not just a token: on OpenClaw 2026.11.10 a loopback backend client that presents the SHARED token and no
+   `Origin` header skips device auth altogether (it is granted any scopes it asks for, nothing is paired, no device token is issued: observed
+   live). The pairing step therefore connects with a loopback `Origin` so the gateway enforces pairing (NOT_PAIRED + requestId; the approved
+   scopes are the ceiling), and refuses a hello that carries no device token. Calls never use the shared token: they present the device token +
+   signature, for which the gateway enforces the ceiling (verified: read+talk accepted; +write / +admin => `AUTH_SCOPE_MISMATCH`; token without
+   the signature or with another identity => `AUTH_TOKEN_MISMATCH`).
    1. `POST /setup/api/voice/pair` (basic auth with `SETUP_PASSWORD`). The engine asks the gateway to pair the voice device for
       **exactly `operator.read` + `operator.talk`**; the answer is `{ ok, state: "pending", deviceId, requestId }` (nothing is stored yet).
    2. Approve that request (the owner/HQ decision): `POST /setup/api/devices/approve` with `{ "requestId": "<id>" }`, or `openclaw devices

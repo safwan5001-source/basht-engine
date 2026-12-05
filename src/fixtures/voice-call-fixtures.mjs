@@ -24,6 +24,7 @@ export const createAnswer = (over = {}) => ({ provider: "openai", transport: "we
  * onReq(frame, reply, sock) returns true when handled. `auth` overrides fields of hello-ok.auth.
  * deviceAuth: { token, deviceId, approvedScopes } makes the fake enforce the real gateway's device-token rules (observed on OpenClaw 2026.11.10):
  *   no device block / wrong token => AUTH_TOKEN_MISMATCH; bad signature or nonce => DEVICE_AUTH_*; unknown device or token => NOT_PAIRED (PAIRING_REQUIRED);
+ *   `loopbackBypass: true` also emulates the shared-token/no-Origin bypass (hello-ok with the asked scopes, no device token, nothing paired).
  *   requested scopes beyond `approvedScopes` => AUTH_SCOPE_MISMATCH; otherwise hello-ok with exactly the requested scopes.
  * Defaults: talk.client.create answers `create` (an object, or a function of the frame); talk.client.toolCall answers { runId } and, after
  * `final(frame)` (a string = the final text, null = never, or { state, text }), emits the run's `chat` event; talk.client.close answers { ok: true }.
@@ -32,8 +33,8 @@ export function fakeVoiceGateway({ scopes = [...VOICE_LINK_CONFIG.scopes], auth 
   const sockets = [];
   let runSeq = 0;
   class FakeWS {
-    constructor(url) {
-      this.url = url; this.sent = []; this.closed = false; this.readyState = 0; sockets.push(this);
+    constructor(url, opts) {
+      this.url = url; this.opts = opts ?? {}; this.sent = []; this.closed = false; this.readyState = 0; sockets.push(this);
       this.challenge = { nonce: crypto.randomBytes(8).toString("hex"), ts: Date.now() };
       setImmediate(() => { this.readyState = 1; if (!silent) this.emit({ type: "event", event: "connect.challenge", payload: this.challenge }); });
     }
@@ -45,6 +46,8 @@ export function fakeVoiceGateway({ scopes = [...VOICE_LINK_CONFIG.scopes], auth 
       if (f.method === "connect" && deviceAuth) {
         const p = f.params ?? {};
         const err = (code, detail, extra = {}) => reply(false, undefined, { code, message: detail, details: { code: detail, ...extra } });
+        // observed on OpenClaw 2026.11.10: the SHARED token from a loopback backend WITHOUT an Origin header skips device auth (any scopes, nothing paired, no device token)
+        if (deviceAuth.loopbackBypass && p.auth?.token === deviceAuth.token && !this.opts?.headers?.origin) return reply(true, { type: "hello-ok", protocol: 4, auth: { role: "operator", scopes: [...p.scopes], ...auth } });
         if (!p.device || p.auth?.token !== deviceAuth.token) return err("INVALID_REQUEST", "AUTH_TOKEN_MISMATCH");
         if (p.device.id !== deviceAuth.deviceId) return err("NOT_PAIRED", "PAIRING_REQUIRED", { reason: "not-paired", requestId: "req-synthetic-0001", deviceId: p.device.id, requestedScopes: p.scopes });
         if (crypto.createHash("sha256").update(Buffer.from(String(p.device.publicKey), "base64url")).digest("hex") !== p.device.id) return err("INVALID_REQUEST", "DEVICE_AUTH_DEVICE_ID_MISMATCH");

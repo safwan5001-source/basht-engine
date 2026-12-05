@@ -28,7 +28,12 @@ export async function pairVoiceDevice({ url, sharedToken, device, stateDir, WebS
     const finish = (r) => { if (done) return; done = true; clearTimer(timer); try { sock?.close(1000, "done"); } catch { /* closed */ } resolve(r); };
     const timer = setTimer(() => finish({ state: "refused", code: "timeout" }), timeoutMs);
     timer?.unref?.();
-    try { sock = new WebSocketImpl(url); } catch { return finish({ state: "refused", code: "link_down" }); }
+    // WHY an Origin header: OpenClaw 2026.11.10 lets a loopback backend client that presents the SHARED token skip device auth entirely when the
+    // handshake carries no Origin (it is granted whatever scopes it asks for, nothing is paired, no device token is issued). A loopback Origin makes
+    // the gateway enforce device pairing (NOT_PAIRED + requestId, approved scopes as a ceiling), which is the whole point of this step.
+    let origin = "http://127.0.0.1";
+    try { const u = new URL(url); origin = `http://${u.host}`; } catch { /* the constructor below reports an unusable url */ }
+    try { sock = new WebSocketImpl(url, { headers: { origin } }); } catch { return finish({ state: "refused", code: "link_down" }); }
     sock.onerror = () => {};
     sock.onclose = () => finish({ state: "refused", code: "link_down" });
     sock.onmessage = (m) => {
