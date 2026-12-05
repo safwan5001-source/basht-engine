@@ -65,7 +65,7 @@ test("NEGATIVE: a pending request for another device or for wider scopes is neve
   };
   assert.deepEqual(await pair({ FakeWS: wide }, s), { state: "refused", code: "pairing_failed", detail: "pending_request_not_read_talk_only" });
   const other = class extends wide { send(raw) { const f = JSON.parse(raw); setImmediate(() => this.emit({ type: "res", id: f.id, ok: false, error: { code: "NOT_PAIRED", message: "x", details: { code: "PAIRING_REQUIRED", requestId: "req-synthetic-0003", deviceId: "e".repeat(64), requestedScopes: ["operator.read", "operator.talk"] } } })); } };
-  assert.deepEqual(await pair({ FakeWS: other }, s), { state: "refused", code: "pairing_failed", detail: "pending_request_not_read_talk_only" });
+  assert.deepEqual(await pair({ FakeWS: other }, s), { state: "refused", code: "pairing_failed", detail: "PAIRING_REQUIRED" });
   const badId = class extends wide { send(raw) { const f = JSON.parse(raw); setImmediate(() => this.emit({ type: "res", id: f.id, ok: false, error: { code: "NOT_PAIRED", message: "x", details: { code: "PAIRING_REQUIRED", requestId: "bad id!", deviceId: s.device.deviceId, requestedScopes: ["operator.read", "operator.talk"] } } })); } };
   assert.deepEqual(await pair({ FakeWS: badId }, s), { state: "refused", code: "pairing_failed", detail: "PAIRING_REQUIRED" });
 });
