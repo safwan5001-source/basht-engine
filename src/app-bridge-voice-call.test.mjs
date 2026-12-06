@@ -11,12 +11,13 @@ import { createAppBridge } from "./app-bridge.js";
 import { canonicalString, sha256Hex, signCanonical } from "./app-bridge-signing.js";
 import {
   MAX_TOOLS_IN_FLIGHT, MAX_TOOL_CALLS_PER_CALL, REPROBE_EVERY_MS, STARTS_PER_MINUTE, TAINT_AFTER_MS, VOICE_CALL_DEFAULTS, VOICE_CALL_FEATURE, cleanConsultText, createVoiceCallService,
-  normalizeConsultArgs, ownerAllowFromIssue, readOwnerAllowFrom, voiceCallConfigFromEnv, voiceCallEnabled, voiceTokenIssue,
+  normalizeConsultArgs, ownerAllowFromIssue, readOwnerAllowFrom, resolveVoiceCredentials, STICKY_CONNECT_ISSUES, voiceCallConfigFromEnv, voiceCallEnabled, voiceTokenIssue,
 } from "./app-bridge-voice-call.js";
 import { TAINT_AFTER_MS as THREADS_TAINT_AFTER_MS } from "./app-bridge-threads.js";
 import { APP_SESSION_KEY } from "./gateway-link.js";
 import { connectVoiceLink } from "./gateway-voice-link.js";
-import { SYNTHETIC_SECRET, SYNTHETIC_SESSION, createAnswer, fakeVoiceGateway } from "./fixtures/voice-call-fixtures.mjs";
+import { VOICE_TOKEN_FILE, loadOrCreateVoiceDevice, writeVoiceToken } from "./voice-device.js";
+import { SYNTHETIC_DEVICE_TOKEN, SYNTHETIC_SECRET, SYNTHETIC_SESSION, TEST_DEVICE, createAnswer, fakeVoiceGateway } from "./fixtures/voice-call-fixtures.mjs";
 
 const APP_TOKEN = "synthetic-app-token-0123456789abcdef0123";
 const SIGN = "synthetic-signing-secret-0123456789abcdef0123456789";
@@ -50,7 +51,7 @@ async function harness({ env = {}, gw = fakeVoiceGateway(), signing = { secret: 
     voiceCallDeps: {
       setTimer: time.setTimer, clearTimer: time.clearTimer, guardConfigured: () => guardConfigured, ownerAllowFrom, ...(taintSticky === "unset" ? {} : { taintSticky }), ...(tokenIssue ? { tokenIssue } : {}),
       ...(taint ? { markTainted: typeof taint === "function" ? async (k, o) => { taints.push({ key: k, ...o }); return taint(k, o); } : async (k, o) => { taints.push({ key: k, ...o }); } } : {}),
-      ...(withConnect ? { connect: ({ onClose }) => { connects.push(1); return connectVoiceLink({ url: "ws://127.0.0.1:1", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }); } } : {}),
+      ...(withConnect ? { connect: ({ onClose }) => { connects.push(1); return connectVoiceLink({ url: "ws://127.0.0.1:1", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, onClose }); } } : {}),
     },
   });
   const app = express(); app.use("/app/v1", router);
@@ -380,7 +381,7 @@ function service(over = {}, gwOpts = {}) {
   const gw = fakeVoiceGateway(gwOpts);
   const config = { ...voiceCallConfigFromEnv({}), ...over };
   const svc = createVoiceCallService({ markTainted: async () => {}, config, now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
-    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, onClose }) });
   return { svc, gw, time, config };
 }
 const T = { sessionId: SYNTHETIC_SESSION, toolCallId: "t1", name: "openclaw_agent_consult", args: { question: "q" } };
@@ -494,7 +495,7 @@ test("daily budget: calls are capped by what is left (seconds), the unused part 
   const time = fakeTime();
   const gw = fakeVoiceGateway();
   const mk = () => createVoiceCallService({ markTainted: async () => {}, config: voiceCallConfigFromEnv({ BASHT_VOICE_CALL_MAX_SEC: "100", BASHT_VOICE_CALL_DAILY_MAX_SEC: "150" }), now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer, stateDir: dir,
-    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, onClose }) });
   let svc = mk();
   const a = await svc.start();
   assert.equal(a.maxDurationSec, 100);
@@ -563,7 +564,7 @@ test("GET /voice/call/status: bearer only, the fixed identity of the call and th
 test("wiring (source): server.js gives the voice call its OWN connection factory, only with the flag on, and scrubs the optional token from the environment", () => {
   const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
   assert.match(src, /import \{ connectVoiceLink \} from "\.\/gateway-voice-link\.js"/);
-  assert.match(src, /voiceCallDeps: VOICE_CALL_ON \? \{\s*\.\.\.\(VOICE_TOKEN_ISSUE \? \{ tokenIssue: VOICE_TOKEN_ISSUE \} : \{ connect: \(\{ onClose \}\) => connectVoiceLink\(\{ url: .*token: VOICE_GATEWAY_TOKEN, onClose \}\) \}\),[\s\S]*?markTainted: createTaintMarker\(STATE_DIR\)/);
+  assert.match(src, /voiceCallDeps: VOICE_CALL_ON \? \{\s*tokenIssue: \(\) => voiceCredentials\(\)\.issue,\s*connect: \(\{ onClose \}\) => \{[\s\S]*?connectVoiceLink\(\{ url: .*token: c\.token, device: c\.device, onClose \}\);[\s\S]*?markTainted: createTaintMarker\(STATE_DIR\)/);
   assert.match(src, /delete process\.env\.BASHT_VOICE_GATEWAY_TOKEN/);
   assert.ok(!/connectVoiceLink\([^)]*pendingLink|pendingLink[^;\n]*voice/i.test(src), "the voice call never rides on the admin link");
   const bridge = fs.readFileSync(new URL("./app-bridge.js", import.meta.url), "utf8");
@@ -585,7 +586,7 @@ const slowAckGateway = (ackMs) => fakeVoiceGateway({ onReq: (f, reply, sock) => 
 test("tool deadline covers the ACK too: a slow talk.client.toolCall ack cannot push a success past the deadline (504, no late answer)", async () => {
   const gw = slowAckGateway(600);
   const s2 = createVoiceCallService({ markTainted: async () => {}, config: { ...voiceCallConfigFromEnv({}), toolTimeoutMs: 150 },
-    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, onClose }) });
   await s2.start();
   const t0 = Date.now();
   const r = await s2.tool(T);
@@ -600,7 +601,7 @@ test("BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC=5 with an ack that takes 5.6 s: 504 at ~
   const gw = slowAckGateway(5600);
   const config = voiceCallConfigFromEnv({ BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC: "5" });
   assert.equal(config.toolTimeoutMs, 5000);
-  const svc = createVoiceCallService({ markTainted: async () => {}, config, connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+  const svc = createVoiceCallService({ markTainted: async () => {}, config, connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, onClose }) });
   await svc.start();
   const t0 = Date.now();
   const r = await svc.tool(T);
@@ -619,7 +620,7 @@ test("tool deadline: a final that is already buffered when the deadline has pass
     return true;
   } });
   const svc = createVoiceCallService({ markTainted: async () => {}, config: voiceCallConfigFromEnv({ BASHT_VOICE_CALL_MAX_SEC: "600" }), now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
-    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, onClose }) });
   await svc.start();
   const r = await svc.tool(T);
   assert.equal(r.status, 504); assert.deepEqual(r.body, { ok: false, error: "tool_timeout" });
@@ -629,7 +630,7 @@ test("tool deadline: a final that is already buffered when the deadline has pass
 
 test("a consult that ends inside the deadline still succeeds (the deadline is not tighter than before)", async () => {
   const gw = slowAckGateway(40);
-  const svc = createVoiceCallService({ markTainted: async () => {}, config: { ...voiceCallConfigFromEnv({}), toolTimeoutMs: 1000 }, connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }) });
+  const svc = createVoiceCallService({ markTainted: async () => {}, config: { ...voiceCallConfigFromEnv({}), toolTimeoutMs: 1000 }, connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, onClose }) });
   await svc.start();
   const r = await svc.tool(T);
   assert.equal(r.status, 200); assert.equal(r.body.text, "late answer");
@@ -821,7 +822,7 @@ test("Codex P2: TOOL_TIMEOUT_SEC=200 — the link does not cut the toolCall ack 
   const config = voiceCallConfigFromEnv({ BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC: "200" });
   assert.equal(config.toolTimeoutMs, 200_000);
   const svc = createVoiceCallService({ markTainted: async () => {}, config, now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
-    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, setTimer: time.setTimer, clearTimer: time.clearTimer, onClose }) });
+    connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, setTimer: time.setTimer, clearTimer: time.clearTimer, onClose }) });
   await svc.start();
   const p = svc.tool(T);
   await until(() => hold !== null);
@@ -841,7 +842,7 @@ test("Codex P2: the link cap is above the longest configurable tool deadline (30
   assert.equal(voiceCallConfigFromEnv({ BASHT_VOICE_CALL_TOOL_TIMEOUT_SEC: "9999" }).toolTimeoutMs, 300_000);
   const time = fakeTime();
   const gw = fakeVoiceGateway({ onReq: (f) => f.method === "talk.client.close" });
-  const link = await connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, setTimer: time.setTimer, clearTimer: time.clearTimer });
+  const link = await connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, setTimer: time.setTimer, clearTimer: time.clearTimer });
   link.request("talk.client.close", { sessionKey: APP_SESSION_KEY, voiceSessionId: SYNTHETIC_SESSION }, { timeoutMs: 10 * 60_000 }).catch(() => {});
   await until(() => time.t.timers.some((x) => !x.cleared && x.ms === 330_000));
   link.close();
@@ -883,7 +884,7 @@ test("review 2: finish() is robust — a throwing logger or a throwing socket cl
   let throwLog = false;
   const log = { info: (t, m) => { if (throwLog) throw new Error("log sink down"); }, warn() {}, error() {} };
   const svc = createVoiceCallService({ markTainted: async () => {}, config: voiceCallConfigFromEnv({}), now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer, log,
-    connect: async ({ onClose }) => { const l = await connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose }); return { ...l, close: () => { l.close(); throw new Error("socket close blew up"); } }; } });
+    connect: async ({ onClose }) => { const l = await connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, onClose }); return { ...l, close: () => { l.close(); throw new Error("socket close blew up"); } }; } });
   await svc.start();
   throwLog = true;
   const r = await svc.end({ sessionId: SYNTHETIC_SESSION });
@@ -957,7 +958,7 @@ test("review 5: a stale re-probe FAILURE does not re-close a capability a newer 
       n += 1;
       if (n === 1) return Promise.reject(Object.assign(new Error("x"), { code: "scopes_not_granted" }));
       if (n === 2) return new Promise((_, rej) => { failProbe = () => rej(Object.assign(new Error("x"), { code: "scopes_not_granted" })); });
-      return connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: gw.FakeWS, onClose });
+      return connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, onClose });
     } });
   await assert.rejects(svc.start());
   time.advance(61_000); svc.status(); await until(() => failProbe !== undefined);
@@ -995,19 +996,132 @@ test("owner decision 1 NEGATIVE: no usable voice token => closed with no_voice_t
 
 test("owner decision 1: wiring (source) — server.js has NO fallback to the shared gateway token for voice, closes on no_voice_token, and never logs the token", () => {
   const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
-  const line = src.split("\n").find((l) => l.startsWith("const VOICE_GATEWAY_TOKEN"));
+  const line = src.split("\n").find((l) => l.startsWith("const VOICE_TOKEN_ENV"));
   assert.ok(line, "the voice token line exists");
   assert.ok(!/OPENCLAW_GATEWAY_TOKEN/.test(line), "no fallback to the shared token");
-  assert.match(src, /const VOICE_TOKEN_ISSUE = VOICE_CALL_ON \? voiceTokenIssue\(VOICE_GATEWAY_TOKEN, OPENCLAW_GATEWAY_TOKEN\) : null;/);
+  const cred = src.split("\n").find((l) => l.startsWith("const voiceCredentials"));
+  assert.match(cred, /resolveVoiceCredentials\(\{ envToken: VOICE_TOKEN_ENV, tokenFile: voiceTokenPath\(STATE_DIR\), sharedToken: OPENCLAW_GATEWAY_TOKEN, device: VOICE_DEVICE_PROVIDER\.get\(\) \}\)/);
+  // the shared token reaches resolveVoiceCredentials only to be COMPARED against; the link gets c.token / c.device
+  assert.ok(!/connectVoiceLink\([^)]*OPENCLAW_GATEWAY_TOKEN/.test(src), "the voice link never receives the shared token");
   assert.ok(!/BASHT_VOICE_GATEWAY_TOKEN is not set/.test(src), "the start-up warning is replaced by the status reason");
-  assert.ok(!/log\.(info|warn|error)\([^)]*VOICE_GATEWAY_TOKEN/.test(src), "the token is never logged");
+  assert.ok(!/log\.(info|warn|error)\([^)]*VOICE_(GATEWAY_|TOKEN_ENV)/.test(src), "the token is never logged");
   assert.match(src, /delete process\.env\.BASHT_VOICE_GATEWAY_TOKEN/);
   assert.match(src, /taintSticky: String\(process\.env\.BASHT_VOICE_CALL_TAINT_STICKY \?\? ""\)\.trim\(\)\.toLowerCase\(\) !== "off"/);
 });
 
 test("owner decision 2: sticky is the default at every layer (bridge without the option, service default), off only when explicitly passed", async () => {
   const svcMarks = [];
-  const svc = createVoiceCallService({ markTainted: async (k, o) => { svcMarks.push(o); }, config: voiceCallConfigFromEnv({}), connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: GW_TOKEN, WebSocketImpl: fakeVoiceGateway().FakeWS, onClose }) });
+  const svc = createVoiceCallService({ markTainted: async (k, o) => { svcMarks.push(o); }, config: voiceCallConfigFromEnv({}), connect: ({ onClose }) => connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: fakeVoiceGateway().FakeWS, onClose }) });
   await svc.start(); await svc.end({ sessionId: SYNTHETIC_SESSION });
   assert.deepEqual(svcMarks.map((m) => m.sticky), [true, true]);
+});
+
+// ---------------------------------------------------------------- device-token credential (B8-3, owner decision 1 via a gateway-enforced device) ----------------------------------------------------
+
+test("resolveVoiceCredentials: env token first, else the token file; NEVER the shared token; a missing identity closes", () => {
+  const dir = tmp(); const device = loadOrCreateVoiceDevice(dir);
+  const file = path.join(dir, "voice-link", VOICE_TOKEN_FILE);
+  const r = (o) => resolveVoiceCredentials({ envToken: undefined, tokenFile: file, sharedToken: GW_TOKEN, device, ...o });
+  assert.equal(r({}).issue, "no_voice_token", "no env, no file");
+  assert.equal(r({ envToken: "   " }).issue, "no_voice_token");
+  assert.equal(r({ envToken: GW_TOKEN }).issue, "no_voice_token", "equal to the shared token: closed, never used");
+  assert.equal(r({ envToken: ` ${GW_TOKEN} ` }).issue, "no_voice_token");
+  assert.deepEqual(r({ envToken: SYNTHETIC_DEVICE_TOKEN }), { token: SYNTHETIC_DEVICE_TOKEN, device, issue: null });
+  assert.equal(r({ device: null, envToken: SYNTHETIC_DEVICE_TOKEN }).issue, "no_voice_device");
+  assert.equal(r({ device: null, envToken: SYNTHETIC_DEVICE_TOKEN }).token, null, "a closed result carries no token");
+  writeVoiceToken(dir, SYNTHETIC_DEVICE_TOKEN);
+  assert.equal(r({}).token, SYNTHETIC_DEVICE_TOKEN, "the file is read fresh: a pairing done while the engine runs counts");
+  assert.equal(r({ envToken: "dt_env-wins-0123456789abcdef" }).token, "dt_env-wins-0123456789abcdef");
+  writeVoiceToken(dir, "dt_file-token-equal-to-shared-0123456789");
+  assert.equal(r({ sharedToken: "dt_file-token-equal-to-shared-0123456789" }).issue, "no_voice_token", "a file that holds the shared token is refused too");
+});
+
+test("sticky connect issues include voice_auth_failed (a refused device credential stands until fixed, then is re-probed)", () => {
+  assert.deepEqual([...STICKY_CONNECT_ISSUES].sort(), ["scopes_not_granted", "scopes_too_broad", "voice_auth_failed"]);
+});
+
+test("a revoked / unknown device: start closes with voice_auth_failed (503), /status shows it, a repaired pairing re-opens after the 60 s re-probe, no taint mark for a call that never started", async () => {
+  let approved = false;
+  const dev = { token: SYNTHETIC_DEVICE_TOKEN, deviceId: TEST_DEVICE.deviceId, approvedScopes: ["operator.read", "operator.talk"] };
+  const gwA = fakeVoiceGateway({ deviceAuth: { ...dev, deviceId: "d".repeat(64) } }); // device not (or no longer) known
+  const gwB = fakeVoiceGateway({ deviceAuth: dev });
+  const gw = { get FakeWS() { return approved ? gwB.FakeWS : gwA.FakeWS; }, last: () => (approved ? gwB : gwA).last() };
+  const h = await harness({ gw });
+  const status = async () => (await h.call("GET", "/status", undefined, { signed: false })).json.voiceCall;
+  try {
+    const r = await h.start();
+    assert.equal(r.status, 503); assert.deepEqual(r.json, { ok: false, error: "voice_unavailable", reason: "voice_auth_failed" });
+    assert.equal((await status()).reason, "voice_auth_failed"); assert.equal((await status()).open, false);
+    assert.deepEqual(h.taints.length, 0);
+    approved = true;
+    h.time.advance(61_000);
+    assert.equal((await status()).reason, "voice_auth_failed", "the read that starts the re-probe still shows the old issue");
+    await until(() => h.connects.length === 2);
+    await sleep(30);
+    const s = await status();
+    assert.equal(s.open, true); assert.equal(s.reason, undefined);
+  } finally { await h.close(); }
+});
+
+test("a device approved for exactly read + talk: the whole call works over the device credential (create, tool, close) and the secret stays out of the logs", async () => {
+  const gw = fakeVoiceGateway({ deviceAuth: { token: SYNTHETIC_DEVICE_TOKEN, deviceId: TEST_DEVICE.deviceId, approvedScopes: ["operator.read", "operator.talk"] } });
+  const h = await harness({ gw });
+  try {
+    const st = await h.start();
+    assert.equal(st.status, 200, JSON.stringify(st.json));
+    assert.deepEqual(gw.last().sent.map((f) => f.method), ["connect", "talk.client.create"]);
+    const c = gw.last().sent[0].params;
+    assert.deepEqual(c.scopes, ["operator.read", "operator.talk"]); assert.ok(c.device && c.device.signature);
+    assert.ok(!h.logs.join("\n").includes(SYNTHETIC_DEVICE_TOKEN));
+    const end = await h.call("POST", "/voice/call/end", { sessionId: SYNTHETIC_SESSION });
+    assert.equal(end.status, 200);
+  } finally { await h.close(); }
+});
+
+test("wiring (source): the pairing route exists only with the flag on, behind the setup password, never returns or logs the token", () => {
+  const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
+  const a = src.indexOf('app.post("/setup/api/voice/pair"');
+  assert.ok(a > 0);
+  assert.match(src.slice(src.lastIndexOf("if (VOICE_CALL_ON) {", a), a), /^if \(VOICE_CALL_ON\) \{\s*$/, "registered only inside `if (VOICE_CALL_ON) {`");
+  const route = src.slice(a, src.indexOf("\n  });\n}", a));
+  assert.match(route, /requireSetupAuth/);
+  assert.ok(!/res\.(json|send)\([^)]*(deviceToken|VOICE_TOKEN|readVoiceTokenFile)/.test(route), "the token is never returned");
+  assert.ok(!/log\.(info|warn)\([^)]*(sharedToken|OPENCLAW_GATEWAY_TOKEN|token)/i.test(route.replace(/pairing \$\{r\.state\}/g, "")), "the token is never logged");
+});
+
+test("REGRESSION (found live on the preview): a FUNCTION tokenIssue given to createAppBridge is honoured, fresh on every read, and closes /status and start", async () => {
+  let issue = "no_voice_token";
+  const h = await harness({ tokenIssue: () => issue });
+  const status = async () => (await h.call("GET", "/status", undefined, { signed: false })).json;
+  try {
+    let s = await status();
+    assert.equal(s.voiceCall.open, false); assert.equal(s.voiceCall.reason, "no_voice_token"); assert.ok(!s.features.includes(VOICE_CALL_FEATURE));
+    const r = await h.start();
+    assert.equal(r.status, 404); assert.equal(r.json.reason, "no_voice_token"); assert.equal(h.connects.length, 0, "nothing connected");
+    issue = null; // the pairing step stored the token: counts at once
+    s = await status();
+    assert.equal(s.voiceCall.open, true); assert.ok(s.features.includes(VOICE_CALL_FEATURE));
+    issue = "no_voice_device";
+    assert.equal((await status()).voiceCall.reason, "no_voice_device");
+  } finally { await h.close(); }
+});
+
+test("REGRESSION: the real server.js wiring hands createAppBridge a function tokenIssue that app-bridge.js forwards (source)", () => {
+  const bridge = fs.readFileSync(new URL("./app-bridge.js", import.meta.url), "utf8");
+  assert.match(bridge, /tokenIssue: typeof voiceCallDeps\.tokenIssue === "function"/);
+});
+
+test("Codex P2 (import/restore): the identity is re-read WITH the token from the current state dir, never a startup-cached copy (source)", () => {
+  const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
+  assert.ok(!/\bVOICE_DEVICE\b(?!_PROVIDER)/.test(src.replace(/\/\/.*$/gm, "")), "no module-level cached identity");
+  assert.match(src, /const VOICE_DEVICE_PROVIDER = createVoiceDeviceProvider\(STATE_DIR\)/);
+  const route = src.slice(src.indexOf('app.post("/setup/api/voice/pair"'));
+  assert.match(route.slice(0, 600), /const device = VOICE_DEVICE_PROVIDER\.get\(\)/);
+});
+
+test("Codex P2 (ceiling), wiring (source): every voice connection is preceded by the persisted-ceiling check, and the pairing route passes it", () => {
+  const src = fs.readFileSync(new URL("./server.js", import.meta.url), "utf8");
+  assert.match(src, /const verifyVoiceCeiling = async \(deviceId\) =>[\s\S]*?deviceCeilingIssue\(/);
+  assert.match(src, /connect: \(\{ onClose \}\) => \{[\s\S]*?verifyVoiceCeiling\(c\.device\.deviceId\)\.then\([\s\S]*?connectVoiceLink\(/);
+  assert.match(src, /pairVoiceDevice\(\{.*verifyCeiling: verifyVoiceCeiling \}\)/);
 });

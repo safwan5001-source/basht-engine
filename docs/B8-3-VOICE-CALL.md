@@ -87,7 +87,8 @@ token only.
 
 | Guard | Closed with | Why |
 |---|---|---|
-| `BASHT_VOICE_GATEWAY_TOKEN` is unset, blank, or **equal to the shared gateway token** (compared in memory, never logged) | `no_voice_token` | owner decision: voice needs its OWN read+talk-only credential; there is **no fallback** to the shared token (checked first) |
+| no voice device token: `BASHT_VOICE_GATEWAY_TOKEN` is unset/blank AND `<state dir>/voice-link/device-token` is absent or unusable, or the value is **equal to the shared gateway token** (compared in memory, never logged) | `no_voice_token` | owner decision: voice needs its OWN read+talk-only credential; there is **no fallback** to the shared token (checked first) |
+| the voice identity (`<state dir>/voice-link/device.json`) cannot be loaded or created | `no_voice_device` | the device token is useless without its key; a broken file is never regenerated (a new identity would be a new, unapproved device) |
 | `commands.ownerAllowFrom` of the gateway config lists `gateway-client` (any case, also inside a longer entry or an object entry such as `{"id":"gateway-client"}`) or has any glob entry (an entry containing `*`: `*`, `gateway-*`, `*:*`) | `owner_allow_from` | the voice client would be an owner client: the consult would run with owner tools whatever scopes it asked for |
 | the config cannot be read or is not plain JSON (comments, JSON5 or trailing commas are not parsed) | `config_unreadable` | cannot tell: fail closed |
 | the taint dir (`<state dir>/app-taint`) is not a writable directory | `taint_failed` | every start would be refused; shown in `/status` before the app offers a call |
@@ -98,12 +99,20 @@ While any of them holds, `/status` says `open:false` with the reason, `features`
 `start` answers `404 voice_call_unavailable` + reason (`tool` / `end` find no session: 404 `unknown_session`). The check reads the config file the engine already reads for its
 owner policy (`OPENCLAW_CONFIG_PATH`); it costs one small file read.
 
-**The dedicated credential is mandatory (owner decision).** `BASHT_VOICE_GATEWAY_TOKEN` must hold a gateway credential that can only ever
-carry read + talk. The engine never falls back to the shared loopback gateway token (`OPENCLAW_GATEWAY_TOKEN`): if the variable is
-unset or blank, or its value equals the shared token, the feature is closed with reason **`no_voice_token`** (`/status`
-`voiceCall.open:false`, no `voice.call.v1`, `start` answers `404 voice_call_unavailable` with that reason, nothing connects). The token is
-read once at start, removed from the engine's environment, and never logged or audited; the old start-up warning is replaced by this
-status reason. HQ must provision that credential on the gateway (5.2).
+**The dedicated credential is mandatory (owner decision) and is a PAIRED DEVICE the gateway itself limits to read + talk.**
+OpenClaw 2026.11.10 has ONE shared gateway secret, and on the loopback `gateway-client` path it grants whatever scopes the client asks
+for: it can never be a read+talk-only credential. The only credential the *gateway* limits is a paired device: the scopes approved at
+pairing are a ceiling (a connect asking for more is refused with `AUTH_SCOPE_MISMATCH`), and its token is useless without the device's
+private key (a connect with the token but no valid signature is refused with `AUTH_TOKEN_MISMATCH` / `DEVICE_AUTH_*`). So the voice link is
+a device identity (`src/voice-device.js`: ed25519, `<state dir>/voice-link/device.json`, 0600, created atomically, never logged) approved
+for exactly `operator.read` + `operator.talk`; each call signs the gateway's `connect.challenge` (payload v3) and connects with
+`auth.token = <device token>`. The engine on top still verifies the granted scopes (2.1) and never falls back to the shared token.
+
+The device token comes from `BASHT_VOICE_GATEWAY_TOKEN` (read once at start, removed from the environment) or, when that is empty, from
+`<state dir>/voice-link/device-token` (0600, written by the pairing step 5.2, read fresh so a pairing done while the engine runs counts
+at once). It is never logged, audited or returned by a route. Missing, blank, equal to the shared token => `no_voice_token`; nothing
+connects. A device the gateway refuses (revoked, not paired, bad token/signature) => `voice_auth_failed`; a device approved for less
+than read + talk => `scopes_not_granted`; for more => `scopes_too_broad` (all re-probed, 3.5).
 
 ### 2.7 Taint: the owner's app session is untrusted during and after a call (review I2)
 
@@ -238,11 +247,11 @@ limits: { maxDurationSec, toolTimeoutSec, maxArgsChars, maxResultChars, concurre
 `voiceCall` is always present: flag off => `{ "enabled": false, "open": false, "reason": "disabled" }`. Flag on =>
 `{ enabled: true, open, reason?, busy, maxDurationSec, dailyMaxSec, dailyRemainingSec }` (no session id, no secret).
 `features` gains `"voice.call.v1"` only while `open` is true, i.e. only while a call could really start (a start would not be answered 429/404). `open` is false when, in this order: `no_voice_token`, no gateway link wired (`no_voice_link`), signing
-not active (`signing_required`), no taint writer (`taint_unavailable`), a missing voice credential (`no_voice_token`, first), an activation guard (`resume_guard_missing`, `owner_allow_from`,
-`config_unreadable`, `taint_failed`, 2.6), the last connection attempt saw a wrong grant (`scopes_too_broad` / `scopes_not_granted`), or the
+not active (`signing_required`), no taint writer (`taint_unavailable`), a missing voice credential (`no_voice_token`, first; `no_voice_device`), an activation guard (`resume_guard_missing`, `owner_allow_from`,
+`config_unreadable`, `taint_failed`, 2.6), the last connection attempt saw a wrong grant (`scopes_too_broad` / `scopes_not_granted`) or a refused device credential (`voice_auth_failed`), or the
 daily budget is below the minimum for a call (`daily_budget_exhausted`).
 
-**Re-probe (review M2).** `scopes_too_broad` / `scopes_not_granted` used to last until a `start` was tried, and a closed capability is
+**Re-probe (review M2).** `scopes_too_broad` / `scopes_not_granted` / `voice_auth_failed` used to last until a `start` was tried, and a closed capability is
 never tried by the app. While one of them stands, a `/status` read re-checks it **at most once per 60 s**: a connect + `hello-ok`
 only (the grant is judged exactly as for a call), then the socket is closed. Nothing is created or sent, no taint mark is written, the
 daily budget is untouched. A good grant clears the issue (unless a newer `start` connected in the meantime: a stale probe result, success or failure, is ignored); the read that starts the probe still shows the old reason, the next one the
@@ -268,7 +277,7 @@ Flag off (unset, or any value other than exactly `on`): the four routes are **no
 | Tool result size | 4000 chars (200–16000) | `BASHT_VOICE_CALL_MAX_RESULT_CHARS` |
 | Consults in flight / per call | 2 / 40 | — |
 | Flag | off | `BASHT_VOICE_CALL=on` |
-| Dedicated gateway token (**mandatory**: a read+talk-only credential; no fallback to the shared token, otherwise `no_voice_token`) | none: closed | `BASHT_VOICE_GATEWAY_TOKEN` |
+| Voice device token (**mandatory**: the token of a device paired for exactly read + talk; no fallback to the shared token, otherwise `no_voice_token`) | none: closed | `BASHT_VOICE_GATEWAY_TOKEN`, or the file `<state dir>/voice-link/device-token` |
 | Sticky taint mark (see 2.7; sticky unless explicitly `off`, which is discouraged) | sticky | `BASHT_VOICE_CALL_TAINT_STICKY=off` |
 
 A value that is not a whole number is ignored (default) with a warning naming the variable; one outside its range is clamped.
@@ -279,8 +288,8 @@ drops. Release closes the session on the gateway, then the socket.
 
 Read-only checks first (nothing changes), then provisioning, then the flag, then verification. Every closed state below shows in
 `GET /status` `voiceCall.reason` (the exact strings the BFF maps: `no_voice_token`, `no_voice_link`, `signing_required`,
-`taint_unavailable`, `resume_guard_missing`, `owner_allow_from`, `config_unreadable`, `taint_failed`, `scopes_too_broad`,
-`scopes_not_granted`, `daily_budget_exhausted`).
+`no_voice_device`, `taint_unavailable`, `resume_guard_missing`, `owner_allow_from`, `config_unreadable`, `taint_failed`, `scopes_too_broad`,
+`scopes_not_granted`, `voice_auth_failed`, `daily_budget_exhausted`).
 
 **A. Read-only checks (no change)**
 
@@ -293,9 +302,33 @@ Read-only checks first (nothing changes), then provisioning, then the flag, then
 
 **B. Provision**
 
-6. **Voice credential (hard prerequisite)**: create a gateway credential that can only hold `operator.read` + `operator.talk` (never
-   write, admin or approvals) and give it to the engine as `BASHT_VOICE_GATEWAY_TOKEN`. It must **differ** from `OPENCLAW_GATEWAY_TOKEN`.
-   Unset, blank or equal => `no_voice_token`, closed, no fallback. The gateway must not grant `gateway-client` more than requested.
+6. **Voice credential (hard prerequisite): pair the voice device for exactly read + talk.** With `BASHT_VOICE_CALL=on` the engine creates its
+   voice identity on first start and exposes a one-time, setup-password-protected pairing step. No shell is needed:
+   Why this is a pairing STEP and not just a token: on OpenClaw 2026.11.10 a loopback backend client that presents the SHARED token and no
+   `Origin` header skips device auth altogether (it is granted any scopes it asks for, nothing is paired, no device token is issued: observed
+   live). The pairing step therefore connects with a loopback `Origin` so the gateway enforces pairing (NOT_PAIRED + requestId; the approved
+   scopes are the ceiling), and refuses a hello that carries no device token. Calls never use the shared token: they present the device token +
+   signature, for which the gateway enforces the ceiling (verified: read+talk accepted; +write / +admin => `AUTH_SCOPE_MISMATCH`; token without
+   the signature or with another identity => `AUTH_TOKEN_MISMATCH`).
+   1. `POST /setup/api/voice/pair` (basic auth with `SETUP_PASSWORD`). The engine asks the gateway to pair the voice device for
+      **exactly `operator.read` + `operator.talk`**; the answer is `{ ok, state: "pending", deviceId, requestId }` (nothing is stored yet).
+   2. Approve that request (the owner/HQ decision): `POST /setup/api/devices/approve` with `{ "requestId": "<id>" }`, or `openclaw devices
+      approve <id>`. Check that the request lists `deviceId` and only read + talk before approving.
+   3. `POST /setup/api/voice/pair` again: `{ ok, state: "paired", scopes: ["operator.read","operator.talk"] }`. The device token is stored
+      in `<state dir>/voice-link/device-token` (0600) and is **never returned or logged**; `GET /status` turns to `open:true` on the next
+      read (no restart). If the gateway granted anything beyond read + talk the engine refuses and stores nothing (`scopes_too_broad`, HTTP 409):
+      revoke that device and pair again.
+   **Ceiling check.** hello-ok only reports the scopes the connect asked for, so the engine also reads the device's persisted record from the
+   gateway's pairing store and requires `approvedScopes`, `scopes` and the operator token's scopes to be EXACTLY read + talk: before it stores
+   the token (else `scopes_too_broad` / `pairing_failed` + `detail: ceiling_unverifiable`, nothing stored) and before EVERY voice connection (calls
+   and re-probes: `scopes_too_broad` / `scopes_not_granted`, or `voice_auth_failed` when it cannot be read).
+   Without the pairing route (a shell): approve with `openclaw devices approve <id>` and give the engine the device token through
+   `BASHT_VOICE_GATEWAY_TOKEN` as a Railway *secret reference*, never a literal; it must **differ** from `OPENCLAW_GATEWAY_TOKEN`.
+   **Rotate**: `openclaw devices rotate --device <deviceId> --role operator --scope operator.read --scope operator.talk` (keep the scope list
+   exactly read + talk) and store the new token the same way; **revoke**: `openclaw devices revoke --device <deviceId> --role operator`
+   (the next call closes with `voice_auth_failed`). The shared gateway token is only used by the pairing step to ASK for the pairing; a call
+   never sees it. Unset, blank or equal to the shared token => `no_voice_token`, closed, no fallback. The gateway must not list
+   `gateway-client` in `commands.ownerAllowFrom` (A.2).
 7. **Gateway Talk config** (`talk.realtime.*`): provider `openai` with a Platform API key available to the gateway (the browser session is
    created with an ephemeral secret minted by the gateway); `instructions` carrying BASHT's persona and Arabic; **`consultRouting:
    force-agent-consult`** (owner-approved; B8-1 §9; HQ applies it, no engine code change); `silenceDurationMs` / `vadThreshold` tuning.

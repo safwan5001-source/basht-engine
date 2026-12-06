@@ -2,10 +2,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { after, test } from "node:test";
-import { VOICE_CALL_FIXED, VOICE_LINK_CONFIG, VOICE_METHODS, checkGrantedScopes, checkHello, connectVoiceLink, validateVoiceRequest } from "./gateway-voice-link.js";
+import { VOICE_CALL_FIXED, VOICE_LINK_CONFIG, VOICE_METHODS, checkGrantedScopes, checkHello, connectFailureCode, connectVoiceLink, validateVoiceRequest } from "./gateway-voice-link.js";
 import { APP_SESSION_KEY, LINK_METHODS, LINK_SCOPES } from "./gateway-link.js";
 import { WRITE_LINK_CONFIG } from "./gateway-write-link.js";
-import { fakeVoiceGateway } from "./fixtures/voice-call-fixtures.mjs";
+import { SYNTHETIC_DEVICE_TOKEN, TEST_DEVICE, fakeVoiceGateway, makeTestDevice } from "./fixtures/voice-call-fixtures.mjs";
 
 const TOKEN = "synthetic-gateway-token-0123456789abcdef";
 const keepAlive = setInterval(() => {}, 1000);
@@ -13,7 +13,7 @@ after(() => clearInterval(keepAlive));
 const until = async (fn, ms = 2000) => { const t = Date.now(); while (!fn()) { if (Date.now() - t > ms) throw new Error("timeout"); await new Promise((r) => setTimeout(r, 5)); } };
 
 const CREATE = { sessionKey: APP_SESSION_KEY, provider: "openai", model: "gpt-realtime-2.1", voice: "cedar", mode: "realtime", transport: "webrtc", brain: "agent-consult" };
-const open = (gw, o = {}) => connectVoiceLink({ url: "ws://127.0.0.1:1", token: TOKEN, WebSocketImpl: gw.FakeWS, ...o });
+const open = (gw, o = {}) => connectVoiceLink({ url: "ws://127.0.0.1:1", token: TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, ...o });
 
 test("config: ONE frozen named config, read + talk only, no caps, never the admin or the write link's scopes", async () => {
   assert.deepEqual([...VOICE_LINK_CONFIG.scopes], ["operator.read", "operator.talk"]);
@@ -75,14 +75,14 @@ test("NEGATIVE: missing scopes, a missing list or a wrong role in hello-ok are r
 });
 
 test("connect failures: refused, starting, no socket, timeout", async () => {
-  class Refuse { constructor() { setImmediate(() => { this.onmessage?.({ data: JSON.stringify({ type: "event", event: "connect.challenge", payload: {} }) }); }); }
+  class Refuse { constructor() { setImmediate(() => { this.onmessage?.({ data: JSON.stringify({ type: "event", event: "connect.challenge", payload: { nonce: "n1", ts: 1700000000000 } }) }); }); }
     send(raw) { const f = JSON.parse(raw); setImmediate(() => this.onmessage?.({ data: JSON.stringify({ type: "res", id: f.id, ok: false, error: { code: "UNAVAILABLE", message: "x" } }) })); }
     close() { setImmediate(() => this.onclose?.({})); } }
-  await assert.rejects(connectVoiceLink({ url: "ws://x", token: TOKEN, WebSocketImpl: Refuse }), { code: "gateway_starting" });
+  await assert.rejects(connectVoiceLink({ url: "ws://x", token: TOKEN, device: TEST_DEVICE, WebSocketImpl: Refuse }), { code: "gateway_starting" });
   class Deny extends Refuse { send(raw) { const f = JSON.parse(raw); setImmediate(() => this.onmessage?.({ data: JSON.stringify({ type: "res", id: f.id, ok: false, error: { code: "AUTH", message: "no" } }) })); } }
-  await assert.rejects(connectVoiceLink({ url: "ws://x", token: TOKEN, WebSocketImpl: Deny }), { code: "connect_refused" });
-  await assert.rejects(connectVoiceLink({ url: "ws://x", token: TOKEN, WebSocketImpl: null }), { code: "no_websocket" });
-  await assert.rejects(connectVoiceLink({ url: "ws://x", token: TOKEN, WebSocketImpl: class { constructor() { throw new Error("nope"); } } }), { code: "connect_failed" });
+  await assert.rejects(connectVoiceLink({ url: "ws://x", token: TOKEN, device: TEST_DEVICE, WebSocketImpl: Deny }), { code: "connect_refused" });
+  await assert.rejects(connectVoiceLink({ url: "ws://x", token: TOKEN, device: TEST_DEVICE, WebSocketImpl: null }), { code: "no_websocket" });
+  await assert.rejects(connectVoiceLink({ url: "ws://x", token: TOKEN, device: TEST_DEVICE, WebSocketImpl: class { constructor() { throw new Error("nope"); } } }), { code: "connect_failed" });
   const silent = fakeVoiceGateway({ silent: true });
   await assert.rejects(open(silent, { connectTimeoutMs: 30 }), { code: "connect_timeout" });
 });
@@ -169,4 +169,84 @@ test("onClose fires once when an open link drops (the slot's release), not for a
   await assert.rejects(open(gw2, { onClose: (why) => closes2.push(why) }));
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(closes2, []);
+});
+
+// ---------------------------------------------------------------- device-token credential (gateway-enforced read + talk) ----------------------------------------------------
+
+const DEV = { token: SYNTHETIC_DEVICE_TOKEN, deviceId: TEST_DEVICE.deviceId, approvedScopes: ["operator.read", "operator.talk"] };
+const openDev = (gw, o = {}) => connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: gw.FakeWS, ...o });
+
+test("device auth: the connect frame carries the signed v3 device block over the server's challenge; the gateway (fake, real rules) accepts exactly read + talk", async () => {
+  const gw = fakeVoiceGateway({ deviceAuth: DEV });
+  const link = await openDev(gw);
+  const c = gw.last().sent.find((f) => f.method === "connect").params;
+  assert.deepEqual(c.auth, { token: SYNTHETIC_DEVICE_TOKEN });
+  assert.equal(c.device.id, TEST_DEVICE.deviceId); assert.equal(c.device.publicKey, TEST_DEVICE.publicKeyRaw);
+  assert.equal(c.device.nonce, gw.last().challenge.nonce); assert.equal(c.device.signedAt, gw.last().challenge.ts);
+  assert.deepEqual(link.granted, ["operator.read", "operator.talk"]);
+  assert.deepEqual(await link.request("talk.client.close", { sessionKey: APP_SESSION_KEY, voiceSessionId: "vs_1" }), { ok: true });
+  link.close();
+});
+
+test("NEGATIVE device auth: the gateway's own refusals map to closed reasons and the socket is closed", async () => {
+  const cases = [
+    ["a token that is not the device's", { token: "dt_other-token-0123456789abcdef" }, "voice_auth_failed"],
+    ["a device the gateway does not know (not paired)", { deviceId: "a".repeat(64) }, "voice_auth_failed"],
+    ["a device approved for read only (talk is not covered)", { approvedScopes: ["operator.read"] }, "scopes_not_granted"],
+    ["a device approved for talk only", { approvedScopes: ["operator.talk"] }, "scopes_not_granted"],
+  ];
+  for (const [why, over, code] of cases) {
+    const gw = fakeVoiceGateway({ deviceAuth: { ...DEV, ...over } });
+    await assert.rejects(openDev(gw), { code }, why);
+    await until(() => gw.last().closed);
+    assert.deepEqual(gw.last().sent.map((f) => f.method), ["connect"], `${why}: only the handshake was sent`);
+  }
+});
+
+test("NEGATIVE device auth: an identity claiming another's device id, scopes that were not signed, and a replayed nonce are refused by the gateway rules", async () => {
+  const gw = fakeVoiceGateway({ deviceAuth: DEV });
+  const impostor = { ...makeTestDevice() }; // its own key, claiming TEST_DEVICE's id
+  await assert.rejects(openDev(gw, { device: { ...impostor, deviceId: TEST_DEVICE.deviceId } }), { code: "voice_auth_failed" });
+  // a device that signs read+talk but sends more: the signature covers the scope list, so the gateway cannot accept it
+  const Tamper = class extends gw.FakeWS { send(raw) { const f = JSON.parse(raw); if (f.method === "connect") f.params.scopes = ["operator.read", "operator.talk", "operator.write"]; super.send(JSON.stringify(f)); } };
+  await assert.rejects(openDev(gw, { WebSocketImpl: Tamper }), { code: "voice_auth_failed" }, "scopes that were not signed: never connected");
+  const Replay = class extends gw.FakeWS { send(raw) { const f = JSON.parse(raw); if (f.method === "connect") f.params.device.nonce = "replayed-nonce"; super.send(JSON.stringify(f)); } };
+  await assert.rejects(openDev(gw, { WebSocketImpl: Replay }), { code: "voice_auth_failed" });
+});
+
+test("NEGATIVE: a gateway that grants MORE than read + talk to the device connection is still refused locally (the scope guard is unchanged)", async () => {
+  const gw = fakeVoiceGateway({ deviceAuth: DEV, auth: { scopes: ["operator.read", "operator.talk", "operator.write"] } });
+  await assert.rejects(openDev(gw), { code: "scopes_too_broad" });
+  await until(() => gw.last().closed);
+});
+
+test("NEGATIVE: no credential, no connection: a missing token, a missing identity or a half identity opens NO socket", async () => {
+  const gw = fakeVoiceGateway({ deviceAuth: DEV });
+  for (const o of [{ token: "" }, { token: undefined }, { device: undefined }, { device: null }, { device: { deviceId: TEST_DEVICE.deviceId } }, { device: { ...TEST_DEVICE, privateKeyPem: undefined } }]) {
+    await assert.rejects(openDev(gw, o), { code: "no_credential" }, JSON.stringify(Object.keys(o)));
+  }
+  assert.equal(gw.sockets.length, 0, "no socket was ever opened");
+});
+
+test("NEGATIVE: a challenge without a usable nonce / ts is never answered (nothing is sent)", async () => {
+  class Odd { constructor(payload) { this.p = payload; setImmediate(() => this.onmessage?.({ data: JSON.stringify({ type: "event", event: "connect.challenge", payload: this.p }) })); } send() { throw new Error("must not send"); } close() { setImmediate(() => this.onclose?.({})); } }
+  for (const payload of [{}, { nonce: "n" }, { ts: 1 }, { nonce: "", ts: 1 }, { nonce: "n", ts: -5 }]) {
+    await assert.rejects(connectVoiceLink({ url: "ws://x", token: SYNTHETIC_DEVICE_TOKEN, device: TEST_DEVICE, WebSocketImpl: class extends Odd { constructor() { super(payload); } } }), { code: "voice_auth_failed" }, JSON.stringify(payload));
+  }
+});
+
+test("connectFailureCode: the gateway's refusal codes map to closed reasons only (nothing it says is relayed)", () => {
+  const e = (code, detail) => ({ code, detail });
+  assert.equal(connectFailureCode(e("UNAVAILABLE")), "gateway_starting");
+  assert.equal(connectFailureCode(e("INVALID_REQUEST", "AUTH_SCOPE_MISMATCH")), "scopes_not_granted");
+  for (const d of ["AUTH_TOKEN_MISMATCH", "AUTH_TOKEN_MISSING", "AUTH_DEVICE_TOKEN_MISMATCH", "DEVICE_AUTH_SIGNATURE_INVALID", "DEVICE_AUTH_NONCE_MISMATCH", "PAIRING_REQUIRED"]) assert.equal(connectFailureCode(e("INVALID_REQUEST", d)), "voice_auth_failed", d);
+  assert.equal(connectFailureCode(e("NOT_PAIRED")), "voice_auth_failed");
+  assert.equal(connectFailureCode(e("AUTH", undefined)), "connect_refused");
+  assert.equal(connectFailureCode(undefined), "connect_refused");
+});
+
+test("the voice link never sees the shared gateway token: its source has no such parameter or reference", () => {
+  const src = fs.readFileSync(new URL("./gateway-voice-link.js", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  assert.ok(!/OPENCLAW_GATEWAY_TOKEN|sharedToken|gatewayToken/.test(src));
+  for (const f of ["voice-device.js"]) assert.ok(!/OPENCLAW_GATEWAY_TOKEN|sharedToken|gatewayToken/.test(fs.readFileSync(new URL(`./${f}`, import.meta.url), "utf8").replace(/\/\/.*$/gm, "")), f);
 });
