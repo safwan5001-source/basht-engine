@@ -46,6 +46,7 @@
       pendingImportFile: null,
       importArchivePassword: '',
       showDevicesModal: false,
+      voice: { busy: false, state: '', requestId: '', deviceId: '', scopes: '', msg: '', err: '', verified: false, reqRole: '', reqScopes: '', refused: '' },
       devicesLoading: false,
       devices: [],
       devicesPending: [],
@@ -390,6 +391,66 @@
         }
       },
 
+      // B8-3 voice device pairing (only meaningful with BASHT_VOICE_CALL=on). The engine asks the gateway for exactly read+talk and only
+      // returns "pending" for a request that is for the voice device AND read+talk only; we approve THAT requestId (never "latest").
+      async voicePost(url, body) {
+        const res = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+        let j = {};
+        try { j = await res.json(); } catch (_) { j = {}; }
+        return { status: res.status, j };
+      },
+      voiceShow(j, status) {
+        const v = this.voice;
+        v.state = j.state || '';
+        v.deviceId = j.deviceId || v.deviceId;
+        v.requestId = j.requestId || v.requestId;
+        v.scopes = Array.isArray(j.scopes) ? j.scopes.join(' + ') : '';
+        v.err = j.ok === false || status >= 400 ? ((j.error || ('HTTP ' + status)) + (j.detail ? ' (' + j.detail + ')' : '')) : '';
+      },
+      // Reads the REAL pending request from the gateway and verifies it BEFORE any approval: same device, role operator, scopes exactly
+      // operator.read + operator.talk. Anything else (or not found) = refused, nothing approved, the request stays pending.
+      async voiceInspect() {
+        const v = this.voice;
+        v.verified = false; v.refused = ''; v.reqRole = ''; v.reqScopes = '';
+        const res = await fetch('/setup/api/devices', { credentials: 'same-origin' });
+        let j = {};
+        try { j = await res.json(); } catch (_) { j = {}; }
+        const list = Array.isArray(j?.data?.pending) ? j.data.pending : [];
+        const e = list.find(x => x && x.requestId === v.requestId);
+        if (!e) { v.refused = 'pending request not found'; return false; }
+        const roles = (Array.isArray(e.roles) ? e.roles : (e.role ? [e.role] : [])).map(String).sort();
+        const scopes = (Array.isArray(e.scopes) ? e.scopes : []).map(String).sort();
+        v.reqRole = roles.join(', ');
+        v.reqScopes = scopes.join(' + ');
+        if (e.deviceId !== v.deviceId) { v.refused = 'device id does not match the voice device'; return false; }
+        if (roles.length !== 1 || roles[0] !== 'operator') { v.refused = 'role is not exactly operator'; return false; }
+        if (scopes.length !== 2 || scopes[0] !== 'operator.read' || scopes[1] !== 'operator.talk') { v.refused = 'scopes are not exactly operator.read + operator.talk'; return false; }
+        v.verified = true;
+        return true;
+      },
+      async voiceRequest() {
+        const v = this.voice; v.busy = true; v.msg = ''; v.err = ''; v.verified = false; v.refused = '';
+        try {
+          const { status, j } = await this.voicePost('/setup/api/voice/pair');
+          this.voiceShow(j, status);
+          if (status === 404) v.err = 'voice call is not enabled on this engine (BASHT_VOICE_CALL)';
+          if (j.state === 'pending') await this.voiceInspect();
+        } catch (e) { v.err = String(e); } finally { v.busy = false; }
+      },
+      async voiceApproveAndConfirm() {
+        const v = this.voice;
+        if (!v.requestId || v.state !== 'pending') return;
+        v.busy = true; v.err = ''; v.msg = '';
+        try {
+          if (!(await this.voiceInspect())) { v.err = 'refused: ' + v.refused + ' (nothing approved; the request stays pending)'; return; }
+          const a = await this.voicePost('/setup/api/devices/approve', { requestId: v.requestId });
+          if (!a.j.ok) { v.err = 'approve failed: ' + (a.j.error || a.status); return; }
+          const { status, j } = await this.voicePost('/setup/api/voice/pair');
+          this.voiceShow(j, status);
+          if (j.state === 'paired') v.msg = 'Paired: scopes ' + (v.scopes || '');
+        } catch (e) { v.err = String(e); } finally { v.busy = false; }
+      },
+
       async openDevicesModal() {
         this.showDevicesModal = true;
         await this.loadDevices();
@@ -531,6 +592,24 @@
             <button @click="openDevicesModal()" :disabled="loading" class="action-btn">
               Manage Devices
             </button>
+          </div>
+
+          <div class="action-card action-emerald">
+            <div class="action-card-header">
+              <span class="action-title">Voice call device (read + talk only)</span>
+            </div>
+            <p class="action-desc">One-time pairing for the live voice call. Step 1 asks the gateway for exactly read + talk; step 2 approves THAT request only and stores the device token.</p>
+            <button @click="voiceRequest()" :disabled="voice.busy" class="action-btn">1. Request pairing</button>
+            <template x-if="voice.state === 'pending'">
+              <div>
+                <p class="action-desc" style="word-break:break-all">Device <code x-text="voice.deviceId"></code><br>Request <code x-text="voice.requestId"></code><br>Requested (read from the gateway): role <b x-text="voice.reqRole"></b>, scopes <b x-text="voice.reqScopes"></b></p>
+                <p x-show="voice.refused" class="action-desc" style="color:#b91c1c;font-weight:600" x-text="'refused: ' + voice.refused + ' (do not approve)'"></p>
+                <button @click="voiceApproveAndConfirm()" :disabled="voice.busy || !voice.verified" class="action-btn">2. Approve and finish</button>
+              </div>
+            </template>
+            <p x-show="voice.state === 'paired'" class="action-desc" style="font-weight:600">Paired. Scopes: <span x-text="voice.scopes"></span></p>
+            <p x-show="voice.msg" class="action-desc" x-text="voice.msg"></p>
+            <p x-show="voice.err" class="action-desc" style="color:#b91c1c" x-text="voice.err"></p>
           </div>
         </div>
       </div>

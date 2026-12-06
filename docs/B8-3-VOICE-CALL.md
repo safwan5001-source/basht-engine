@@ -310,6 +310,7 @@ Read-only checks first (nothing changes), then provisioning, then the flag, then
    scopes are the ceiling), and refuses a hello that carries no device token. Calls never use the shared token: they present the device token +
    signature, for which the gateway enforces the ceiling (verified: read+talk accepted; +write / +admin => `AUTH_SCOPE_MISMATCH`; token without
    the signature or with another identity => `AUTH_TOKEN_MISMATCH`).
+   **From a phone, no terminal:** open `/setup` (signs in with `SETUP_PASSWORD`), card **Voice call device (read + talk only)**: press *1. Request pairing*, then *2. Approve and finish* (it approves exactly that request id, never "latest", and repeats the pairing call). The numbered steps below are the same thing as API calls.
    1. `POST /setup/api/voice/pair` (basic auth with `SETUP_PASSWORD`). The engine asks the gateway to pair the voice device for
       **exactly `operator.read` + `operator.talk`**; the answer is `{ ok, state: "pending", deviceId, requestId }` (nothing is stored yet).
    2. Approve that request (the owner/HQ decision): `POST /setup/api/devices/approve` with `{ "requestId": "<id>" }`, or `openclaw devices
